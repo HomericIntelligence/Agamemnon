@@ -110,7 +110,7 @@ admission before execution because ownership can change while a message is queue
 
 The standard CMake test build registers `fleet_jetstream` with the `integration`
 label. Both required hosted test jobs and the canonical local CI unit/integration
-commands run it through CTest. It executes all eight transport cases against a
+commands run it through CTest. It executes every private transport case against a
 fresh private broker; missing `nats-server` fails the gate. The CI image installs
 checksum-verified `nats-server` 2.10.24. For a native build, put that broker on
 `PATH` or configure `-DAGAMEMNON_TEST_NATS_SERVER=/absolute/path/to/nats-server`.
@@ -131,7 +131,8 @@ dependency is configured. Manual commands remain useful for diagnosis:
 
 Private broker tests exercise offline replay, explicit ACK, processing retry,
 quarantine recovery after restart, incompatible retention/consumer rejection,
-and the actual native epic-to-parent-wakeup path with a GitHub fixture. They do not
+generic Fleet command deduplication and fact retention, and the actual native
+epic-to-parent-wakeup path with a GitHub fixture. They do not
 prove positive live GitHub admission, a planner executing the wakeup, or throughput.
 Telemachy's legacy publisher uses Core publish plus flush and recreates issues on
 retry. Its separate Fleet path now supplies issue-backed progress and real PubAck

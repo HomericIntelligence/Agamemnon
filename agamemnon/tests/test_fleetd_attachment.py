@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import errno
+import hashlib
 import importlib
 import importlib.util
 import json
@@ -251,7 +252,13 @@ def test_private_delivery_uses_real_subprocess_and_socket(environment: Any) -> N
         assert PRIVATE not in (root / "journal" / "deliveries.jsonl").read_text()
         frames = [json.loads(line) for line in output.splitlines()]
         assert [frame["operation"] for frame in frames] == ["pull", "inProgress", "publish", "ack"]
+        event_id = "worker-1:1:command-1:completed"
+        expected_message_id = hashlib.sha256(
+            b"hi.fleet.events.worker-1\0" + event_id.encode()
+        ).hexdigest()
+        assert frames[2]["messageId"] == expected_message_id
         receipt = json.loads(frames[2]["payload"])
+        assert receipt["eventId"] == event_id
         assert receipt["status"] == "completed"
         assert "claimStatus" not in receipt and "text" not in receipt
     finally:
@@ -473,20 +480,24 @@ def test_cli_bindings_leave_shared_events_to_explicit_collector(
     assert [request["operation"] for request in seen] == ["start", "start", "events"]
 
 
-def test_response_ref_preserves_provider_request_id_type(environment: Any) -> None:
+@pytest.mark.parametrize("reference", ["a" * 32, REF], ids=["bare-hex", "suffixed"])
+def test_response_ref_forms_preserve_request_id_and_command(
+    environment: Any, reference: str
+) -> None:
     root, seen, _ = environment
     body = json.loads((root / "spool" / REF).read_text())
     body.pop("text")
     body.update(kind="response", requestId=19, response={"decision": "accept"})
     (root / "spool" / REF).write_text(json.dumps(body))
     value = command("respond")
-    value["payload"] = {"responseRef": REF, "requestId": "19"}
+    value["payload"] = {"responseRef": reference, "requestId": "19"}
     bridge, _, gateway, journal = build(environment, value)
     try:
         bridge.run_once()
         assert seen[0]["payload"]["requestId"] == 19
         assert seen[0]["payload"]["response"] == {"decision": "accept"}
         assert "responseRef" not in seen[0]["payload"]
+        assert value["payload"] == {"responseRef": reference, "requestId": "19"}
     finally:
         gateway.close()
         journal.close()

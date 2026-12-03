@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 from concurrent.futures import ThreadPoolExecutor
 from concurrent.futures import TimeoutError as FutureTimeout
 from datetime import datetime
@@ -21,6 +22,10 @@ from .common import (
 from .journal import DeliveryJournal
 from .spool import PrivateSpool
 from .transport import GatewayProcess, UnixWorker
+
+
+def _stream_message_id(subject: str, raw_id: str) -> str:
+    return hashlib.sha256(subject.encode() + b"\0" + raw_id.encode()).hexdigest()
 
 
 class Authority(Protocol):
@@ -250,12 +255,13 @@ class AttachmentBridge:
         return fact
 
     def _publish(self, fact: Json, deadline: Deadline) -> None:
+        subject = "hi.fleet.events." + self.worker_id
         response = self.gateway.request(
             "publish",
             deadline.remaining(),
-            subject="hi.fleet.events." + self.worker_id,
+            subject=subject,
             payload=encode(fact).decode(),
-            messageId=fact["eventId"],
+            messageId=_stream_message_id(subject, fact["eventId"]),
         )
         require(
             type(response.get("streamSequence")) is int and response["streamSequence"] > 0,

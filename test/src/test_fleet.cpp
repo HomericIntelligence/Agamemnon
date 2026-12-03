@@ -57,6 +57,47 @@ class FailingGitHub : public MockGitHubClient {
   }
 };
 
+class DelayedFleetCreateGitHub : public FailingGitHub {
+ public:
+  bool delay_next_fleet_create = false;
+  int fleet_create_attempts = 0;
+  std::optional<Call> pending_fleet_create;
+  json fence_at_first_post;
+
+  std::string create_issue(std::string_view title, std::string_view body,
+                           std::string_view label) override {
+    if (label == "agamemnon-fleet") {
+      ++fleet_create_attempts;
+      if (fleet_create_attempts == 1)
+        fence_at_first_post =
+            import_fences.empty() ? json(nullptr) : import_fences.begin()->second.document;
+      if (delay_next_fleet_create) {
+        delay_next_fleet_create = false;
+        pending_fleet_create =
+            Call{"create_issue", std::string(title), std::string(body), std::string(label)};
+        throw std::runtime_error("fixture: Fleet create completion and visibility are delayed");
+      }
+    }
+    return FailingGitHub::create_issue(title, body, label);
+  }
+
+  void complete_pending_create() {
+    ASSERT_TRUE(pending_fleet_create.has_value());
+    const auto pending = *pending_fleet_create;
+    pending_fleet_create.reset();
+    MockGitHubClient::create_issue(pending.arg1, pending.arg2, pending.arg3);
+  }
+};
+
+void expect_fleet_unavailable(const std::function<json()>& operation) {
+  try {
+    (void)operation();
+    FAIL() << "unresolved Fleet creation authorized an operation";
+  } catch (const FleetError& error) {
+    EXPECT_EQ(error.status, 503);
+  }
+}
+
 class FleetRoutes : public ::testing::Test {
  protected:
   std::shared_ptr<FailingGitHub> github = std::make_shared<FailingGitHub>();
@@ -71,8 +112,9 @@ class FleetRoutes : public ::testing::Test {
   std::thread listener;
 
   void SetUp() override {
-    auto fleet =
-        std::make_shared<FleetService>(store, publisher, &orchestrator, "test-operator-key");
+    auto fleet = std::make_shared<FleetService>(store, publisher, &orchestrator,
+                                                "test-operator-key", nullptr, json::object(),
+                                                json::object(), json::object(), "fleet-state");
     register_routes(server, store, publisher, limiter, auth, metrics, orchestrator, fleet);
     int port = server.bind_to_any_port("127.0.0.1");
     ASSERT_GT(port, 0);
@@ -190,9 +232,174 @@ TEST_F(FleetRoutes, FailedDurableWriteCannotCreateOrDispatch) {
   EXPECT_EQ(response->status, 503);
   auto listed = client->Get("/v1/fleet/pools");
   ASSERT_TRUE(listed);
-  ASSERT_EQ(listed->status, 200);
-  EXPECT_TRUE(json::parse(listed->body)["items"].empty());
+  ASSERT_EQ(listed->status, 503);
   EXPECT_TRUE(publisher.calls.empty());
+}
+
+TEST(FleetPersistence, UncertainGenericCreationSurvivesEmptyScansAndRestart) {
+  auto github = std::make_shared<DelayedFleetCreateGitHub>();
+  Store store(github);
+  FakeNatsPublisher publisher;
+  const auto service = [&] {
+    return FleetService(store, publisher, nullptr, "", nullptr, json::object(), json::object(),
+                        json::object(), "fleet-state");
+  };
+  const json request{{"id", "delayed-pool"}, {"capacity", 2}};
+  github->delay_next_fleet_create = true;
+  auto initial = service();
+
+  EXPECT_THROW(initial.create("pools", request), std::runtime_error);
+  ASSERT_EQ(github->fleet_create_attempts, 1);
+  ASSERT_EQ(github->import_fences.size(), 1u);
+  ASSERT_TRUE(github->fence_at_first_post.is_object());
+  EXPECT_EQ(github->fence_at_first_post.at("phase"), "creating");
+  EXPECT_TRUE(github->created_issues.empty());
+  EXPECT_TRUE(publisher.calls.empty());
+  const auto fence = github->import_fences.begin()->second;
+  EXPECT_EQ(fence.document.at("phase"), "creating");
+  EXPECT_EQ(fence.document.at("request"), request);
+
+  // A complete empty scan neither clears the retained attempt nor permits a POST.
+  EXPECT_THROW(initial.create("pools", request), FleetError);
+  EXPECT_EQ(github->fleet_create_attempts, 1);
+  expect_fleet_unavailable([&] { return initial.list("pools"); });
+  expect_fleet_unavailable([&] { return initial.get("pools", "delayed-pool"); });
+  expect_fleet_unavailable(
+      [&] { return initial.command("pools", "delayed-pool", "start", json::object()); });
+  EXPECT_TRUE(publisher.calls.empty());
+
+  // A new controller observes the same uncertainty, not permission to recreate or read.
+  auto restarted = service();
+  expect_fleet_unavailable([&] { return restarted.list("pools"); });
+  expect_fleet_unavailable([&] { return restarted.get("pools", "delayed-pool"); });
+  EXPECT_THROW(restarted.create("pools", request), FleetError);
+  EXPECT_EQ(github->fleet_create_attempts, 1);
+  EXPECT_TRUE(github->created_issues.empty());
+
+  // A same-kind/id issue without this attempt's durable identity is not recovery.
+  const json mismatched{{"schema", "hi/fleet/v1"},
+                        {"kind", "pools"},
+                        {"record", {{"id", "delayed-pool"}}},
+                        {"commands", json::array()},
+                        {"events", json::array()}};
+  const auto wrong_issue = github->MockGitHubClient::create_issue(
+      "fleet: pools/delayed-pool",
+      "## AgamemnonEntity: fleet\n\n```json\n" + mismatched.dump() + "\n```\n", "agamemnon-fleet");
+  EXPECT_THROW(restarted.create("pools", request), FleetError);
+  EXPECT_EQ(github->import_fences.begin()->second.document.at("phase"), "creating");
+  EXPECT_EQ(github->fleet_create_attempts, 1);
+  github->created_issues.erase(wrong_issue);
+
+  github->complete_pending_create();
+  const auto recovered = restarted.create("pools", request);
+  EXPECT_EQ(recovered.at("id"), "delayed-pool");
+  EXPECT_EQ(recovered.at("capacity"), 2);
+  EXPECT_EQ(github->fleet_create_attempts, 1);
+  ASSERT_EQ(github->created_issues.size(), 1u);
+  EXPECT_EQ(github->import_fences.begin()->second.document.at("phase"), "linked");
+  EXPECT_EQ(github->import_fences.begin()->second.document.at("backingIssue"),
+            github->created_issues.begin()->first);
+
+  // Replaying the identical intent is idempotent; a different intent is not.
+  EXPECT_EQ(restarted.create("pools", request).at("id"), "delayed-pool");
+  EXPECT_EQ(github->fleet_create_attempts, 1);
+  EXPECT_THROW(restarted.create("pools", {{"id", "delayed-pool"}, {"capacity", 3}}), FleetError);
+  EXPECT_EQ(github->fleet_create_attempts, 1);
+
+  // Confirmed, unrelated creation retains its ordinary behavior.
+  EXPECT_EQ(restarted.create("pools", {{"id", "ordinary-pool"}, {"capacity", 1}}).at("id"),
+            "ordinary-pool");
+  EXPECT_EQ(github->fleet_create_attempts, 2);
+  EXPECT_TRUE(publisher.calls.empty());
+}
+
+TEST(FleetPersistence, UnresolvedCreationQuarantinesDependentAdmissionAndCommands) {
+  auto github = std::make_shared<DelayedFleetCreateGitHub>();
+  Store store(github);
+  FakeNatsPublisher publisher;
+  const auto service = [&] {
+    return FleetService(store, publisher, nullptr, "", nullptr, json::object(), json::object(),
+                        json::object(), "fleet-state");
+  };
+  auto initial = service();
+  initial.create("pools", {{"id", "pool"}, {"capacity", 3}});
+  initial.create("workers", {{"id", "worker"}, {"poolId", "pool"}, {"capacity", 2}});
+  initial.create("sessions", {{"id", "session"},
+                              {"workerId", "worker"},
+                              {"agentId", "agent"},
+                              {"workspace", "/work/session"}});
+  const json command{{"commandId", "start"},
+                     {"idempotencyKey", "start"},
+                     {"generation", 1},
+                     {"payload", json::object()}};
+  github->delay_next_fleet_create = true;
+  const json blocked{{"id", "blocked-pool"}, {"capacity", 1}};
+  EXPECT_THROW(initial.create("pools", blocked), std::runtime_error);
+  ASSERT_EQ(github->fleet_create_attempts, 4);
+
+  expect_fleet_unavailable([&] { return initial.get("pools", "pool"); });
+  expect_fleet_unavailable([&] { return initial.list("sessions"); });
+  expect_fleet_unavailable([&] {
+    return initial.create("workers", {{"id", "dependent"}, {"poolId", "pool"}, {"capacity", 1}});
+  });
+  expect_fleet_unavailable(
+      [&] { return initial.command("sessions", "session", "start", command); });
+  EXPECT_EQ(github->fleet_create_attempts, 4);
+  EXPECT_TRUE(publisher.calls.empty());
+
+  // An ambiguous same-kind/id record cannot reopen any of those paths.
+  json mismatched{{"schema", "hi/fleet/v1"},
+                  {"kind", "pools"},
+                  {"record", {{"id", "blocked-pool"}}},
+                  {"commands", json::array()},
+                  {"events", json::array()}};
+  auto wrong_issue = github->MockGitHubClient::create_issue(
+      "fleet: pools/blocked-pool",
+      "## AgamemnonEntity: fleet\n\n```json\n" + mismatched.dump() + "\n```\n", "agamemnon-fleet");
+  auto restarted = service();
+  expect_fleet_unavailable([&] { return restarted.get("pools", "pool"); });
+  expect_fleet_unavailable([&] {
+    return restarted.create("workers", {{"id", "dependent"}, {"poolId", "pool"}, {"capacity", 1}});
+  });
+  expect_fleet_unavailable(
+      [&] { return restarted.command("sessions", "session", "start", command); });
+  EXPECT_EQ(github->fleet_create_attempts, 4);
+  EXPECT_TRUE(publisher.calls.empty());
+  github->created_issues.erase(wrong_issue);
+  mismatched["creationAttemptId"] = "different-attempt";
+  wrong_issue = github->MockGitHubClient::create_issue(
+      "fleet: pools/blocked-pool",
+      "## AgamemnonEntity: fleet\n\n```json\n" + mismatched.dump() + "\n```\n", "agamemnon-fleet");
+  auto ambiguous = service();
+  expect_fleet_unavailable([&] { return ambiguous.get("pools", "pool"); });
+  expect_fleet_unavailable([&] { return ambiguous.list("workers"); });
+  expect_fleet_unavailable(
+      [&] { return ambiguous.command("sessions", "session", "start", command); });
+  github->created_issues.erase(wrong_issue);
+
+  github->complete_pending_create();
+  EXPECT_EQ(restarted.create("pools", blocked).at("id"), "blocked-pool");
+  const auto canonical_issue =
+      github->import_fences.begin()->second.document.at("backingIssue").get<std::string>();
+  const auto canonical_body = github->created_issues.at(canonical_issue).at("body");
+  auto changed = mismatched;
+  changed["record"]["capacity"] = 1;
+  github->created_issues.at(canonical_issue)["body"] =
+      "## AgamemnonEntity: fleet\n\n```json\n" + changed.dump() + "\n```\n";
+  auto ambiguous_linked = service();
+  expect_fleet_unavailable([&] { return ambiguous_linked.get("pools", "pool"); });
+  expect_fleet_unavailable([&] { return ambiguous_linked.list("workers"); });
+  expect_fleet_unavailable(
+      [&] { return ambiguous_linked.command("sessions", "session", "start", command); });
+  EXPECT_TRUE(publisher.calls.empty());
+  github->created_issues.at(canonical_issue)["body"] = canonical_body;
+
+  auto restored = service();
+  EXPECT_EQ(restored.get("pools", "pool").at("id"), "pool");
+  restored.create("workers", {{"id", "dependent"}, {"poolId", "pool"}, {"capacity", 1}});
+  EXPECT_EQ(restored.command("sessions", "session", "start", command).at("status"), "pending");
+  ASSERT_EQ(publisher.calls.size(), 1u);
+  EXPECT_EQ(publisher.calls[0].subject, "hi.fleet.control.worker");
 }
 
 TEST(FleetPersistence, HmasFailedWriteLeavesConfirmedStateUntouched) {
@@ -899,6 +1106,18 @@ TEST_F(FleetRoutes, ApprovalResponsePersistsReferenceWithoutPrivateContent) {
   ASSERT_EQ(post("sessions/session-1/respond", response)->status, 202);
   auto persisted = json::parse(client->Get("/v1/fleet/commands/respond-1")->body);
   EXPECT_EQ(persisted["command"]["payload"]["responseRef"], std::string(32, 'b') + ".json");
+}
+
+TEST_F(FleetRoutes, ApprovalResponseAcceptsBarePrivateReference) {
+  seed_session();
+  ASSERT_EQ(post("sessions/session-1/start", command())->status, 202);
+  ASSERT_EQ(post("sessions/session-1/ack", fact("completed"))->status, 200);
+  ASSERT_EQ(post("events", activity("waiting_approval"))->status, 200);
+  auto response = command("respond-bare");
+  response["payload"] = {{"requestId", "approval-1"}, {"responseRef", std::string(32, 'b')}};
+  ASSERT_EQ(post("sessions/session-1/respond", response)->status, 202);
+  const auto persisted = json::parse(client->Get("/v1/fleet/commands/respond-bare")->body);
+  EXPECT_EQ(persisted["command"]["payload"]["responseRef"], std::string(32, 'b'));
 }
 
 TEST_F(FleetRoutes, NormalCommandsCannotOvertakePendingStart) {

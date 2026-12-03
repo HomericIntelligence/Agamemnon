@@ -7,8 +7,10 @@
 #include <atomic>
 #include <chrono>
 #include <cstdlib>
+#include <filesystem>
 #include <fstream>
 #include <iostream>
+#include <memory>
 #include <nats.h>
 #include <thread>
 
@@ -135,7 +137,19 @@ int main(int argc, char** argv) {
       require(confirmed, "fixture publication was not acknowledged");
       capture = {{"subject", subject}, {"payload", payload}, {"receipt", {{"seq", sequence}}}};
     } else {
-      std::ifstream input(argv[1]);
+      // Captures are operator-selected files, but they must remain beneath the
+      // invocation directory. Canonicalization also prevents symlink escapes.
+      const std::unique_ptr<char, decltype(&std::free)> root(realpath(".", nullptr), &std::free);
+      const std::unique_ptr<char, decltype(&std::free)> resolved(realpath(argv[1], nullptr),
+                                                                 &std::free);
+      require(root && resolved, "capture path must resolve");
+      std::string prefix(root.get());
+      if (!prefix.ends_with('/')) prefix += '/';
+      const std::string path(resolved.get());
+      require(path.size() > prefix.size() && path.starts_with(prefix) &&
+                  std::filesystem::is_regular_file(path),
+              "capture path must name a regular file beneath the working directory");
+      std::ifstream input(path);
       capture = json::parse(input);
     }
     const auto subject = capture.at("subject").get<std::string>();

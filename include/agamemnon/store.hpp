@@ -208,6 +208,8 @@ class Store {
   void ensure_tasks_loaded_();
   void ensure_faults_loaded_();
   void ensure_hmas_tasks_loaded_();
+  // Reserve durable epic brief/root creation before its issue POST.
+  void reserve_epic_creation(const std::string& entity);
   // Called under hmas_mutex_; an uncertain response invalidates HMAS state.
   void persist_hmas_task_(const HmasTask& task);
   // Under hmas_mutex_: refuse imported/uncertain work and return its verified key for batch checks.

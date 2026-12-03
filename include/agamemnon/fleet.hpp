@@ -76,8 +76,17 @@ class FleetService {
     json document;
   };
   std::map<std::string, Entry> entries_;
-  void load_();
+  void load_(bool allow_creation_recovery = false);
   Entry& find_(const std::string& kind, const std::string& id);
+  /// Generic creation uses the configured build branch, or the import branch.
+  std::string creation_state_branch_(bool required = true) const;
+  std::optional<ImportFence> read_creation_fence_(ImportContext& context,
+                                                  bool required = true) const;
+  ImportFence write_creation_fence_(const json& document,
+                                    const std::optional<std::string>& expected_sha,
+                                    ImportContext& context);
+  void validate_creation_fence_(const ImportFence& fence, bool allow_recovery);
+  json prepare_create_(const std::string& kind, const json& body);
   void check_provider_isolation_(const json& worker) const;
   void check_tool_isolation_(const json& allocation) const;
   void persist_(Entry& entry, json document, const std::string& event);

@@ -534,9 +534,12 @@ recipe, qualify an allocation or establish complete offload acceptance.
 Task-backed starts use
 `hi.myrmidon.{domain}.{hmasRole}.task.{taskId}`. Interactive starts and subsequent
 controls use `hi.fleet.control.{workerId}`. These are Keystone transport
-boundaries, not a new scheduler. The command schema is `hi/fleet/v1` with
-`commandId`, `idempotencyKey`, `generation`, `operation`, `targetKind`, `targetId`,
-`workerId`, assignment metadata, and reference-only `payload`.
+boundaries, not a new scheduler. The durable `homeric-myrmidon` stream covers
+both task subjects and `hi.fleet.control.>`; every command derives `Nats-Msg-Id`
+as lowercase SHA-256 of `UTF8(subject) || NUL || UTF8(commandId)`. The command
+schema is `hi/fleet/v1` with `commandId`,
+`idempotencyKey`, `generation`, `operation`, `targetKind`, `targetId`, `workerId`,
+assignment metadata, and reference-only `payload`.
 
 The attachment verifies `GET /v1/fleet/commands/{commandId}` immediately before
 delivery. Its `{command,status,record}` response provides the durable original
@@ -557,10 +560,13 @@ Activity uses `POST /v1/fleet/events` with `schema`, `eventId`, `workerId`,
 `model_working`, `tool_running`, `waiting_approval`, `waiting_input`, `idle`,
 `disconnected`, and `unknown`.
 
-The same facts enter through `hi.fleet.events.{workerId}`. Agamemnon returns
+The same facts enter through `hi.fleet.events.{workerId}`, which is retained by
+`homeric-myrmidon`. Their `Nats-Msg-Id` is lowercase SHA-256 of
+`UTF8(subject) || NUL || UTF8(eventId)`; the original `eventId` remains in the
+fact. Agamemnon returns
 `{record,eventId,acknowledged:true}` on `hi.fleet.acks.{workerId}` only after
-accepting the fact. A worker retains its journal until acknowledgment. Core
-NATS publication is not, by itself, a durable acknowledgment.
+accepting the fact. A worker retains its journal until acknowledgment. JetStream
+publication is not, by itself, Agamemnon's durable owner acknowledgment.
 
 Provider activity and turn outcomes do not complete canonical issues. An idle
 turn retains the session claim. A cancellation or interruption releases its
@@ -633,8 +639,17 @@ are included in hydration; closing an issue is not claim release or archival.
 GitHub issue creation and GraphQL POST operations make one transport attempt.
 An ambiguous response returns to the owning operation for identity reconciliation;
 the HTTP client never automatically repeats a possibly committed creation.
-Subordinate build creation additionally uses the conditional barrier above;
-an empty hydration result alone cannot release its uncertain reservation.
+Generic Fleet creation also retains the current conditional attempt before its
+issue POST. It uses `AGAMEMNON_FLEET_BUILD_STATE_BRANCH`, falling back to the
+configured import-state branch when the build branch is absent. Without either
+branch, new generic records fail closed before any POST. A complete empty issue
+scan cannot release an uncertain attempt. While any attempt is unresolved, every
+Fleet read, dependent admission, and command is quarantined. An identical request
+recovers only the exact canonical record after it becomes visible; a missing or
+different creation attempt ID does not authorize use. A different request for
+that identity conflicts. Subordinate build creation uses the conditional barrier
+above; an empty hydration result alone cannot release its uncertain reservation
+either.
 
 GitHub stores control transitions only. Frequent activity updates refresh the
 read model without writing GitHub on each message. A control transition

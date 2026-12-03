@@ -250,7 +250,8 @@ TEST(ProjectsProjection, FailedDerivedBoardDoesNotChangeDurableAdmissionAuthorit
   ASSERT_EQ(projection->reconcile()["state"], "degraded");
   Store store(github);
   FakeNatsPublisher publisher;
-  FleetService fleet(store, publisher, nullptr, "", projection);
+  FleetService fleet(store, publisher, nullptr, "", projection, json::object(), json::object(),
+                     json::object(), "fleet-state");
   fleet.create("pools", {{"id", "pool"}, {"capacity", 1}});
   fleet.create("workers", {{"id", "worker"}, {"poolId", "pool"}, {"capacity", 1}});
   fleet.create("sessions", {{"id", "session"},

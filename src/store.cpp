@@ -61,8 +61,10 @@ std::string lower_work_name(std::string value) {
   return value;
 }
 
-void reserve_epic_creation(IGitHubClient& github, const IssueImportConfiguration* configuration,
-                           const std::string& entity) {
+}  // namespace
+
+void Store::reserve_epic_creation(const std::string& entity) {
+  const auto configuration = import_configuration_.get();
   if (!configuration)
     throw std::runtime_error("Durable epic creation requires shared persistence configuration");
   const auto identity =
@@ -75,7 +77,7 @@ void reserve_epic_creation(IGitHubClient& github, const IssueImportConfiguration
   for (const auto byte : digest) encoded << std::setw(2) << static_cast<unsigned int>(byte);
   const auto key = encoded.str();
   ImportContext context;
-  if (github.import_read_fence(configuration->state_branch, key, context))
+  if (gh_->import_read_fence(configuration->state_branch, key, context))
     throw std::runtime_error("Epic creation requires reconciliation");
   const json attempt{{"schema", "hi/agamemnon/epic-create-attempt/v1"},
                      {"entity", entity},
@@ -84,11 +86,13 @@ void reserve_epic_creation(IGitHubClient& github, const IssueImportConfiguration
   // insert must acknowledge this invocation's distinct intent first. Retain it
   // permanently: only an exact canonical issue can reconcile a lost response.
   const auto confirmed =
-      github.import_write_fence(configuration->state_branch, key, attempt, std::nullopt, context);
+      gh_->import_write_fence(configuration->state_branch, key, attempt, std::nullopt, context);
   if (confirmed.sha.empty() || confirmed.document.dump() != attempt.dump())
     throw std::runtime_error("Epic creation intent was not acknowledged");
   context.checkpoint();
 }
+
+namespace {
 
 void validate_import_entity(const json& raw) {
   const auto delivery = raw.value("delivery", json());
@@ -963,8 +967,7 @@ void Store::create_hmas_task(const HmasTask& task) {
   if (gh_) {
     const std::string title = "hmas-task: " + task.id;
     try {
-      if (task.delivery.contains("registration"))
-        reserve_epic_creation(*gh_, import_configuration_.get(), "hmas-tasks/" + task.id);
+      if (task.delivery.contains("registration")) reserve_epic_creation("hmas-tasks/" + task.id);
       std::string issue_num = gh_->create_issue(
           title, make_issue_body_("hmas-tasks/" + task.id, hmas_task_to_json(task)),
           "agamemnon-hmas-task");
@@ -1517,7 +1520,7 @@ void Store::ensure_durable_task_brief(const TaskBrief& brief) {
     issue_number = std::to_string(issue.at("number").get<int>());
   }
   if (issue_number.empty()) {
-    reserve_epic_creation(*gh_, import_configuration_.get(), "briefs/" + brief.id);
+    reserve_epic_creation("briefs/" + brief.id);
     issue_number = gh_->create_issue(
         "brief: " + brief.id, make_issue_body_("briefs/" + brief.id, task_brief_to_json(brief)),
         "agamemnon-brief");

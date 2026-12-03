@@ -10,7 +10,7 @@ from pathlib import Path
 
 from .common import ASSIGNMENT, MAX_PRIVATE, BridgeError, Json, decode, private_directory, require
 
-REFERENCE = re.compile(r"[0-9a-f]{32}\.json\Z")
+REFERENCE = re.compile(r"[0-9a-f]{32}(?:\.json)?\Z")
 
 
 class PrivateSpool:
@@ -46,11 +46,12 @@ class PrivateSpool:
             isinstance(reference, str) and REFERENCE.fullmatch(reference) is not None,
             "invalid_private_reference",
         )
+        filename = reference if reference.endswith(".json") else reference + ".json"
         directory = self._open_directory()
         descriptor = -1
         try:
             descriptor = os.open(
-                reference, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
+                filename, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=directory
             )
             before = os.fstat(descriptor)
             require(

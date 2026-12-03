@@ -117,6 +117,48 @@ class MockGitHubClient : public IGitHubClient {
     return list_issues(label);
   }
 
+  std::optional<ImportFence> import_read_fence(const std::string& branch, const std::string& key,
+                                               ImportContext& context) override {
+    context.checkpoint();
+    const auto found = import_fences.find(branch + "/" + key);
+    if (found == import_fences.end()) return std::nullopt;
+    return found->second;
+  }
+
+  ImportFence import_write_fence(const std::string& branch, const std::string& key,
+                                 const json& document, const std::optional<std::string>& expected,
+                                 ImportContext& context) override {
+    context.checkpoint();
+    const auto identity = branch + "/" + key;
+    const auto found = import_fences.find(identity);
+    if ((!expected && found != import_fences.end()) ||
+        (expected && (found == import_fences.end() || *expected != found->second.sha)))
+      throw std::runtime_error("mock conditional fence conflict");
+    const auto revision = std::to_string(++import_fence_revision_);
+    ImportFence confirmed{std::string(40 - revision.size(), '0') + revision, document};
+    import_fences[identity] = confirmed;
+    return confirmed;
+  }
+
+  std::optional<ImportFence> build_read_fence(const std::string& branch,
+                                              ImportContext& context) override {
+    context.checkpoint();
+    if (branch.empty()) throw std::runtime_error("mock build branch is required");
+    return mock_build_fence;
+  }
+
+  ImportFence build_write_fence(const std::string& branch, const json& document,
+                                const std::optional<std::string>& expected,
+                                ImportContext& context) override {
+    context.checkpoint();
+    if (branch.empty() || (mock_build_fence ? expected != std::optional(mock_build_fence->sha)
+                                            : expected.has_value()))
+      throw std::runtime_error("mock conditional build fence conflict");
+    const auto revision = std::to_string(++import_fence_revision_);
+    mock_build_fence = ImportFence{std::string(40 - revision.size(), '0') + revision, document};
+    return *mock_build_fence;
+  }
+
   std::string create_issue(std::string_view title, std::string_view body,
                            std::string_view label) override {
     calls.push_back({"create_issue", std::string(title), std::string(body), std::string(label)});
@@ -148,9 +190,12 @@ class MockGitHubClient : public IGitHubClient {
   std::unordered_map<std::string, json> created_issues;
   std::unordered_map<std::string, std::string> updated_bodies;
   std::vector<std::string> closed_issues;
+  std::unordered_map<std::string, ImportFence> import_fences;
+  std::optional<ImportFence> mock_build_fence;
 
  private:
   int next_issue_number_{0};
+  int import_fence_revision_{0};
 };
 
 /// Real GitHub client using libcurl to call the GitHub REST API v3.

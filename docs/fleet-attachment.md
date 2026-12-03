@@ -29,16 +29,21 @@ configuration still list Python 3.9; their version alignment is a separate chang
    through the worker's existing Unix socket. Renew the Keystone delivery while
    waiting for the bounded worker response.
 6. Flush the sanitized worker receipt before publishing it to
-   `hi.fleet.events.{workerId}`, with its original `eventId` as `Nats-Msg-Id`.
+   `hi.fleet.events.{workerId}`. Derive `Nats-Msg-Id` as lowercase SHA-256 of
+   `UTF8(subject) || NUL || UTF8(eventId)`, preventing cross-subject dedup
+   collisions while retaining the original `eventId` in the fact. Commands share
+   the durable `homeric-myrmidon` stream and use the same derivation with
+   `commandId` for idempotent redelivery.
 7. Confirm the identical fact through `POST /v1/fleet/events`. Require
    `acknowledged: true`, the exact event ID, and the current owner/generation record.
 8. Acknowledge the Keystone delivery only after owner confirmation. Require the
    gateway to report broker confirmation of that acknowledgment.
 
-Step 7 is an interim confirmation path. The current Agamemnon subscriber uses
-Core NATS and cannot replay a fact missed while the controller is disconnected.
-A JetStream publish acknowledgment alone cannot establish that Agamemnon applied
-the fact. Keystone publication remains mandatory; the supported REST fact handler
+Step 7 is an interim confirmation path. The current Agamemnon subscriber still
+uses Core NATS for owner processing and does not replay a fact missed while the
+controller is disconnected. Retention and a JetStream publish acknowledgment
+alone cannot establish that Agamemnon applied the fact. Keystone publication
+remains mandatory; the supported REST fact handler
 confirms the same receipt idempotently. REST never supplies a work queue or dispatches
 a task. Replace this extra confirmation only when durable owner acknowledgment is
 implemented and verified end to end.
@@ -51,10 +56,11 @@ worker's observed facts and Agamemnon's decisions.
 
 ## Private input contract
 
-References are bare filenames matching `[0-9a-f]{32}.json`. They are not URLs,
-filesystem paths, or `private:` URIs. The operator supplies one private spool
-directory. The Odysseus backend writes each object with mode `0600` into that
-owner-only directory, using a fresh random basename and exclusive creation.
+References are either 32 lowercase hexadecimal characters or that same basename
+with a `.json` suffix. A bare reference resolves to `<ref>.json`; references are
+not URLs, filesystem paths, or `private:` URIs. The operator supplies one private
+spool directory. The Odysseus backend writes each object with mode `0600` into
+that owner-only directory, using a fresh random basename and exclusive creation.
 Publish the reference only after the complete file is atomically available.
 Treat the object as immutable for the lifetime of its command.
 

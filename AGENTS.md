@@ -202,11 +202,16 @@ GitHub Issues and GitHub Projects are the sole backing store for task and pipeli
 - State transitions are durable and auditable via GitHub's event timeline.
 
 Build creation also uses a conditional attempt record on an explicit branch in
-the same GitHub backing repository. This record reserves uncertain creation;
-it does not replace the build issue, grant execution, or create another queue.
-Keep its branch configured when the build catalog is disabled. The retained
-attempt and canonical build issues continue to protect tool capacity. See
-[build admission and recovery](docs/fleet.md#subordinate-build-jobs).
+the same GitHub backing repository. Generic Fleet creation retains the current
+conditional attempt on that branch (or the configured import-state branch)
+before its issue POST. Until that attempt links to its exact canonical issue,
+all Fleet reads, admissions, and commands fail closed. These records reserve
+uncertain creation; they do not replace canonical issues, grant execution, or
+create another queue. Keep the build branch configured when the build catalog is
+disabled and generic creation is required. Retained attempts and canonical issues
+continue to protect capacity and identity. See
+[build admission and recovery](docs/fleet.md#subordinate-build-jobs) and
+[persistence and observability](docs/fleet.md#persistence-and-observability).
 
 Durable epic registration also confirms a conditional creation-attempt record
 on the configured import state branch before each brief or root issue POST.

@@ -3,12 +3,15 @@
 #include "agamemnon/metrics.hpp"
 
 // NOLINTNEXTLINE(misc-include-cleaner) — nats.h brings in its own transitive includes
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <iostream>
 #include <memory>
+#include <openssl/sha.h>
 #include <string>
 #include <thread>
+#include <vector>
 
 #include "nats.h"
 #include "nlohmann/json.hpp"
@@ -19,6 +22,36 @@ namespace agamemnon {
 
 static inline natsConnection* to_conn(void* p) { return static_cast<natsConnection*>(p); }
 static inline jsCtx* to_js(void* p) { return static_cast<jsCtx*>(p); }
+
+std::string scoped_durable_id(const std::string& subject, const std::string& message_id) {
+  std::string identity = subject;
+  identity.push_back('\0');
+  identity += message_id;
+  unsigned char digest[SHA256_DIGEST_LENGTH];
+  if (!SHA256(reinterpret_cast<const unsigned char*>(identity.data()), identity.size(), digest))
+    return "";
+  static constexpr char hex[] = "0123456789abcdef";
+  std::string result;
+  result.reserve(SHA256_DIGEST_LENGTH * 2);
+  for (const auto byte : digest) {
+    result += hex[byte >> 4];
+    result += hex[byte & 15];
+  }
+  return result;
+}
+
+bool duplicate_matches_original(jsCtx* js, const std::string& stream, uint64_t sequence,
+                                const std::string& subject, const std::string& payload) {
+  natsMsg* original = nullptr;
+  if (js_GetMsg(&original, js, stream.c_str(), sequence, nullptr, nullptr) != NATS_OK || !original)
+    return false;
+  const auto* data = static_cast<const char*>(natsMsg_GetData(original));
+  const auto size = static_cast<std::size_t>(natsMsg_GetDataLength(original));
+  const bool matches = subject == natsMsg_GetSubject(original) && payload.size() == size &&
+                       (size == 0 || std::equal(payload.begin(), payload.end(), data));
+  natsMsg_Destroy(original);
+  return matches;
+}
 
 // Infra-class errors that warrant a retry (transient broker unavailability).
 // Protocol rejections (e.g. NATS_NOT_PERMITTED) should not be retried.
@@ -106,7 +139,8 @@ bool NatsClient::publish_durable(const std::string& subject, const std::string& 
   std::string stream;
   if (subject.starts_with("hi.pipeline."))
     stream = "homeric-pipeline";
-  else if (subject.starts_with("hi.myrmidon."))
+  else if (subject.starts_with("hi.myrmidon.") || subject.starts_with("hi.fleet.control.") ||
+           subject.starts_with("hi.fleet.events."))
     stream = "homeric-myrmidon";
   else if (subject.starts_with("hi.tasks."))
     stream = "homeric-tasks";
@@ -122,15 +156,20 @@ bool NatsClient::publish_durable(const std::string& subject, const std::string& 
                      (info->Config->MaxMsgsPerSubject <= 0 || info->Config->DiscardNewPerSubject);
   jsStreamInfo_Destroy(info);
   if (!valid) return false;
+  const auto scoped_id = scoped_durable_id(subject, message_id);
+  if (scoped_id.empty()) return false;
   jsPubOptions options;
   jsPubOptions_Init(&options);
-  options.MsgId = message_id.c_str();
+  options.MsgId = scoped_id.c_str();
   options.ExpectStream = stream.c_str();
   options.MaxWait = 2000;
   jsPubAck* ack = nullptr;
   auto result = js_Publish(&ack, to_js(js_), subject.c_str(), payload.data(),
                            static_cast<int>(payload.size()), &options, nullptr);
-  const bool persisted = result == NATS_OK && ack != nullptr;
+  const bool persisted =
+      result == NATS_OK && ack != nullptr &&
+      (!ack->Duplicate ||
+       duplicate_matches_original(to_js(js_), stream, ack->Sequence, subject, payload));
   if (ack) jsPubAck_Destroy(ack);
   return persisted;
 }
@@ -295,21 +334,24 @@ void NatsClient::ensure_streams(bool durable_work) {
 
   struct StreamDef {
     const char* name;
-    const char* subject;
+    std::vector<const char*> subjects;
   };
   static const StreamDef kStreams[] = {
-      {"homeric-agents", "hi.agents.>"},     {"homeric-tasks", "hi.tasks.>"},
-      {"homeric-myrmidon", "hi.myrmidon.>"}, {"homeric-research", "hi.research.>"},
-      {"homeric-pipeline", "hi.pipeline.>"}, {"homeric-logs", "hi.logs.>"},
+      {"homeric-agents", {"hi.agents.>"}},
+      {"homeric-tasks", {"hi.tasks.>"}},
+      {"homeric-myrmidon", {"hi.myrmidon.>", "hi.fleet.control.>", "hi.fleet.events.>"}},
+      {"homeric-research", {"hi.research.>"}},
+      {"homeric-pipeline", {"hi.pipeline.>"}},
+      {"homeric-logs", {"hi.logs.>"}},
   };
 
   for (const auto& sd : kStreams) {
     jsStreamConfig cfg;
     jsStreamConfig_Init(&cfg);
     cfg.Name = sd.name;
-    const char* subjects[] = {sd.subject};
-    cfg.Subjects = subjects;
-    cfg.SubjectsLen = 1;
+    auto configured_subjects = sd.subjects;
+    cfg.Subjects = configured_subjects.data();
+    cfg.SubjectsLen = static_cast<int>(configured_subjects.size());
     cfg.Storage = js_FileStorage;
     cfg.Retention = js_LimitsPolicy;
     cfg.MaxBytes = max_bytes;
@@ -330,7 +372,44 @@ void NatsClient::ensure_streams(bool durable_work) {
     if (s == NATS_OK) {
       jsStreamInfo_Destroy(info);
     } else if (jerr == JSStreamNameExistErr) {
-      // Already exists — that's fine.
+      // Add newly supported Fleet subjects without replacing retention policy or
+      // any other operator-tuned settings on an existing myrmidon stream.
+      if (std::string(sd.name) == "homeric-myrmidon") {
+        jsStreamInfo* existing = nullptr;
+        s = js_GetStreamInfo(&existing, to_js(js_), sd.name, nullptr, nullptr);
+        if (s != NATS_OK || !existing) {
+          std::cerr << "[nats] WARNING: could not inspect stream " << sd.name << " — "
+                    << natsStatus_GetText(s) << "\n";
+        } else {
+          std::vector<const char*> subjects;
+          for (int index = 0; index < existing->Config->SubjectsLen; ++index)
+            subjects.push_back(existing->Config->Subjects[index]);
+          bool changed = false;
+          for (const auto* required : sd.subjects) {
+            const bool present =
+                std::any_of(subjects.begin(), subjects.end(),
+                            [&](const char* item) { return std::string(item) == required; });
+            if (!present) {
+              subjects.push_back(required);
+              changed = true;
+            }
+          }
+          if (changed) {
+            auto* const original_subjects = existing->Config->Subjects;
+            const auto original_count = existing->Config->SubjectsLen;
+            existing->Config->Subjects = subjects.data();
+            existing->Config->SubjectsLen = static_cast<int>(subjects.size());
+            s = js_UpdateStream(nullptr, to_js(js_), existing->Config, nullptr, nullptr);
+            // jsStreamInfo_Destroy() owns and frees the original subject array.
+            existing->Config->Subjects = original_subjects;
+            existing->Config->SubjectsLen = original_count;
+            if (s != NATS_OK)
+              std::cerr << "[nats] WARNING: could not extend stream " << sd.name << " — "
+                        << natsStatus_GetText(s) << "\n";
+          }
+          jsStreamInfo_Destroy(existing);
+        }
+      }
     } else {
       std::cerr << "[nats] WARNING: could not create stream " << sd.name << " — "
                 << natsStatus_GetText(s) << " jerr=" << jerr << "\n";

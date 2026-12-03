@@ -6,12 +6,6 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ## [Unreleased]
 
-### Changed
-
-- `fix(clients/python)`: require Python 3.10 or newer and AnyIO 4.14.2 or newer
-  to address CVE-2026-63374. Python 3.9 has no compatible patched AnyIO release.
-  The separate orchestration package's interpreter requirement is unchanged.
-
 ### Added
 
 - `feat(fleet)`: import an explicitly selected planned GitHub issue from an
@@ -41,9 +35,10 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Fixed
 
-- `fix(fleet)`: retain a confirmed creation attempt before durable epic brief/root
-  issue POSTs, preventing duplicate creation after lost responses, empty scans
-  and controller restart. Preserve generic non-epic creation (Refs #504).
+- `fix(fleet)`: retain confirmed creation attempts before durable epic and generic
+  Fleet issue POSTs, preventing duplicate creation after lost responses, empty
+  scans and controller restart, and quarantining all Fleet use while an attempt
+  remains unresolved or ambiguous (Refs #504).
 - `fix(fleet)`: supply controlled import authority to the producer-byte receiver,
   register its separate fixture mode in CTest, align OpenAPI with the HTTPS v2
   artifact profile, and isolate ordinary loopback clients from inherited proxies.
@@ -61,14 +56,17 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
   admission and fresh execution authorization, including after restart, while
   preserving historical replay and confirmed cleanup (Refs #508).
 
-- `fix(ci)`: run all eight private JetStream durability regressions through the
-  standard CTest integration gate and provision its pinned broker in the CI image
-  (Refs #504).
+- `fix(ci)`: run the private JetStream durability regressions through the standard
+  CTest integration gate and provision their pinned broker in the CI image (Refs #504).
 - `fix(api)`: include the canonical `X-API-Version` header on Fleet success and
   error responses (Refs #504).
 - `fix(ci)`: give the port parsing smoke test explicit local fixture configuration
   so it can exercise parsing with required startup authentication enabled (Refs #504).
 
+- `fix(fleet)`: retain generic Fleet commands and facts in `homeric-myrmidon`,
+  derive deduplication IDs from subject and application ID, reject changed-payload
+  duplicates, and upgrade existing stream subject coverage without replacing
+  operator policy (Refs #504).
 - `fix(fleet)`: reject per-subject retention settings that can evict pending
   durable work, with a private JetStream preservation regression (Refs #504).
 
@@ -102,6 +100,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
+- `fix(clients/python)`: require Python 3.10 or newer and AnyIO 4.14.2 or newer
+  to address CVE-2026-63374. Python 3.9 has no compatible patched AnyIO release.
+  The separate orchestration package's interpreter requirement is unchanged.
 - `feat(build)`: migrate from pixi to uv for the build toolchain (Odysseus ADR-018).
   CMake/Ninja/Conan/gcovr/pre-commit are now uv-managed locked PyPI wheels; the
   C++ compiler and OpenSSL/libcurl/clang-tools come from the system (apt). CI
