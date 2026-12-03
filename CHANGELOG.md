@@ -100,9 +100,9 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Changed
 
-- `fix(clients/python)`: require Python 3.10 or newer and AnyIO 4.14.2 or newer
-  to address CVE-2026-63374. Python 3.9 has no compatible patched AnyIO release.
-  The separate orchestration package's interpreter requirement is unchanged.
+- `fix(clients/python)`: require Python 3.11 or newer and AnyIO 4.14.2 or newer
+  to address CVE-2026-63374 and current dependency vulnerabilities. The separate
+  orchestration package's interpreter requirement is unchanged.
 - `feat(build)`: migrate from pixi to uv for the build toolchain (Odysseus ADR-018).
   CMake/Ninja/Conan/gcovr/pre-commit are now uv-managed locked PyPI wheels; the
   C++ compiler and OpenSSL/libcurl/clang-tools come from the system (apt). CI

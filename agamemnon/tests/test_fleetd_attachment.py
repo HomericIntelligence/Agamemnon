@@ -677,15 +677,27 @@ def test_worker_timeout_is_bounded_and_renews_delivery(environment: Any) -> None
     release = threading.Event()
     responses.append(lambda: release.wait(timeout=2) and None)
     bridge, _, gateway, journal = build(environment)
+    # Start the real gateway before measuring the bounded worker exchange. A cold
+    # subprocess start is setup latency, not evidence of a missing worker delivery.
+    gateway.request("inProgress", 2, deliveryId="fixture-startup")
     bridge.timeout = 0.15
     bridge.heartbeat_interval = 0.025
     started = time.monotonic()
+    failure = None
     try:
-        with pytest.raises(api().BridgeError):
+        try:
             bridge.run_once()
+        except api().BridgeError as error:
+            failure = error.code
         assert time.monotonic() - started < 1.5
+        frames = [
+            json.loads(line)
+            for line in (root / "gateway.log").read_text().splitlines()
+            if '"deliveryId": "fixture-startup"' not in line
+        ]
+        print(json.dumps({"failure": failure, "seen": seen, "frames": frames}))
+        assert failure is not None
         assert len(seen) == 1
-        frames = [json.loads(line) for line in (root / "gateway.log").read_text().splitlines()]
         assert sum(frame["operation"] == "inProgress" for frame in frames) >= 2
         assert not any(frame["operation"] == "ack" for frame in frames)
     finally:

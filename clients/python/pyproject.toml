@@ -8,7 +8,7 @@ version = "0.1.0"
 description = "Async Python client for the Agamemnon REST API"
 readme = "README.md"
 license = { text = "MIT" }
-requires-python = ">=3.10"
+requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.27,<1",
     # HTTPX uses AnyIO; this floor carries the CVE-2026-63374 fix.
@@ -19,8 +19,8 @@ dependencies = [
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8.0,<9",
-    "pytest-asyncio>=0.23,<0.26",
+    "pytest>=9.0.3,<10",
+    "pytest-asyncio>=0.23,<2",
     "pytest-cov>=5.0,<6",
     "pytest-timeout>=2.3,<3",
     "respx>=0.21,<1",
@@ -42,8 +42,8 @@ Repository = "https://github.com/HomericIntelligence/Agamemnon"
 [dependency-groups]
 dev = [
     "HomericIntelligence-Agamemnon-Orchestration",
-    "pytest>=8.0,<9",
-    "pytest-asyncio>=0.23,<0.26",
+    "pytest>=9.0.3,<10",
+    "pytest-asyncio>=0.23,<2",
     "pytest-cov>=5.0,<6",
     "pytest-timeout>=2.3,<3",
     "respx>=0.21,<1",
@@ -52,19 +52,22 @@ dev = [
     "pyyaml>=6.0,<7",
 ]
 lint = [
-    # pip-audit and its transitive msgpack floor only publish wheels for
-    # Python >=3.10. Keep their existing markers explicit; this now matches
+    # The audit toolchain and patched filelock require Python 3.11+, matching
     # the client library's minimum supported interpreter.
-    "pip-audit>=2.8; python_version >= '3.10'",
+    "pip-audit>=2.8; python_version >= '3.11'",
     # Pinned to the first release carrying the PYSEC-2026-3721 fix (the GitHub
     # advisory database lists 26.2 as the fixed version). pip 26.1.2 is flagged
     # by security/dependency-scan and blocks all open PRs — see #495.
-    "pip>=26.2; python_version >= '3.10'",
+    "pip>=26.2; python_version >= '3.11'",
     # Transitive dep of pip-audit (via cachecontrol). Pinned to the first
     # patched release for GHSA-6v7p-g79w-8964 (use-after-free DoS, CVSS 7.5);
     # msgpack <= 1.2.0 is flagged by security/dependency-scan and blocks all
-    # open PRs.
-    "msgpack>=1.2.1; python_version >= '3.10'",
+    # open PRs. The 1.2.3 floor also covers the newer advisory.
+    "msgpack>=1.2.3; python_version >= '3.11'",
+    # Required vulnerability floors for the locked audit environment.
+    "certifi>=2026.10.18; python_version >= '3.11'",
+    "filelock>=4.2.1; python_version >= '3.11'",
+    "urllib3>=2.8.0; python_version >= '3.11'",
 ]
 
 [tool.uv.sources]
@@ -85,7 +88,7 @@ select = ["E", "F", "I", "UP"]
 
 [tool.mypy]
 strict = true
-python_version = "3.10"
+python_version = "3.11"
 packages = ["agamemnon_client"]
 
 [[tool.mypy.overrides]]

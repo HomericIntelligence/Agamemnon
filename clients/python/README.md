@@ -6,9 +6,9 @@ Async Python client for the [Agamemnon](https://github.com/HomericIntelligence/A
 
 ## Installation
 
-Requires Python 3.10 or newer. The client requires AnyIO 4.14.2 or newer to
-include the CVE-2026-63374 fix. The patched upstream release does not support
-Python 3.9, so the client no longer supports that interpreter.
+Requires Python 3.11 or newer. The client requires AnyIO 4.14.2 or newer to
+include the CVE-2026-63374 fix. Python 3.11 is also required by the patched
+filelock dependency floor; Python 3.9 and 3.10 are not supported.
 
 ```bash
 pip install HomericIntelligence-Agamemnon

@@ -60,9 +60,19 @@ class FailingGitHub : public MockGitHubClient {
 class DelayedFleetCreateGitHub : public FailingGitHub {
  public:
   bool delay_next_fleet_create = false;
+  bool lose_next_fence_ack = false;
   int fleet_create_attempts = 0;
   std::optional<Call> pending_fleet_create;
   json fence_at_first_post;
+
+  ImportFence import_write_fence(const std::string& branch, const std::string& key,
+                                 const json& document, const std::optional<std::string>& expected,
+                                 ImportContext& context) override {
+    auto confirmed = FailingGitHub::import_write_fence(branch, key, document, expected, context);
+    if (std::exchange(lose_next_fence_ack, false))
+      throw std::runtime_error("fixture: conditional fence committed but readback was lost");
+    return confirmed;
+  }
 
   std::string create_issue(std::string_view title, std::string_view body,
                            std::string_view label) override {
@@ -398,6 +408,74 @@ TEST(FleetPersistence, UnresolvedCreationQuarantinesDependentAdmissionAndCommand
   EXPECT_EQ(restored.get("pools", "pool").at("id"), "pool");
   restored.create("workers", {{"id", "dependent"}, {"poolId", "pool"}, {"capacity", 1}});
   EXPECT_EQ(restored.command("sessions", "session", "start", command).at("status"), "pending");
+  ASSERT_EQ(publisher.calls.size(), 1u);
+  EXPECT_EQ(publisher.calls[0].subject, "hi.fleet.control.worker");
+}
+
+TEST(FleetPersistence, LostInitialFenceAcknowledgmentQuarantinesUntilExactRecovery) {
+  auto github = std::make_shared<DelayedFleetCreateGitHub>();
+  Store store(github);
+  FakeNatsPublisher publisher;
+  const auto service = [&] {
+    return FleetService(store, publisher, nullptr, "", nullptr, json::object(), json::object(),
+                        json::object(), "fleet-state");
+  };
+  auto initial = service();
+  initial.create("pools", {{"id", "pool"}, {"capacity", 2}});
+  initial.create("workers", {{"id", "worker"}, {"poolId", "pool"}, {"capacity", 1}});
+  initial.create("sessions", {{"id", "session"},
+                              {"workerId", "worker"},
+                              {"agentId", "agent"},
+                              {"workspace", "/work/session"}});
+  const json command{{"commandId", "start"},
+                     {"idempotencyKey", "start"},
+                     {"generation", 1},
+                     {"payload", json::object()}};
+  const json blocked{{"id", "blocked-pool"}, {"capacity", 1}};
+  github->lose_next_fence_ack = true;
+  EXPECT_THROW(initial.create("pools", blocked), std::runtime_error);
+  ASSERT_EQ(github->fleet_create_attempts, 3);
+  ASSERT_EQ(github->import_fences.size(), 1u);
+  EXPECT_EQ(github->import_fences.begin()->second.document.at("phase"), "creating");
+
+  expect_fleet_unavailable([&] { return initial.get("pools", "pool"); });
+  expect_fleet_unavailable([&] { return initial.list("workers"); });
+  expect_fleet_unavailable(
+      [&] { return initial.command("sessions", "session", "start", command); });
+  EXPECT_EQ(github->fleet_create_attempts, 3);
+  EXPECT_TRUE(publisher.calls.empty());
+
+  auto restarted = service();
+  expect_fleet_unavailable([&] { return restarted.get("pools", "pool"); });
+  expect_fleet_unavailable(
+      [&] { return restarted.command("sessions", "session", "start", command); });
+  EXPECT_THROW(restarted.create("pools", blocked), FleetError);
+  EXPECT_EQ(github->fleet_create_attempts, 3);
+  EXPECT_TRUE(publisher.calls.empty());
+
+  const auto attempt = github->import_fences.begin()->second.document;
+  const json canonical{{"schema", "hi/fleet/v1"},
+                       {"kind", "pools"},
+                       {"record",
+                        {{"id", "blocked-pool"},
+                         {"kind", "pools"},
+                         {"schema", "hi/fleet/v1"},
+                         {"status", "created"},
+                         {"generation", 1},
+                         {"createdAt", now_iso8601()},
+                         {"claimStatus", "unclaimed"},
+                         {"lastActivityAt", nullptr},
+                         {"waitingReason", nullptr}}},
+                       {"commands", json::array()},
+                       {"events", json::array()},
+                       {"creationAttemptId", attempt.at("attemptId")}};
+  github->MockGitHubClient::create_issue(
+      "fleet: pools/blocked-pool",
+      "## AgamemnonEntity: fleet\n\n```json\n" + canonical.dump() + "\n```\n", "agamemnon-fleet");
+  EXPECT_EQ(restarted.create("pools", blocked).at("id"), "blocked-pool");
+  EXPECT_EQ(github->fleet_create_attempts, 3);
+  EXPECT_EQ(restarted.get("pools", "pool").at("id"), "pool");
+  EXPECT_EQ(restarted.command("sessions", "session", "start", command).at("status"), "pending");
   ASSERT_EQ(publisher.calls.size(), 1u);
   EXPECT_EQ(publisher.calls[0].subject, "hi.fleet.control.worker");
 }

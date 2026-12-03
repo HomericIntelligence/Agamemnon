@@ -390,13 +390,13 @@ json FleetService::create(const std::string& kind, const json& body) {
                       {"id", id},
                       {"request", body},
                       {"backingIssue", nullptr}};
-  // A single current attempt quarantines every Fleet operation until it links
-  // to the exact canonical issue, including after controller restart.
-  const auto confirmed =
-      write_creation_fence_(creating, fence ? std::optional(fence->sha) : std::nullopt, context);
-  loaded_ = false;
   Entry entry;
   try {
+    // Fence acknowledgement uncertainty must invalidate the cache before the
+    // first conditional mutation, not only after the issue POST begins.
+    loaded_ = false;
+    const auto confirmed =
+        write_creation_fence_(creating, fence ? std::optional(fence->sha) : std::nullopt, context);
     persist_(entry, std::move(document), "created");
     const auto issue = entry.issue;
     auto result = entry.document.at("record");
