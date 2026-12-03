@@ -143,10 +143,10 @@ int main(int argc, char** argv) {
       const std::unique_ptr<char, decltype(&std::free)> resolved(realpath(argv[1], nullptr),
                                                                  &std::free);
       require(root && resolved, "capture path must resolve");
-      std::string prefix(root.get());
-      if (!prefix.ends_with('/')) prefix += '/';
+      std::string capture_prefix(root.get());
+      if (!capture_prefix.ends_with('/')) capture_prefix += '/';
       const std::string path(resolved.get());
-      require(path.size() > prefix.size() && path.starts_with(prefix) &&
+      require(path.size() > capture_prefix.size() && path.starts_with(capture_prefix) &&
                   std::filesystem::is_regular_file(path),
               "capture path must name a regular file beneath the working directory");
       std::ifstream input(path);
