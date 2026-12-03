@@ -8,18 +8,19 @@ version = "0.1.0"
 description = "Async Python client for the Agamemnon REST API"
 readme = "README.md"
 license = { text = "MIT" }
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 dependencies = [
     "httpx>=0.27,<1",
+    # HTTPX uses AnyIO; this floor carries the CVE-2026-63374 fix.
+    "anyio>=4.14.2,<5",
     "pydantic>=2.0,<3",
-    "eval_type_backport>=0.2; python_version < '3.10'",
     "nats-py>=2.6,<3",
 ]
 
 [project.optional-dependencies]
 dev = [
-    "pytest>=8.0,<9",
-    "pytest-asyncio>=0.23,<0.26",
+    "pytest>=9.0.3,<10",
+    "pytest-asyncio>=0.23,<2",
     "pytest-cov>=5.0,<6",
     "pytest-timeout>=2.3,<3",
     "respx>=0.21,<1",
@@ -41,8 +42,8 @@ Repository = "https://github.com/HomericIntelligence/Agamemnon"
 [dependency-groups]
 dev = [
     "HomericIntelligence-Agamemnon-Orchestration",
-    "pytest>=8.0,<9",
-    "pytest-asyncio>=0.23,<0.26",
+    "pytest>=9.0.3,<10",
+    "pytest-asyncio>=0.23,<2",
     "pytest-cov>=5.0,<6",
     "pytest-timeout>=2.3,<3",
     "respx>=0.21,<1",
@@ -51,22 +52,22 @@ dev = [
     "pyyaml>=6.0,<7",
 ]
 lint = [
-    # pip-audit and its transitive msgpack floor only publish wheels for
-    # Python >=3.10; the audit runs on modern CI runners, so the group is
-    # marked accordingly. The client library itself still supports 3.9 — only
-    # this dev/audit tooling group is gated. (Under pixi this was a separate
-    # `lint` solve-group; uv shares the project's requires-python, hence the
-    # explicit markers.)
-    "pip-audit>=2.8; python_version >= '3.10'",
+    # The audit toolchain and patched filelock require Python 3.11+, matching
+    # the client library's minimum supported interpreter.
+    "pip-audit>=2.8; python_version >= '3.11'",
     # Pinned to the first release carrying the PYSEC-2026-3721 fix (the GitHub
     # advisory database lists 26.2 as the fixed version). pip 26.1.2 is flagged
     # by security/dependency-scan and blocks all open PRs — see #495.
-    "pip>=26.2; python_version >= '3.10'",
+    "pip>=26.2; python_version >= '3.11'",
     # Transitive dep of pip-audit (via cachecontrol). Pinned to the first
     # patched release for GHSA-6v7p-g79w-8964 (use-after-free DoS, CVSS 7.5);
     # msgpack <= 1.2.0 is flagged by security/dependency-scan and blocks all
-    # open PRs.
-    "msgpack>=1.2.1; python_version >= '3.10'",
+    # open PRs. The 1.2.3 floor also covers the newer advisory.
+    "msgpack>=1.2.3; python_version >= '3.11'",
+    # Required vulnerability floors for the locked audit environment.
+    "certifi>=2026.10.18; python_version >= '3.11'",
+    "filelock>=4.2.1; python_version >= '3.11'",
+    "urllib3>=2.8.0; python_version >= '3.11'",
 ]
 
 [tool.uv.sources]
@@ -80,14 +81,14 @@ packages = ["src/agamemnon_client"]
 
 [tool.ruff]
 line-length = 100
-target-version = "py39"
+target-version = "py310"
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "UP"]
 
 [tool.mypy]
 strict = true
-python_version = "3.9"
+python_version = "3.11"
 packages = ["agamemnon_client"]
 
 [[tool.mypy.overrides]]
@@ -98,11 +99,8 @@ module = [
 ignore_missing_imports = true
 
 # Do not type-check the internals of third-party async runtime libraries.
-# Under uv (ADR-018) the resolver selects a current anyio whose source uses
-# `match` statements; with our `python_version = "3.9"` target mypy would flag
-# that 3.10 syntax inside the installed package. anyio is pulled in only
-# transitively (httpx / respx) and its own type-correctness is not our concern,
-# so skip following imports into it. (pixi's older pinned anyio hid this.)
+# AnyIO supplies HTTPX's async runtime. Its source is outside this package's
+# type-check scope; the declared dependency floor also constrains HTTPX / respx.
 [[tool.mypy.overrides]]
 module = ["anyio.*"]
 follow_imports = "skip"
