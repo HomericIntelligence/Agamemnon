@@ -121,7 +121,11 @@ run_in_container() {
         )
     fi
 
-    "${CONTAINER_ENGINE}" run --rm \
+    # `-i` keeps stdin attached. Without it conan runs Debug source builds
+    # (conancenter ships no Debug binaries) with an unusable stdin, and
+    # libcurl's autotools configure dies at "cat: -: No such file or
+    # directory" while writing config.status.
+    "${CONTAINER_ENGINE}" run --rm -i \
         "${engine_flags[@]}" \
         "${git_flags[@]}" \
         --volume "${PROJECT_ROOT}:/workspace:Z" \
