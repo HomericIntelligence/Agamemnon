@@ -1,3 +1,4 @@
+#include "agamemnon/fake_fleet_database.hpp"
 #include "agamemnon/fake_nats_publisher.hpp"
 #include "agamemnon/fleet.hpp"
 #include "agamemnon/hmas_types.hpp"
@@ -249,9 +250,10 @@ TEST(ProjectsProjection, FailedDerivedBoardDoesNotChangeDurableAdmissionAuthorit
   auto projection = std::make_shared<ProjectProjection>(github, config());
   ASSERT_EQ(projection->reconcile()["state"], "degraded");
   Store store(github);
+  auto db = std::make_shared<FakeFleetDatabase>();
   FakeNatsPublisher publisher;
   FleetService fleet(store, publisher, nullptr, "", projection, json::object(), json::object(),
-                     json::object(), "fleet-state");
+                     json::object(), db);
   fleet.create("pools", {{"id", "pool"}, {"capacity", 1}});
   fleet.create("workers", {{"id", "worker"}, {"poolId", "pool"}, {"capacity", 1}});
   fleet.create("sessions", {{"id", "session"},
@@ -264,7 +266,7 @@ TEST(ProjectsProjection, FailedDerivedBoardDoesNotChangeDurableAdmissionAuthorit
                                {"generation", 1},
                                {"payload", json::object()}});
   EXPECT_EQ(result["status"], "pending");
-  EXPECT_FALSE(github->updated_bodies.empty());
+  EXPECT_GT(db->writes, 0);
   EXPECT_EQ(fleet.projects_health()["state"], "degraded");
   EXPECT_EQ(store.get_hmas_task("task-1")->state, TaskState::InProgress);
 }

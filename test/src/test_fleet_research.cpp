@@ -1,4 +1,5 @@
 #include "agamemnon/auth.hpp"
+#include "agamemnon/fake_fleet_database.hpp"
 #include "agamemnon/fake_nats_publisher.hpp"
 #include "agamemnon/fleet.hpp"
 #include "agamemnon/fleet_issue.hpp"
@@ -1315,9 +1316,17 @@ TEST_F(FleetResearchConfigured, ConcurrentImportsSerializeOneDurableIdentity) {
       peer.set_read_timeout(5);
       peer.set_default_headers({{"Authorization", "Bearer research-import-test-key"}});
       start.arrive_and_wait();
-      const auto response =
-          peer.Post("/v1/fleet/research-intakes", valid_request(), "application/json");
-      statuses[index] = response ? response->status : 0;
+      // A connect failure never reached the server, so retrying it cannot
+      // create a second import; real statuses are never retried.
+      for (int attempt = 0; attempt < 5; ++attempt) {
+        const auto response =
+            peer.Post("/v1/fleet/research-intakes", valid_request(), "application/json");
+        if (response) {
+          statuses[index] = response->status;
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
     });
   }
   for (auto& thread : threads) thread.join();
@@ -1788,7 +1797,9 @@ TEST(ResearchIntakeConfiguration, EnabledRouteRejectsPermissiveMiddleware) {
 
 TEST_F(FleetResearchConfigured, ExistingFleetControlsKeepTheImportedTaskAndProvenance) {
   ASSERT_EQ(post(valid_request())->status, 201);
-  FleetService fleet(store, publisher, &orchestrator, "operator-resolution-key");
+  FleetService fleet(store, publisher, &orchestrator, "operator-resolution-key", nullptr,
+                     json::object(), json::object(), json::object(),
+                     std::make_shared<FakeFleetDatabase>());
   fleet.create("pools", {{"id", "pool"}, {"capacity", 1}});
   fleet.create("workers",
                {{"id", "worker"}, {"poolId", "pool"}, {"capacity", 1}, {"host", "laptop"}});

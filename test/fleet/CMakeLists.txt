@@ -13,19 +13,23 @@ find_library(PROMETHEUS_LIBRARY prometheus-cpp-core REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(CURL REQUIRED)
 find_package(Threads REQUIRED)
+# The fleet database tests link the system libpq (pg_config locates it); the
+# main build gets a static libpq from conan instead (Refs #530).
+find_path(PQ_INCLUDE libpq-fe.h PATH_SUFFIXES include postgresql include/postgresql REQUIRED)
+find_library(PQ_LIBRARY pq REQUIRED)
 set(ROOT ${CMAKE_CURRENT_LIST_DIR}/../..)
 set(CORE_SOURCES routes fleet_research fleet_issue fleet_issue_config store github_client github_webhook auth rate_limiter metrics
     orchestrator hmas_types planning_breakdown state_machine circuit_breaker dead_letter_queue)
 foreach(SOURCE IN LISTS CORE_SOURCES)
   list(APPEND SOURCES ${ROOT}/src/${SOURCE}.cpp)
 endforeach()
-list(APPEND SOURCES ${ROOT}/src/fleet.cpp ${ROOT}/src/fleet_build.cpp ${ROOT}/src/fleet_build_logs.cpp ${ROOT}/src/fleet_build_config.cpp ${ROOT}/src/projects.cpp ${ROOT}/src/durable_epics.cpp)
+list(APPEND SOURCES ${ROOT}/src/fleet.cpp ${ROOT}/src/fleet_build.cpp ${ROOT}/src/fleet_build_logs.cpp ${ROOT}/src/fleet_build_config.cpp ${ROOT}/src/pg_fleet_database.cpp ${ROOT}/src/projects.cpp ${ROOT}/src/durable_epics.cpp)
 add_library(fleet_native_core STATIC ${SOURCES} ${ROOT}/src/agents/agent_envelope.cpp)
 target_include_directories(fleet_native_core PUBLIC ${ROOT}/include ${ROOT}/src)
 target_include_directories(fleet_native_core SYSTEM PUBLIC
-    ${JSON_INCLUDE} ${HTTPLIB_INCLUDE} ${PROMETHEUS_INCLUDE})
+    ${JSON_INCLUDE} ${HTTPLIB_INCLUDE} ${PROMETHEUS_INCLUDE} ${PQ_INCLUDE})
 target_link_libraries(fleet_native_core PUBLIC
-    ${PROMETHEUS_LIBRARY} OpenSSL::SSL OpenSSL::Crypto CURL::libcurl Threads::Threads)
+    ${PROMETHEUS_LIBRARY} ${PQ_LIBRARY} OpenSSL::SSL OpenSSL::Crypto CURL::libcurl Threads::Threads)
 add_executable(fleet_contract_tests ${ROOT}/test/src/test_fleet.cpp
     ${ROOT}/test/src/test_fleet_build.cpp
     ${ROOT}/test/src/test_fleet_build_config.cpp
@@ -48,6 +52,17 @@ target_link_libraries(fleet_contract_tests PRIVATE fleet_native_core ${GTEST_MAI
 add_test(NAME fleet_contract COMMAND fleet_contract_tests)
 add_executable(fleet_fact_import import_bridge_facts.cpp)
 target_link_libraries(fleet_fact_import PRIVATE fleet_native_core)
+
+# Fleet database tests (Refs #530): a real PostgreSQL instance is launched by
+# private_postgres.py for one ephemeral database per test run.
+add_executable(fleet_pg_tests ${ROOT}/test/src/test_fleet_pg.cpp)
+target_include_directories(fleet_pg_tests SYSTEM PRIVATE ${GTEST_INCLUDE} ${PQ_INCLUDE})
+target_link_libraries(fleet_pg_tests PRIVATE fleet_native_core ${GTEST_MAIN_LIBRARY}
+    ${GTEST_LIBRARY} ${PQ_LIBRARY})
+find_package(Python3 REQUIRED COMPONENTS Interpreter)
+add_test(NAME fleet_pg COMMAND ${Python3_EXECUTABLE}
+    ${CMAKE_CURRENT_LIST_DIR}/private_postgres.py $<TARGET_FILE:fleet_pg_tests>)
+set_tests_properties(fleet_pg PROPERTIES LABELS "integration" TIMEOUT 120 RUN_SERIAL TRUE)
 
 set(FLEET_NATIVE_NATS_PREFIX "" CACHE PATH "Optional existing nats.c build; never fetched here")
 if(FLEET_NATIVE_NATS_PREFIX)

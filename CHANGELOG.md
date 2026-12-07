@@ -8,6 +8,13 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- `feat(fleet)`: store fleet state in a PostgreSQL database co-located with
+  Agamemnon, moving the durable record for pools, workers, sessions,
+  executions, build jobs, commands, and events off GitHub issues onto one
+  table per record kind keyed by resource id plus generation, with command and
+  event projections and conditional database creation fences, launched
+  alongside the controller by docker-compose (Refs #530).
+
 - `feat(fleet)`: import an explicitly selected planned GitHub issue from an
   operator registry as a durable Pending implementation leaf, preserving the
   canonical work issue and keeping worker admission separate (Refs #510).

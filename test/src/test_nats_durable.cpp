@@ -298,7 +298,7 @@ TEST_F(PrivateJetStream, FleetControlAndFactsUseDurableMyrmidonStream) {
   auto github = std::make_shared<MockGitHubClient>();
   Store store(github);
   FleetService fleet(store, publisher, nullptr, "", nullptr, json::object(), json::object(),
-                     json::object(), "fleet-state");
+                     json::object(), nullptr);
   fleet.create("pools", {{"id", "pool"}, {"capacity", 1}});
   fleet.create("workers", {{"id", "worker-1"}, {"poolId", "pool"}, {"capacity", 1}});
   fleet.create("sessions", {{"id", "interactive"},

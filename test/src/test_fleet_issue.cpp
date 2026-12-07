@@ -1,4 +1,5 @@
 #include "agamemnon/auth.hpp"
+#include "agamemnon/fake_fleet_database.hpp"
 #include "agamemnon/fake_nats_publisher.hpp"
 #include "agamemnon/fleet.hpp"
 #include "agamemnon/fleet_issue.hpp"
@@ -616,7 +617,15 @@ TEST_F(FleetIssueConfigured, MissingImportedStateCannotHydrateOrAcquireFleetClai
   ASSERT_TRUE(original.fleet_claim.is_null());
 
   Store restarted{github, config};
-  FleetService fleet{restarted, publisher, nullptr, "fixture-operator-key"};
+  FleetService fleet{restarted,
+                     publisher,
+                     nullptr,
+                     "fixture-operator-key",
+                     nullptr,
+                     json::object(),
+                     json::object(),
+                     json::object(),
+                     std::make_shared<FakeFleetDatabase>()};
   fleet.create("pools", {{"id", "fixture-laptop"}, {"capacity", 1}});
   fleet.create("workers", {{"id", "fixture-worker"},
                            {"poolId", "fixture-laptop"},
@@ -699,7 +708,15 @@ TEST_F(FleetIssueConfigured, ExportsActualImportAndCanonicalOwnerTransition) {
   ASSERT_EQ(pending->status, 200);
   ASSERT_EQ(json::parse(pending->body).at("state"), "Pending");
   ASSERT_TRUE(publisher.calls.empty());
-  FleetService fleet{store, publisher, &orchestrator, "fixture-operator-key"};
+  FleetService fleet{store,
+                     publisher,
+                     &orchestrator,
+                     "fixture-operator-key",
+                     nullptr,
+                     json::object(),
+                     json::object(),
+                     json::object(),
+                     std::make_shared<FakeFleetDatabase>()};
   fleet.create("pools", {{"id", "fixture-laptop"}, {"capacity", 1}});
   fleet.create("workers", {{"id", "fixture-worker"},
                            {"poolId", "fixture-laptop"},

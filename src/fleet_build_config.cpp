@@ -57,7 +57,7 @@ json read_configuration(const std::string& selected) {
     directory.replace(
         ::openat(directory.get(), part.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
   }
-  struct stat named {};
+  struct stat named{};
   if (::fstatat(directory.get(), path.filename().c_str(), &named, AT_SYMLINK_NOFOLLOW) != 0)
     invalid();
   // Reject special files before opening them, including Darwin's /dev/fd
@@ -65,7 +65,7 @@ json read_configuration(const std::string& selected) {
   private_file(named);
   Descriptor input(::openat(directory.get(), path.filename().c_str(),
                             O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
-  struct stat opened {};
+  struct stat opened{};
   if (::fstat(input.get(), &opened) != 0) invalid();
   private_file(opened);
   if (named.st_dev != opened.st_dev || named.st_ino != opened.st_ino) invalid();
@@ -81,7 +81,7 @@ json read_configuration(const std::string& selected) {
     if (static_cast<std::size_t>(count) > max_bytes - bytes.size()) invalid();
     bytes.append(buffer.data(), static_cast<std::size_t>(count));
   }
-  struct stat after {};
+  struct stat after{};
   if (::fstat(input.get(), &after) != 0) invalid();
   private_file(after);
   if (after.st_size != opened.st_size || bytes.size() != static_cast<std::size_t>(after.st_size))
@@ -102,21 +102,17 @@ json read_configuration(const std::string& selected) {
 }  // namespace
 
 BuildConfiguration load_build_configuration(const std::optional<std::string>& path,
-                                            bool durable_persistence, bool authenticated_api,
-                                            const std::optional<std::string>& state_branch) {
-  if (!path && !state_branch) return {};
+                                            bool durable_persistence, bool authenticated_api) {
+  if (!path) return {};
   try {
     if (!durable_persistence || !authenticated_api) invalid();
-    if (state_branch) validate_github_state_branch(*state_branch);
-    if (!path) return {json::object(), json::object(), *state_branch};
     const auto document = read_configuration(*path);
     if (!document.is_object() || document.size() != 3 ||
         document.value("schema", json()) != "hi/fleet/build-configuration/v1" ||
         !document.contains("catalog") || !document.contains("authorities"))
       invalid();
     fleet_build::validate_configuration(document.at("catalog"), document.at("authorities"));
-    if (!document.at("catalog").empty() && !state_branch) invalid();
-    return {document.at("catalog"), document.at("authorities"), state_branch.value_or("")};
+    return {document.at("catalog"), document.at("authorities")};
   } catch (const std::exception&) {
     // Parser, filesystem and semantic errors can contain operator data.
     invalid();
