@@ -60,6 +60,25 @@ class FleetDatabase {
   virtual FleetFence write_fence(const std::string& fence_key, const nlohmann::json& document,
                                  const std::optional<std::string>& expected_token) = 0;
 
+  // ── HMAS task packets ──────────────────────────────────────────────────
+  // An HMAS task packet is execution state, not a task: its durable record is
+  // this database and no GitHub issue is created to carry it. The canonical
+  // planned issue a packet references stays the only GitHub artifact. Packet
+  // documents are the raw hmas_task_to_json output — they carry no fleet
+  // record/commands/events wrapper and no generation CAS protocol (Store
+  // serializes packet writes under its own mutex).
+
+  /// Load every HMAS task packet document, ordered by durable row identifier.
+  virtual std::vector<FleetRecordRow> load_hmas_tasks() = 0;
+
+  /// Insert an HMAS task packet; returns its durable row reference.
+  /// A duplicate record id is refused, replacing the issue-POST creation fence.
+  virtual std::string create_hmas_task(const std::string& record_id,
+                                       const nlohmann::json& document) = 0;
+
+  /// Replace an existing HMAS task packet's document.
+  virtual void update_hmas_task(const std::string& record_ref, const nlohmann::json& document) = 0;
+
  protected:
   FleetDatabase() = default;
 };

@@ -79,6 +79,8 @@ class FleetRoutes : public ::testing::Test {
   std::thread listener;
 
   void SetUp() override {
+    // HMAS task packets are execution state in the fleet database.
+    store.set_fleet_database(db);
     auto fleet =
         std::make_shared<FleetService>(store, publisher, &orchestrator, "test-operator-key",
                                        nullptr, json::object(), json::object(), json::object(), db);
@@ -431,41 +433,45 @@ TEST(FleetPersistence, LostInitialFenceAcknowledgmentQuarantinesUntilExactRecove
 }
 
 TEST(FleetPersistence, HmasFailedWriteLeavesConfirmedStateUntouched) {
-  auto github = std::make_shared<FailingGitHub>();
-  Store store(github);
+  auto db = std::make_shared<FakeFleetDatabase>();
+  Store store;
+  store.set_fleet_database(db);
   HmasTask task{};
   task.layer = HmasLayer::L3_TaskAgent;
   task.state = TaskState::Pending;
   task.id = "work-1";
   task.state = TaskState::Pending;
   store.create_hmas_task(task);
-  github->fail_update = true;
+  db->fail_all_hmas_updates = true;
   EXPECT_THROW(store.update_hmas_task_state(task.id, TaskState::InProgress), std::runtime_error);
   ASSERT_TRUE(store.get_hmas_task(task.id));
   EXPECT_EQ(store.get_hmas_task(task.id)->state, TaskState::Pending);
 }
 
-TEST(FleetPersistence, EmptyGitHubAcknowledgmentCannotCreateHmasTask) {
-  auto github = std::make_shared<FailingGitHub>();
-  Store store(github);
+TEST(FleetPersistence, EmptyDatabaseAcknowledgmentCannotCreateHmasTask) {
+  auto db = std::make_shared<FakeFleetDatabase>();
+  Store store;
+  store.set_fleet_database(db);
   HmasTask task{};
   task.id = "work-1";
-  github->empty_create = true;
+  db->empty_hmas_create = true;
   EXPECT_THROW(store.create_hmas_task(task), std::runtime_error);
   EXPECT_FALSE(store.get_hmas_task(task.id));
+  EXPECT_TRUE(db->hmas_records.empty());
 }
 
 TEST(FleetPersistence, UncertainHmasCreationRehydratesBeforeRetry) {
-  auto github = std::make_shared<FailingGitHub>();
-  Store store(github);
+  auto db = std::make_shared<FakeFleetDatabase>();
+  Store store;
+  store.set_fleet_database(db);
   HmasTask task{};
   task.id = "uncertain-create";
-  github->fail_create_after_commit = true;
+  db->fail_create_after_commit = true;
   EXPECT_THROW(store.create_hmas_task(task), std::runtime_error);
-  github->fail_create_after_commit = false;
+  db->fail_create_after_commit = false;
   ASSERT_TRUE(store.get_hmas_task(task.id).has_value());
   EXPECT_THROW(store.create_hmas_task(task), std::runtime_error);
-  EXPECT_EQ(github->created_issues.size(), 1u);
+  EXPECT_EQ(db->hmas_records.size(), 1u);
 }
 
 TEST_F(FleetRoutes, MalformedDurableRecordReportsPersistenceFailure) {
@@ -737,15 +743,16 @@ TEST_F(FleetRoutes, InputCompletionDoesNotReleaseRunningSessionClaim) {
 }
 
 TEST(FleetPersistence, EscalationAndReplacementRollBackOnWriteFailure) {
-  auto github = std::make_shared<FailingGitHub>();
-  Store store(github);
+  auto db = std::make_shared<FakeFleetDatabase>();
+  Store store;
+  store.set_fleet_database(db);
   HmasTask task{};
   task.layer = HmasLayer::L3_TaskAgent;
   task.state = TaskState::Pending;
   task.id = "work-1";
   task.brief_id = "brief-1";
   store.create_hmas_task(task);
-  github->fail_update = true;
+  db->fail_all_hmas_updates = true;
   EscalationRecord escalation{};
   EXPECT_THROW(store.update_hmas_task_state_and_record_escalation(task.id, TaskState::InProgress,
                                                                   escalation),
@@ -885,6 +892,7 @@ TEST_F(FleetRoutes, FleetClaimRejectsLegacySplitBeforeCreatingChildren) {
 TEST_F(FleetRoutes, ConcurrentSplitAndFleetAdmissionHaveOneCanonicalWinner) {
   seed_session();
   const auto records = github->created_issues.size();
+  const auto packets = db->hmas_records.size();
   json split;
   int admission = 0;
   std::thread planning([&] {
@@ -902,18 +910,20 @@ TEST_F(FleetRoutes, ConcurrentSplitAndFleetAdmissionHaveOneCanonicalWinner) {
     EXPECT_EQ(admission, 202);
     EXPECT_TRUE(task->child_task_ids.empty());
     EXPECT_EQ(github->created_issues.size(), records);
+    EXPECT_EQ(db->hmas_records.size(), packets);
   } else {
     EXPECT_EQ(admission, 409);
     EXPECT_TRUE(task->fleet_claim.is_null());
     EXPECT_EQ(task->child_task_ids.size(), 1u);
-    EXPECT_EQ(github->created_issues.size(), records + 1);
+    EXPECT_EQ(github->created_issues.size(), records);
+    EXPECT_EQ(db->hmas_records.size(), packets + 1);
   }
 }
 
 TEST_F(FleetRoutes, FailedSplitParentWriteCannotCreateChildren) {
   seed_session();
   const auto records = github->created_issues.size();
-  github->fail_update = true;
+  db->fail_hmas_update = 1;  // the parent packet persist fails before any child create
   EXPECT_THROW(orchestrator.split_task("task-1", json::array({{{"title", "remainder"}}})),
                std::runtime_error);
   EXPECT_EQ(github->created_issues.size(), records);

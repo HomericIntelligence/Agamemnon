@@ -15,7 +15,8 @@ namespace agamemnon {
 /// In-memory FleetDatabase mirroring the conditional fence semantics the
 /// Fleet fixtures previously exercised through MockGitHubClient, including
 /// the failure injection the FailingGitHub fixture provided for the fleet
-/// record path. Store-side (HMAS task) writes keep using MockGitHubClient.
+/// record path. Store-side (HMAS task) writes use the dedicated packet
+/// methods below; no GitHub issue carries a packet.
 class FakeFleetDatabase : public FleetDatabase {
  public:
   struct Record {
@@ -101,6 +102,51 @@ class FakeFleetDatabase : public FleetDatabase {
       throw std::runtime_error("fixture: update response lost after commit");
   }
 
+  // HMAS task packet store: raw hmas_task_to_json documents, no fleet wrapper.
+  bool fail_hmas_create = false;       // create_hmas_task throws before commit
+  bool empty_hmas_create = false;      // create_hmas_task returns "" without committing
+  bool fail_all_hmas_updates = false;  // every update_hmas_task throws
+  int fail_hmas_update = 0;            // when > 0, exactly the Nth update_hmas_task throws
+
+  int hmas_create_attempts = 0;                  // create_hmas_task invocations
+  int hmas_update_attempts = 0;                  // update_hmas_task invocations
+  int hmas_writes = 0;                           // committed hmas writes (create + update)
+  std::map<std::string, json> hmas_records;      // durable ref -> packet document
+  std::map<std::string, std::string> hmas_refs;  // packet id -> durable ref
+
+  std::vector<FleetRecordRow> load_hmas_tasks() override {
+    std::vector<FleetRecordRow> rows;
+    for (const auto& [ref, document] : hmas_records) rows.push_back(FleetRecordRow{ref, document});
+    return rows;
+  }
+
+  std::string create_hmas_task(const std::string& record_id, const json& document) override {
+    ++hmas_create_attempts;
+    if (fail_hmas_create) throw std::runtime_error("fixture: hmas task create unavailable");
+    if (empty_hmas_create) return "";
+    // Mirror the database's record_id UNIQUE constraint.
+    if (hmas_refs.contains(record_id))
+      throw std::runtime_error("fixture: duplicate hmas task id: " + record_id);
+    const auto ref = std::to_string(++next_ref_);
+    hmas_records[ref] = document;
+    hmas_refs[record_id] = ref;
+    ++hmas_writes;
+    if (fail_create_after_commit)
+      throw std::runtime_error("fixture: create response lost after commit");
+    return ref;
+  }
+
+  void update_hmas_task(const std::string& record_ref, const json& document) override {
+    ++hmas_update_attempts;
+    if (fail_all_hmas_updates || (fail_hmas_update > 0 && hmas_update_attempts == fail_hmas_update))
+      throw std::runtime_error("fixture: hmas task update unavailable");
+    auto& record = hmas_records.at(record_ref);
+    hmas_refs.erase(record.value("id", ""));
+    hmas_refs[document.value("id", "")] = record_ref;
+    record = document;
+    ++hmas_writes;
+  }
+
   std::optional<FleetFence> read_fence(const std::string& fence_key) override {
     if (fail_fence_read) throw std::runtime_error("fixture: fence read unavailable");
     const auto found = fences.find(fence_key);
@@ -142,6 +188,11 @@ class FakeFleetDatabase : public FleetDatabase {
   std::string seed(const json& document) {
     return commit_record(document.at("kind").get<std::string>(),
                          document.at("record").at("id").get<std::string>(), document);
+  }
+
+  /// Insert an HMAS task packet directly (test seeding); returns its durable reference.
+  std::string seed_hmas(const std::string& record_id, const json& document) {
+    return create_hmas_task(record_id, document);
   }
 
  private:

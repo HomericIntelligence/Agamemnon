@@ -218,30 +218,6 @@ int main() {
   // ── HMAS Orchestrator ────────────────────────────────────────────────────
   agamemnon::Orchestrator orchestrator(store, nats);
   const char* resolution_key = std::getenv("AGAMEMNON_FLEET_RESOLUTION_KEY");
-  // Explicit configuration enables only a derived ProjectV2 view. Failure here
-  // is exposed through Fleet health and never substitutes for durable task state.
-  nlohmann::json project_config = nullptr;
-  // The launching operator selects this local file; no HTTP field supplies its path.
-  if (const char* path = std::getenv("AGAMEMNON_PROJECTS_CONFIG"); path && *path) {
-    try {
-      std::ifstream input(path);
-      if (!input) throw std::runtime_error("project configuration unreadable");
-      input >> project_config;
-    } catch (const std::exception&) {
-      project_config = nlohmann::json::object();
-    }
-  }
-  auto projects = std::make_shared<agamemnon::ProjectProjection>(gh_client, project_config);
-  std::jthread project_reconciler;
-  if (projects->health()["state"] == "pending") {
-    project_reconciler = std::jthread([projects](std::stop_token stop) {
-      while (!stop.stop_requested()) {
-        projects->reconcile();
-        for (int second = 0; second < 300 && !stop.stop_requested(); ++second)
-          std::this_thread::sleep_for(std::chrono::seconds(1));
-      }
-    });
-  }
   // ── Fleet database ────────────────────────────────────────────────────────
   // Fleet control records persist in PostgreSQL (Refs #530). The durable
   // record is the database; the NATS homeric-myrmidon stream remains only the
@@ -257,6 +233,35 @@ int main() {
       std::cerr << "[agamemnon] FATAL: fleet database is unavailable: " << error.what() << "\n";
       return 1;
     }
+  }
+  // HMAS task packets are execution state: their durable record is this
+  // database and no GitHub issue is created to carry one.
+  store.set_fleet_database(fleet_database);
+
+  // Explicit configuration enables only a derived ProjectV2 view. Failure here
+  // is exposed through Fleet health and never substitutes for durable task state.
+  nlohmann::json project_config = nullptr;
+  // The launching operator selects this local file; no HTTP field supplies its path.
+  if (const char* path = std::getenv("AGAMEMNON_PROJECTS_CONFIG"); path && *path) {
+    try {
+      std::ifstream input(path);
+      if (!input) throw std::runtime_error("project configuration unreadable");
+      input >> project_config;
+    } catch (const std::exception&) {
+      project_config = nlohmann::json::object();
+    }
+  }
+  auto projects =
+      std::make_shared<agamemnon::ProjectProjection>(gh_client, project_config, fleet_database);
+  std::jthread project_reconciler;
+  if (projects->health()["state"] == "pending") {
+    project_reconciler = std::jthread([projects](std::stop_token stop) {
+      while (!stop.stop_requested()) {
+        projects->reconcile();
+        for (int second = 0; second < 300 && !stop.stop_requested(); ++second)
+          std::this_thread::sleep_for(std::chrono::seconds(1));
+      }
+    });
   }
   auto fleet = std::make_shared<agamemnon::FleetService>(
       store, nats, &orchestrator, resolution_key ? resolution_key : "", projects,

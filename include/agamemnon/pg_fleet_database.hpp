@@ -33,6 +33,11 @@ class PgFleetDatabase final : public FleetDatabase {
   FleetFence write_fence(const std::string& fence_key, const nlohmann::json& document,
                          const std::optional<std::string>& expected_token) override;
 
+  std::vector<FleetRecordRow> load_hmas_tasks() override;
+  std::string create_hmas_task(const std::string& record_id,
+                               const nlohmann::json& document) override;
+  void update_hmas_task(const std::string& record_ref, const nlohmann::json& document) override;
+
  private:
   struct ConnectionDeleter {
     void operator()(PGconn* connection) const;

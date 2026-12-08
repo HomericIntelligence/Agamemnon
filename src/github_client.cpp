@@ -653,43 +653,6 @@ json CurlGitHubClient::import_plan_comment(const std::string& id, ImportContext&
       {{"id", id}}, context);
 }
 
-std::vector<json> CurlGitHubClient::import_list_issues(ImportContext& context) {
-  std::vector<json> results;
-  std::set<std::string> ids;
-  std::set<int> numbers;
-  for (int page = 1; page <= 27; ++page) {
-    const auto response = import_request_(
-        "GET",
-        "/repos/" + repo_ +
-            "/issues?state=all&labels=agamemnon-hmas-task&per_page=10&page=" + std::to_string(page),
-        {}, context);
-    require_import(response.status == 200);
-    const auto records = import_json(response.body, context);
-    require_import(records.is_array() && records.size() <= 10 &&
-                   results.size() + records.size() <= 256);
-    for (const auto& record : records) {
-      context.checkpoint();
-      require_import(
-          record.is_object() && record.dump().size() <= import_record_limit &&
-          record.value("node_id", json()).is_string() &&
-          !record["node_id"].get_ref<const std::string&>().empty() &&
-          record.value("number", json()).is_number_integer() && record["number"] > 0 &&
-          record["number"] <= std::numeric_limits<int>::max() &&
-          record.value("body", json()).is_string() &&
-          (record.value("state", json()) == "open" || record.value("state", json()) == "closed") &&
-          !record.contains("pull_request"));
-      require_import(ids.insert(record["node_id"].get<std::string>()).second &&
-                     numbers.insert(record["number"].get<int>()).second);
-      results.push_back(record);
-    }
-    if (records.size() < 10) {
-      context.checkpoint();
-      return results;
-    }
-  }
-  throw std::runtime_error("GitHub import enumeration incomplete");
-}
-
 std::optional<ImportFence> CurlGitHubClient::import_read_fence(const std::string& branch,
                                                                const std::string& key,
                                                                ImportContext& context) {
@@ -772,20 +735,5 @@ ImportFence CurlGitHubClient::write_fence_(const std::string& branch, const std:
   require_import(observed && observed->sha == ack["content"]["sha"].get<std::string>() &&
                  observed->document.dump() + "\n" == text);
   return *observed;
-}
-
-std::string CurlGitHubClient::import_create_issue(std::string_view title, std::string_view body,
-                                                  ImportContext& context) {
-  require_import(!title.empty() && title.size() <= 256 && body.size() <= import_record_limit);
-  const auto response = import_request_(
-      "POST", "/repos/" + repo_ + "/issues",
-      json{{"title", title}, {"body", body}, {"labels", json::array({"agamemnon-hmas-task"})}}
-          .dump(),
-      context);
-  require_import(response.status == 201);
-  const auto document = import_json(response.body, context);
-  require_import(document.is_object() && document.value("number", json()).is_number_integer() &&
-                 document["number"] > 0 && document["number"] <= std::numeric_limits<int>::max());
-  return std::to_string(document["number"].get<int>());
 }
 }  // namespace agamemnon

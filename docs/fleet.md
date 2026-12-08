@@ -18,14 +18,18 @@ for private local canaries. Its deployment default remains `0.0.0.0`.
 An explicit `NATS_URL` is the sole connection endpoint; the NATS client never
 tries a default broker before that configured endpoint.
 
-Fleet control records persist in the fleet database. `AGAMEMNON_DATABASE_URL`
+Fleet control records and HMAS task packets persist in the fleet database.
+`AGAMEMNON_DATABASE_URL`
 is a libpq connection string (for example
 `postgres://agamemnon:PASSWORD@postgres:5432/agamemnon`); the bundled
 docker-compose file starts a `postgres:16-alpine` service next to Agamemnon and
 wires this variable, keeping the password in `AGAMEMNON_DATABASE_PASSWORD`.
 On first connection the controller creates its schema idempotently (`CREATE
 TABLE IF NOT EXISTS` plus a `fleet_schema` version row); no separate migration
-step is required. Back up the database with the usual PostgreSQL tooling
+step is required. An HMAS task packet is execution state, not a task: its
+durable record is the database's `hmas_tasks` table and no GitHub issue is
+created to carry a packet — the canonical planned issue a packet references
+stays the only GitHub artifact. Back up the database with the usual PostgreSQL tooling
 (`pg_dump`/continuous archiving); it is the sole durable record of fleet
 state. Fleet requests return 503 when database persistence is absent or
 hydration is incomplete. Existing non-Fleet APIs retain their development

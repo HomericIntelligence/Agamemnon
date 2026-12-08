@@ -88,7 +88,15 @@ CREATE TABLE IF NOT EXISTS fleet_fences (
   document jsonb NOT NULL,
   revision bigint NOT NULL
 );
+CREATE TABLE IF NOT EXISTS hmas_tasks (
+  row_id bigint GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+  record_id text NOT NULL UNIQUE,
+  record jsonb NOT NULL,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now()
+);
 INSERT INTO fleet_schema(version) VALUES (1) ON CONFLICT (version) DO NOTHING;
+INSERT INTO fleet_schema(version) VALUES (2) ON CONFLICT (version) DO NOTHING;
 )sql";
 
 std::int64_t generation_of(const nlohmann::json& document) {
@@ -242,6 +250,38 @@ void PgFleetDatabase::update_record(const std::string& kind, const std::string& 
     write_commands_(kind, document.at("record"), document);
     write_events_(document.at("record"), document);
   });
+}
+
+std::vector<FleetRecordRow> PgFleetDatabase::load_hmas_tasks() {
+  std::vector<FleetRecordRow> rows;
+  auto result = exec_("SELECT row_id, record FROM hmas_tasks ORDER BY row_id");
+  const auto count = PQntuples(result.get());
+  for (int row = 0; row < count; ++row)
+    rows.push_back(FleetRecordRow{PQgetvalue(result.get(), row, 0),
+                                  nlohmann::json::parse(PQgetvalue(result.get(), row, 1))});
+  return rows;
+}
+
+std::string PgFleetDatabase::create_hmas_task(const std::string& record_id,
+                                              const nlohmann::json& document) {
+  // One statement is atomic; the record_id UNIQUE constraint refuses a packet
+  // whose creation fence already linked a row.
+  auto result =
+      exec_("INSERT INTO hmas_tasks (record_id, record) VALUES ($1, $2::jsonb) RETURNING row_id",
+            {record_id, document.dump()});
+  if (PQntuples(result.get()) != 1)
+    throw std::runtime_error("fleet database did not acknowledge the HMAS task insert");
+  return PQgetvalue(result.get(), 0, 0);
+}
+
+void PgFleetDatabase::update_hmas_task(const std::string& record_ref,
+                                       const nlohmann::json& document) {
+  auto result = exec_(
+      "UPDATE hmas_tasks SET record = $1::jsonb, updated_at = now() "
+      "WHERE row_id = $2",
+      {document.dump(), record_ref});
+  if (std::string(PQcmdTuples(result.get())) != "1")
+    throw std::runtime_error("fleet database HMAS task vanished before its update");
 }
 
 std::optional<FleetFence> PgFleetDatabase::read_fence(const std::string& fence_key) {

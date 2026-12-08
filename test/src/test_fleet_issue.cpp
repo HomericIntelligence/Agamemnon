@@ -44,13 +44,10 @@ class RetainedIssueGitHub : public MockGitHubClient {
  public:
   int lookups = 0;
   int fence_writes = 0;
-  int creates = 0;
-  bool lose_create_response = false;
   bool lose_creating_ack = false;
   bool lose_prepared_ack = false;
   bool reject_prepared = false;
   bool reject_creating = false;
-  std::function<void()> before_update;
   json work = {{"__typename", "Issue"}, {"id", "I_fixture"},
                {"number", 42},          {"url", "https://github.com/Example/Project/issues/42"},
                {"state", "OPEN"},       {"title", "Planned implementation"},
@@ -78,18 +75,6 @@ class RetainedIssueGitHub : public MockGitHubClient {
     ++lookups;
     EXPECT_EQ(id, "IC_fixture");
     return {{"node", comment}};
-  }
-  std::vector<json> list_issues_including_closed(std::string_view label) override {
-    std::vector<json> result;
-    for (const auto& [number, record] : created_issues)
-      if (record["label"] == label)
-        result.push_back(
-            {{"number", std::stoi(number)}, {"state", "open"}, {"body", record["body"]}});
-    return result;
-  }
-  std::vector<json> import_list_issues(ImportContext& context) override {
-    context.checkpoint();
-    return list_issues_including_closed("agamemnon-hmas-task");
   }
   std::optional<ImportFence> import_read_fence(const std::string& branch, const std::string& key,
                                                ImportContext& context) override {
@@ -119,16 +104,16 @@ class RetainedIssueGitHub : public MockGitHubClient {
       throw std::runtime_error("lost conditional response");
     return result;
   }
-  std::string import_create_issue(std::string_view title, std::string_view body,
-                                  ImportContext& context) override {
-    context.checkpoint();
-    ++creates;
-    if (lose_create_response) throw std::runtime_error("possible dispatched create");
-    return MockGitHubClient::create_issue(title, body, "agamemnon-hmas-task");
-  }
-  void update_issue_body(std::string_view number, std::string_view body) override {
+};
+
+/// The fleet database holding the imported HMAS task packets, with the
+/// update-boundary hook the busy-store deadline fixture blocks on.
+class RetainedPackets final : public FakeFleetDatabase {
+ public:
+  std::function<void()> before_update;
+  void update_hmas_task(const std::string& record_ref, const json& document) override {
     if (before_update) before_update();
-    MockGitHubClient::update_issue_body(number, body);
+    FakeFleetDatabase::update_hmas_task(record_ref, document);
   }
 };
 
@@ -145,6 +130,7 @@ HmasTask ordinary_task(const std::string& id) {
 class FleetIssueRoutes : public ::testing::Test {
  protected:
   std::shared_ptr<RetainedIssueGitHub> github = std::make_shared<RetainedIssueGitHub>();
+  std::shared_ptr<RetainedPackets> packets = std::make_shared<RetainedPackets>();
   std::shared_ptr<IssueImportConfiguration> config = configuration();
   Store store{github, config};
   FakeNatsPublisher publisher;
@@ -158,6 +144,7 @@ class FleetIssueRoutes : public ::testing::Test {
   virtual std::shared_ptr<FleetIssueService> issue_service() { return nullptr; }
 
   void SetUp() override {
+    store.set_fleet_database(packets);
     register_routes(server, store, publisher, limiter, auth, metrics, orchestrator, nullptr,
                     nullptr, issue_service());
     const auto port = server.bind_to_any_port("127.0.0.1");
@@ -190,6 +177,7 @@ class FleetIssueRoutes : public ::testing::Test {
     EXPECT_TRUE(github->calls.empty());
     EXPECT_TRUE(publisher.calls.empty());
     EXPECT_TRUE(github->created_issues.empty());
+    EXPECT_TRUE(packets->hmas_records.empty());
   }
 };
 
@@ -279,6 +267,7 @@ TEST_F(FleetIssueConfigured, OnePendingLeafThenReplayPreservesClaimAndCheckpoint
   task.state = TaskState::Completed;
   ASSERT_TRUE(store.update_hmas_task(task));
   Store restarted{github, config};
+  restarted.set_fleet_database(packets);
   FleetIssueService replay(restarted, config, auth);
   github->work["state"] = "CLOSED";
   github->work["updatedAt"] = "2026-09-13T03:00:00Z";
@@ -288,7 +277,7 @@ TEST_F(FleetIssueConfigured, OnePendingLeafThenReplayPreservesClaimAndCheckpoint
   EXPECT_EQ(replayed.body["provenance"], receipt["provenance"]);
   EXPECT_EQ(hmas_task_to_json(restarted.get_hmas_task(direct_task).value()),
             hmas_task_to_json(task));
-  EXPECT_EQ(github->creates, 1);
+  EXPECT_EQ(packets->hmas_create_attempts, 1);
   EXPECT_TRUE(publisher.calls.empty());
 }
 
@@ -362,9 +351,9 @@ void FleetIssueConfigured::check_busy_store_deadline(bool fail_rendezvous,
     release_update();
     if (unblock.valid()) unblock.wait();
     if (holding.valid()) holding.wait();
-    github->before_update = nullptr;
+    packets->before_update = nullptr;
   }};
-  github->before_update = [&] {
+  packets->before_update = [&] {
     entered.set_value();
     released.wait();
   };
@@ -389,8 +378,8 @@ void FleetIssueConfigured::check_busy_store_deadline(bool fail_rendezvous,
   EXPECT_LT(elapsed, std::chrono::milliseconds(180));
   unblock.get();
   EXPECT_TRUE(holding.get());
-  github->before_update = nullptr;
-  EXPECT_EQ(github->creates, 1);
+  packets->before_update = nullptr;
+  EXPECT_EQ(packets->hmas_create_attempts, 1);
   EXPECT_EQ(store.get_hmas_task(direct_task)->state, TaskState::Completed);
 }
 
@@ -408,27 +397,29 @@ TEST_F(FleetIssueConfigured, FailedLockRendezvousReleasesAndJoinsUpdate) {
   ASSERT_EQ(failures.size(), 1);
   EXPECT_TRUE(failures.GetTestPartResult(0).fatally_failed());
   EXPECT_EQ(store.get_hmas_task(direct_task)->state, TaskState::Completed);
-  EXPECT_FALSE(github->before_update);
+  EXPECT_FALSE(packets->before_update);
 }
 
 TEST_F(FleetIssueConfigured, ExceptionBeforeUnblockReleasesAndJoinsUpdate) {
   EXPECT_THROW(check_busy_store_deadline(false, true), std::runtime_error);
   EXPECT_EQ(store.get_hmas_task(direct_task)->state, TaskState::Completed);
-  EXPECT_FALSE(github->before_update);
+  EXPECT_FALSE(packets->before_update);
 }
 
 TEST_F(FleetIssueConfigured, CreatingFenceBlocksGenericAcquisitionAfterRestartAndConfigRemoval) {
   store.create_hmas_task(ordinary_task("existing-unrelated"));
   store.create_hmas_task(ordinary_task("split-parent"));
-  github->lose_create_response = true;
+  const auto packets_before = packets->hmas_records.size();
+  const auto creates_before = packets->hmas_create_attempts;
+  packets->fail_hmas_create = true;  // the packet insert throws before committing
   ASSERT_EQ(issue_service()->import_request(json::parse(request())).status, 503);
-  ASSERT_EQ(github->creates, 1);
+  ASSERT_EQ(packets->hmas_create_attempts, creates_before + 1);
   ASSERT_EQ(github->fences.size(), 1u);
   ASSERT_EQ(github->fences.begin()->second.document.at("phase"), "creating");
   for (const bool configured : {true, false}) {
     SCOPED_TRACE(configured);
     Store restarted{github, configured ? config : nullptr};
-    const auto before = github->created_issues;
+    restarted.set_fleet_database(packets);
     const auto fence_before = github->fences.begin()->second.document.dump();
     auto candidate = ordinary_task(configured ? "replacement-configured" : "replacement-disabled");
     candidate.repo = "Example/Project";
@@ -442,18 +433,18 @@ TEST_F(FleetIssueConfigured, CreatingFenceBlocksGenericAcquisitionAfterRestartAn
     child.id = configured ? "child-configured" : "child-disabled";
     const auto parent = restarted.get_hmas_task("split-parent").value();
     EXPECT_THROW(restarted.append_hmas_children(parent, {child}), std::runtime_error);
-    EXPECT_EQ(github->created_issues, before);
+    EXPECT_EQ(packets->hmas_records.size(), packets_before);
     EXPECT_EQ(github->fences.begin()->second.document.dump(), fence_before);
     EXPECT_TRUE(restarted.update_hmas_task_state("existing-unrelated", TaskState::Completed));
     EXPECT_EQ(restarted.get_hmas_task("existing-unrelated")->state, TaskState::Completed);
   }
-  EXPECT_EQ(github->creates, 1);
+  EXPECT_EQ(packets->hmas_create_attempts, creates_before + 1);
 }
 
 TEST_F(FleetIssueConfigured, LinkedTaskBlocksGenericDuplicateAndProvenanceInjection) {
   ASSERT_EQ(issue_service()->import_request(json::parse(request())).status, 201);
   const auto original = store.get_hmas_task(direct_task).value();
-  const auto before = github->created_issues;
+  const auto before = packets->hmas_records;
   auto duplicate = ordinary_task("generic-duplicate");
   duplicate.repo = original.repo;
   duplicate.issue = original.issue;
@@ -464,8 +455,8 @@ TEST_F(FleetIssueConfigured, LinkedTaskBlocksGenericDuplicateAndProvenanceInject
   auto removed = original;
   removed.delivery = json::object();
   EXPECT_THROW(store.update_hmas_task(removed), std::invalid_argument);
-  EXPECT_EQ(github->created_issues, before);
-  EXPECT_EQ(github->creates, 1);
+  EXPECT_EQ(packets->hmas_records, before);
+  EXPECT_EQ(packets->hmas_create_attempts, 1);
 }
 
 TEST_F(FleetIssueConfigured, ForbiddenQueryParametersAreRejectedBeforeGithubIo) {
@@ -489,15 +480,16 @@ TEST_F(FleetIssueConfigured, VerifiedUnreservedLegacyWorkAndDisabledReadRemainAv
   legacy.repo = "Example/Project";
   legacy.issue = 42;
   ASSERT_NO_THROW(store.create_hmas_task(legacy));
-  ASSERT_EQ(github->created_issues.size(), 1u);
+  ASSERT_EQ(packets->hmas_records.size(), 1u);  // a packet; never a GitHub issue
   EXPECT_TRUE(github->fences.empty());
   Store disabled{github};
+  disabled.set_fleet_database(packets);
   ASSERT_EQ(disabled.get_hmas_task(legacy.id)->issue, 42);
   EXPECT_TRUE(disabled.update_hmas_task_state(legacy.id, TaskState::Completed));
   EXPECT_EQ(disabled.get_hmas_task(legacy.id)->state, TaskState::Completed);
   EXPECT_EQ(issue_service()->import_request(json::parse(request())).status, 409);
-  EXPECT_EQ(github->created_issues.size(), 1u);
-  EXPECT_EQ(github->creates, 0);
+  EXPECT_EQ(packets->hmas_records.size(), 1u);
+  EXPECT_EQ(packets->hmas_create_attempts, 1);
 }
 
 TEST_F(FleetIssueConfigured, LostCreatingAcknowledgmentNeverGrantsFreshProcessAReplacementAttempt) {
@@ -505,14 +497,15 @@ TEST_F(FleetIssueConfigured, LostCreatingAcknowledgmentNeverGrantsFreshProcessAR
   EXPECT_EQ(issue_service()->import_request(json::parse(request())).status, 503);
   ASSERT_EQ(github->fences.size(), 1u);
   EXPECT_EQ(github->fences.begin()->second.document.at("phase"), "creating");
-  EXPECT_EQ(github->creates, 0);
+  EXPECT_EQ(packets->hmas_create_attempts, 0);
   github->lose_creating_ack = false;
   Store restarted{github, config};
+  restarted.set_fleet_database(packets);
   FleetIssueService retry{restarted, config, auth};
   EXPECT_EQ(retry.import_request(json::parse(request())).status, 503);
-  EXPECT_EQ(github->creates, 0);
+  EXPECT_EQ(packets->hmas_create_attempts, 0);
   EXPECT_EQ(github->fence_writes, 2);
-  EXPECT_TRUE(github->created_issues.empty());
+  EXPECT_TRUE(packets->hmas_records.empty());
 }
 
 TEST_F(FleetIssueConfigured, LostPreparedAcknowledgmentAllowsOnlyObservationAcrossRestart) {
@@ -521,31 +514,33 @@ TEST_F(FleetIssueConfigured, LostPreparedAcknowledgmentAllowsOnlyObservationAcro
   ASSERT_EQ(github->fences.size(), 1u);
   const auto retained = github->fences.begin()->second;
   ASSERT_EQ(retained.document.at("phase"), "prepared");
-  EXPECT_TRUE(github->created_issues.empty());
-  EXPECT_EQ(github->creates, 0);
+  EXPECT_TRUE(packets->hmas_records.empty());
+  EXPECT_EQ(packets->hmas_create_attempts, 0);
   github->lose_prepared_ack = false;
   EXPECT_EQ(issue_service()->import_request(json::parse(request())).status, 503);
   Store restarted{github, config};
+  restarted.set_fleet_database(packets);
   FleetIssueService retry{restarted, config, auth};
   EXPECT_EQ(retry.import_request(json::parse(request())).status, 503);
   EXPECT_EQ(github->fences.begin()->second.sha, retained.sha);
   EXPECT_EQ(github->fences.begin()->second.document.dump(), retained.document.dump());
   EXPECT_EQ(github->fence_writes, 1);
-  EXPECT_EQ(github->creates, 0);
-  EXPECT_TRUE(github->created_issues.empty());
+  EXPECT_EQ(packets->hmas_create_attempts, 0);
+  EXPECT_TRUE(packets->hmas_records.empty());
 }
 
 TEST_F(FleetIssueConfigured, FailureBeforeIntentDispatchCanRecoverByItsFirstActualGrant) {
   github->reject_prepared = true;
   EXPECT_EQ(issue_service()->import_request(json::parse(request())).status, 503);
   EXPECT_TRUE(github->fences.empty());
-  EXPECT_EQ(github->creates, 0);
+  EXPECT_EQ(packets->hmas_create_attempts, 0);
   github->reject_prepared = false;
   Store restarted{github, config};
+  restarted.set_fleet_database(packets);
   FleetIssueService retry{restarted, config, auth};
   EXPECT_EQ(retry.import_request(json::parse(request())).status, 201);
-  EXPECT_EQ(github->creates, 1);
-  EXPECT_EQ(github->created_issues.size(), 1u);
+  EXPECT_EQ(packets->hmas_create_attempts, 1);
+  EXPECT_EQ(packets->hmas_records.size(), 1u);
 }
 
 TEST_F(FleetIssueConfigured, MalformedImportedRawIdentityCannotHydrateOrBeRewrittenAsLegacy) {
@@ -563,14 +558,14 @@ TEST_F(FleetIssueConfigured, MalformedImportedRawIdentityCannotHydrateOrBeRewrit
     if (mutation == 6) raw["delivery"]["researchIntake"] = json::object();
     if (mutation == 7) raw["delivery"]["issueIntake"]["issueId"] = "I_changed";
     if (mutation == 8) raw["module"] = "not-a-standalone-leaf";
-    github->created_issues.at("1")["body"] =
-        "## AgamemnonEntity: hmas-tasks/" + direct_task + "\n\n```json\n" + raw.dump() + "\n```\n";
-    const auto retained = github->created_issues;
+    packets->hmas_records.begin()->second = raw;
+    const auto retained = packets->hmas_records;
     Store restarted{github, config};
+    restarted.set_fleet_database(packets);
     EXPECT_THROW(restarted.get_hmas_task(direct_task), std::exception);
     EXPECT_THROW(restarted.update_hmas_task_state(direct_task, TaskState::Completed),
                  std::exception);
-    EXPECT_EQ(github->created_issues, retained);
+    EXPECT_EQ(packets->hmas_records, retained);
   }
 }
 
@@ -579,14 +574,14 @@ TEST_F(FleetIssueConfigured, MissingImportedStateCannotBeRewrittenByFirstUpdate)
   ASSERT_TRUE(store.update_hmas_task_state(direct_task, TaskState::Completed));
   auto raw = hmas_task_to_json(store.get_hmas_task(direct_task).value());
   ASSERT_EQ(raw.erase("state"), 1u);
-  github->created_issues.at("1")["body"] =
-      "## AgamemnonEntity: hmas-tasks/" + direct_task + "\n\n```json\n" + raw.dump() + "\n```\n";
-  const auto retained = github->created_issues;
+  packets->hmas_records.begin()->second = raw;
+  const auto retained = packets->hmas_records;
   const auto calls = github->calls.size();
 
   Store restarted{github, config};
+  restarted.set_fleet_database(packets);
   EXPECT_THROW(restarted.update_hmas_task_state(direct_task, TaskState::Completed), std::exception);
-  EXPECT_EQ(github->created_issues, retained);
+  EXPECT_EQ(packets->hmas_records, retained);
   EXPECT_EQ(github->calls.size(), calls);
   EXPECT_TRUE(publisher.calls.empty());
 }
@@ -596,16 +591,17 @@ TEST_F(FleetIssueConfigured, MissingUntypedLegacyStateDefaultsToPending) {
   store.create_hmas_task(legacy);
   auto raw = hmas_task_to_json(legacy);
   ASSERT_EQ(raw.erase("state"), 1u);
-  github->created_issues.at("1")["body"] =
-      "## AgamemnonEntity: hmas-tasks/" + legacy.id + "\n\n```json\n" + raw.dump() + "\n```\n";
-  const auto retained = github->created_issues;
+  packets->hmas_records.begin()->second = raw;
+  const auto retained = packets->hmas_records;
 
   Store restarted{github};
+  restarted.set_fleet_database(packets);
   EXPECT_EQ(hmas_task_to_json(restarted.get_hmas_task(legacy.id).value()),
             hmas_task_to_json(legacy));
-  EXPECT_EQ(github->created_issues, retained);
+  EXPECT_EQ(packets->hmas_records, retained);
   ASSERT_TRUE(restarted.update_hmas_task_state(legacy.id, TaskState::Completed));
   Store restored{github};
+  restored.set_fleet_database(packets);
   EXPECT_EQ(restored.get_hmas_task(legacy.id)->state, TaskState::Completed);
   EXPECT_TRUE(publisher.calls.empty());
 }
@@ -617,6 +613,7 @@ TEST_F(FleetIssueConfigured, MissingImportedStateCannotHydrateOrAcquireFleetClai
   ASSERT_TRUE(original.fleet_claim.is_null());
 
   Store restarted{github, config};
+  restarted.set_fleet_database(packets);
   FleetService fleet{restarted,
                      publisher,
                      nullptr,
@@ -640,12 +637,11 @@ TEST_F(FleetIssueConfigured, MissingImportedStateCannotHydrateOrAcquireFleetClai
                             {"domain", "pipeline"},
                             {"hmasRole", "task-agent"},
                             {"stage", "implementation"}});
-  const auto original_backing = github->created_issues;
+  const auto original_backing = packets->hmas_records;
   auto raw = hmas_task_to_json(original);
   ASSERT_EQ(raw.erase("state"), 1u);
-  github->created_issues.at("1")["body"] =
-      "## AgamemnonEntity: hmas-tasks/" + direct_task + "\n\n```json\n" + raw.dump() + "\n```\n";
-  const auto retained = github->created_issues;
+  packets->hmas_records.begin()->second = raw;
+  const auto retained = packets->hmas_records;
   const auto calls = github->calls.size();
 
   EXPECT_THROW(restarted.get_hmas_task(direct_task), std::exception);
@@ -655,14 +651,15 @@ TEST_F(FleetIssueConfigured, MissingImportedStateCannotHydrateOrAcquireFleetClai
                               {"generation", 1},
                               {"payload", json::object()}}),
                std::exception);
-  EXPECT_EQ(github->created_issues, retained);
+  EXPECT_EQ(packets->hmas_records, retained);
   EXPECT_EQ(github->calls.size(), calls);
   EXPECT_EQ(fleet.get("sessions", "fixture-session").at("claimStatus"), "unclaimed");
   EXPECT_EQ(fleet.get("sessions", "fixture-session").at("status"), "created");
   EXPECT_TRUE(publisher.calls.empty());
 
-  github->created_issues = original_backing;
+  packets->hmas_records = original_backing;
   Store restored{github, config};
+  restored.set_fleet_database(packets);
   EXPECT_EQ(hmas_task_to_json(restored.get_hmas_task(direct_task).value()),
             hmas_task_to_json(original));
 }
@@ -678,19 +675,20 @@ TEST_F(FleetIssueConfigured, MalformedPreparedFenceCannotGrantBackingCreation) {
     SCOPED_TRACE(mutation);
     auto changed = original;
     if (mutation == 0) {
-      changed.document.erase("backingIssue");
+      changed.document.erase("backingRef");
       changed.document["unknown"] = nullptr;
     }
     if (mutation == 1) changed.document["attemptId"] = "not-a-canonical-attempt";
     if (mutation == 2) changed.document["provenance"]["observedAt"] = false;
     github->fences.begin()->second = changed;
-    const auto before = github->created_issues;
+    const auto before = packets->hmas_records;
     Store restarted{github, config};
+    restarted.set_fleet_database(packets);
     FleetIssueService retry{restarted, config, auth};
     EXPECT_EQ(retry.import_request(json::parse(request())).status, 503);
-    EXPECT_EQ(github->created_issues, before);
+    EXPECT_EQ(packets->hmas_records, before);
     EXPECT_EQ(github->fences.begin()->second.document, changed.document);
-    EXPECT_EQ(github->creates, 0);
+    EXPECT_EQ(packets->hmas_create_attempts, 0);
   }
 }
 
@@ -752,13 +750,14 @@ TEST_F(FleetIssueConfigured, ExportsActualImportAndCanonicalOwnerTransition) {
   ASSERT_EQ(publisher.calls.size(), 1u);
   EXPECT_EQ(publisher.calls[0].subject, "hi.myrmidon.pipeline.task-agent.task." + direct_task);
   Store restarted{github, config};
+  restarted.set_fleet_database(packets);
   FleetIssueService retry{restarted, config, auth};
   const auto replay = retry.import_request(json::parse(request()));
   ASSERT_EQ(replay.status, 200);
   EXPECT_EQ(replay.body.at("state"), "Delegated");
   EXPECT_EQ(replay.body.at("provenance"), json::parse(imported->body).at("provenance"));
   EXPECT_EQ(hmas_task_to_json(restarted.get_hmas_task(direct_task).value()), owned.at("task"));
-  EXPECT_EQ(github->creates, 1);
+  EXPECT_EQ(packets->hmas_create_attempts, 1);
   if (const char* output_path = std::getenv("FLEET_ISSUE_CONTRACT_OUTPUT")) {
     const json output{{"schema", "hi/agamemnon/issue-contract-fixture/v1"},
                       {"fixture", "controlled-controller-import-and-claim"},
@@ -801,10 +800,12 @@ TEST(FleetIssueIdentity, SameIssueNumberAcrossRepositoriesAndRegistryReorderingK
     }
   };
   auto github = std::make_shared<MultiRepository>();
+  auto packets = std::make_shared<FakeFleetDatabase>();
   auto config = configuration();
   config->repositories.push_back(
       {{"key", "other"}, {"repository", "Example/Other"}, {"repositoryId", "R_other"}});
   Store store{github, config};
+  store.set_fleet_database(packets);
   AuthMiddleware auth{"fixture-issue-key"};
   FleetIssueService service{store, config, auth};
   auto request = [](const char* key, const char* repository_id, const char* issue_id) {
@@ -825,12 +826,13 @@ TEST(FleetIssueIdentity, SameIssueNumberAcrossRepositoriesAndRegistryReorderingK
   std::swap(reordered->repositories[0], reordered->repositories[1]);
   reordered->repositories[1]["key"] = "renamed";
   Store restarted{github, reordered};
+  restarted.set_fleet_database(packets);
   FleetIssueService retry{restarted, reordered, auth};
   const auto replay = retry.import_request(request("renamed", "R_fixture", "I_fixture"));
   EXPECT_EQ(replay.status, 200);
   EXPECT_EQ(replay.body, first.body);
-  EXPECT_EQ(github->creates, 2);
-  EXPECT_EQ(github->created_issues.size(), 2u);
+  EXPECT_EQ(packets->hmas_create_attempts, 2);
+  EXPECT_EQ(packets->hmas_records.size(), 2u);
 }
 
 TEST_F(FleetIssueConfigured, ExplicitCommentSnapshotAcceptsEditRevertWithoutChangingProvenance) {
@@ -843,11 +845,12 @@ TEST_F(FleetIssueConfigured, ExplicitCommentSnapshotAcceptsEditRevertWithoutChan
   github->comment["body"] = plan_body;
   github->comment["updatedAt"] = "2026-09-13T06:00:00Z";
   Store restarted{github, config};
+  restarted.set_fleet_database(packets);
   FleetIssueService retry{restarted, config, auth};
   const auto replay = retry.import_request(body);
   EXPECT_EQ(replay.status, 200);
   EXPECT_EQ(replay.body, first.body);
-  EXPECT_EQ(github->creates, 1);
+  EXPECT_EQ(packets->hmas_create_attempts, 1);
 }
 
 TEST_F(FleetIssueRoutes, DisabledRoutesRemainAuthenticatedWithoutEffects) {

@@ -24,8 +24,18 @@ json config() {
 json connection(json nodes) {
   return {{"nodes", nodes}, {"pageInfo", {{"hasNextPage", false}, {"endCursor", nullptr}}}};
 }
+class ProjectPackets final : public FakeFleetDatabase {
+ public:
+  bool fail_load = false;
+  std::vector<FleetRecordRow> load_hmas_tasks() override {
+    if (fail_load) throw std::runtime_error("packet source unavailable");
+    return FakeFleetDatabase::load_hmas_tasks();
+  }
+};
+
 class ProjectGitHub : public MockGitHubClient {
  public:
+  std::shared_ptr<ProjectPackets> packets = std::make_shared<ProjectPackets>();
   bool fail_updates = false;
   bool fail_after_update = false;
   bool fail_work_read = false;
@@ -42,12 +52,7 @@ class ProjectGitHub : public MockGitHubClient {
     task.state = TaskState::InProgress;
     task.repo = "example/work";
     task.issue = 7;
-    seed_issues["agamemnon-hmas-task"] = {
-        {{"number", 20},
-         {"node_id", "test-issue-node"},
-         {"html_url", "https://github.com/example/control/issues/20"},
-         {"body", "## AgamemnonEntity: hmas-tasks/task-1\n\n```json\n" +
-                      hmas_task_to_json(task).dump() + "\n```\n"}}};
+    (void)packets->create_hmas_task(task.id, hmas_task_to_json(task));
   }
   json graphql(const std::string& query, const json& variables) override {
     requests.push_back({{"query", query}, {"variables", variables}});
@@ -84,7 +89,8 @@ class ProjectGitHub : public MockGitHubClient {
       return {
           {"repository",
            {{"issue",
-             {{"url", "https://github.com/example/work/issues/7"},
+             {{"id", "test-work-node"},
+              {"url", "https://github.com/example/work/issues/7"},
               {"labels", connection(labels)},
               {"closedByPullRequestsReferences",
                connection(json::array({{{"url", "https://github.com/example/work/pull/8"}}}))}}}}}};
@@ -135,7 +141,7 @@ class ProjectGitHub : public MockGitHubClient {
 TEST(ProjectsProjection, ConfiguredMappingRepairsBoardWithoutMutatingIssues) {
   auto github = std::make_shared<ProjectGitHub>();
   github->seed();
-  ProjectProjection projection(github, config());
+  ProjectProjection projection(github, config(), github->packets);
   auto status = projection.reconcile();
   EXPECT_EQ(status["state"], "healthy");
   ASSERT_EQ(github->items.size(), 1u);
@@ -144,7 +150,7 @@ TEST(ProjectsProjection, ConfiguredMappingRepairsBoardWithoutMutatingIssues) {
   EXPECT_TRUE(github->updated_bodies.empty());
   EXPECT_TRUE(github->created_issues.empty());
   auto mutations = github->mutations;
-  ProjectProjection restarted(github, config());
+  ProjectProjection restarted(github, config(), github->packets);
   EXPECT_EQ(restarted.reconcile()["state"], "healthy");
   EXPECT_EQ(github->mutations, mutations);
 }
@@ -152,7 +158,7 @@ TEST(ProjectsProjection, ConfiguredMappingRepairsBoardWithoutMutatingIssues) {
 TEST(ProjectsProjection, ProjectionFailureIsVisibleAndRetryableAfterUncertainCommit) {
   auto github = std::make_shared<ProjectGitHub>();
   github->seed();
-  ProjectProjection projection(github, config());
+  ProjectProjection projection(github, config(), github->packets);
   github->fail_after_update = true;
   auto failed = projection.reconcile();
   EXPECT_EQ(failed["state"], "degraded");
@@ -171,7 +177,7 @@ TEST(ProjectsProjection, StageUsesActualLabelsAndKeepsWorkAndPullRequestLinks) {
   configuration["stageFieldId"] = "test-stage-field";
   configuration["stageOptions"] = {{"state:review", "test-review-option"}};
   configuration["workLinksFieldId"] = "test-links-field";
-  ProjectProjection projection(github, configuration);
+  ProjectProjection projection(github, configuration, github->packets);
   auto status = projection.reconcile();
   ASSERT_EQ(status["state"], "healthy");
   EXPECT_EQ(status["items"][0]["stageLabel"], "state:review");
@@ -190,7 +196,7 @@ TEST(ProjectsProjection, StageUsesActualLabelsAndKeepsWorkAndPullRequestLinks) {
 TEST(ProjectsProjection, RebuildPagesBeforeAddingAndRepairsExternalBoardDrift) {
   auto github = std::make_shared<ProjectGitHub>();
   github->seed();
-  ProjectProjection projection(github, config());
+  ProjectProjection projection(github, config(), github->packets);
   ASSERT_EQ(projection.reconcile()["state"], "healthy");
   auto count = github->mutations;
   github->paginate = true;
@@ -204,17 +210,18 @@ TEST(ProjectsProjection, RebuildPagesBeforeAddingAndRepairsExternalBoardDrift) {
   EXPECT_TRUE(github->updated_bodies.empty());
 }
 
-TEST(ProjectsProjection, WorkMetadataFailureRemainsVisibleWithoutBlockingCanonicalStateProjection) {
+TEST(ProjectsProjection, WorkMetadataFailureRemainsVisibleAndRetryable) {
   auto github = std::make_shared<ProjectGitHub>();
   github->seed();
   github->fail_work_read = true;
-  ProjectProjection projection(github, config());
+  ProjectProjection projection(github, config(), github->packets);
   auto status = projection.reconcile();
+  // Without the canonical work issue there is no GitHub artifact to project.
   EXPECT_EQ(status["state"], "degraded");
+  EXPECT_EQ(status["failed"], 1);
   EXPECT_EQ(status["unavailable"], 1);
   EXPECT_EQ(status["retryable"], true);
-  EXPECT_EQ(github->items.begin()->second["fieldValues"]["nodes"][0]["optionId"],
-            "test-option-InProgress");
+  EXPECT_EQ(github->mutations, 0);
   EXPECT_EQ(status.dump().find("private diagnostic"), std::string::npos);
 }
 
@@ -222,7 +229,7 @@ TEST(ProjectsProjection, MissingConfigurationOrBackingStoreCannotMutateProjects)
   auto github = std::make_shared<ProjectGitHub>();
   auto invalid = config();
   invalid["stateOptions"]["Pending"] = "unconfigured-option";
-  ProjectProjection projection(github, invalid);
+  ProjectProjection projection(github, invalid, github->packets);
   EXPECT_EQ(projection.reconcile()["state"], "misconfigured");
   EXPECT_EQ(github->mutations, 0);
   ProjectProjection missing(nullptr, config());
@@ -235,9 +242,9 @@ TEST(ProjectsProjection, FailedRebuildDoesNotClaimFreshStageAvailabilityFromPrio
   auto configured = config();
   configured["stageFieldId"] = "test-stage-field";
   configured["stageOptions"] = {{"state:review", "test-review-option"}};
-  ProjectProjection projection(github, configured);
+  ProjectProjection projection(github, configured, github->packets);
   ASSERT_EQ(projection.reconcile()["stageProjection"], "available");
-  github->fail_list_on_label = "agamemnon-hmas-task";
+  github->packets->fail_load = true;
   auto result = projection.reconcile();
   EXPECT_EQ(result["state"], "degraded");
   EXPECT_EQ(result["stageProjection"], "unavailable");
@@ -247,10 +254,11 @@ TEST(ProjectsProjection, FailedDerivedBoardDoesNotChangeDurableAdmissionAuthorit
   auto github = std::make_shared<ProjectGitHub>();
   github->seed();
   github->fail_updates = true;
-  auto projection = std::make_shared<ProjectProjection>(github, config());
+  auto projection = std::make_shared<ProjectProjection>(github, config(), github->packets);
   ASSERT_EQ(projection->reconcile()["state"], "degraded");
   Store store(github);
   auto db = std::make_shared<FakeFleetDatabase>();
+  store.set_fleet_database(github->packets);
   FakeNatsPublisher publisher;
   FleetService fleet(store, publisher, nullptr, "", projection, json::object(), json::object(),
                      json::object(), db);
@@ -274,8 +282,8 @@ TEST(ProjectsProjection, FailedDerivedBoardDoesNotChangeDurableAdmissionAuthorit
 TEST(ProjectsProjection, MalformedCanonicalRecordPreventsPartialBoardWrites) {
   auto github = std::make_shared<ProjectGitHub>();
   github->seed();
-  github->seed_issues["agamemnon-hmas-task"].push_back({{"body", "malformed"}});
-  ProjectProjection projection(github, config());
+  github->packets->hmas_records["broken"] = json{{"broken", true}};
+  ProjectProjection projection(github, config(), github->packets);
   EXPECT_EQ(projection.reconcile()["state"], "degraded");
   EXPECT_EQ(github->mutations, 0);
 }

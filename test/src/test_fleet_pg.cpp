@@ -30,7 +30,7 @@ class AdminConnection {
   void truncate() {
     exec(
         "TRUNCATE fleet_pools, fleet_workers, fleet_sessions, fleet_executions, "
-        "fleet_build_jobs, fleet_commands, fleet_events, fleet_fences");
+        "fleet_build_jobs, fleet_commands, fleet_events, fleet_fences, hmas_tasks");
   }
 
   /// Run a scalar query, e.g. a row count over a projection table.
@@ -78,6 +78,8 @@ class FleetDatabase : public ::testing::Test {
     db = std::make_shared<PgFleetDatabase>(url);
     admin.emplace(url);
     admin->truncate();
+    // HMAS task packets are execution state in this same database.
+    store.set_fleet_database(db);
   }
 
   std::shared_ptr<FleetService> service() {
@@ -232,6 +234,45 @@ TEST_F(FleetDatabase, CommandAcknowledgementPersistsAcrossRestartAndReplaysIdemp
   auto final_boot = service();
   EXPECT_EQ(final_boot->get_command("command-1")["status"], "accepted");
   EXPECT_EQ(facts(), 1);
+}
+
+TEST_F(FleetDatabase, HmasTaskPacketsRoundTripAndSurviveRestartInPostgres) {
+  seed_task();
+  // The packet lives in its own table, keyed by record id, with no generation.
+  EXPECT_EQ(admin->scalar("SELECT count(*) FROM hmas_tasks"), 1);
+  EXPECT_EQ(admin->scalar("SELECT record_id FROM hmas_tasks"), "task-1");
+
+  // Round trip: the durable packet document is byte-identical.
+  HmasTask expected{};
+  expected.id = "task-1";
+  expected.layer = HmasLayer::L3_TaskAgent;
+  expected.state = TaskState::Pending;
+  auto rows = db->load_hmas_tasks();
+  ASSERT_EQ(rows.size(), 1u);
+  EXPECT_EQ(rows.front().document, hmas_task_to_json(expected));
+
+  // An acknowledged state write persists, and a fresh controller hydrates it
+  // on boot with the document byte-identical.
+  EXPECT_TRUE(store.update_hmas_task_state("task-1", TaskState::InProgress));
+  rows = db->load_hmas_tasks();
+  ASSERT_EQ(rows.size(), 1u);
+  EXPECT_EQ(rows.front().document.at("state"), "InProgress");
+  Store restarted{std::make_shared<MockGitHubClient>()};
+  restarted.set_fleet_database(db);
+  const auto hydrated = restarted.get_hmas_task("task-1");
+  ASSERT_TRUE(hydrated.has_value());
+  EXPECT_EQ(hydrated->state, TaskState::InProgress);
+  EXPECT_EQ(hmas_task_to_json(*hydrated), rows.front().document);
+
+  // A duplicate packet identity is refused by the record_id UNIQUE constraint.
+  Store third{std::make_shared<MockGitHubClient>()};
+  third.set_fleet_database(db);
+  EXPECT_THROW(third.create_hmas_task(expected), std::runtime_error);
+}
+
+TEST_F(FleetDatabase, HmasTaskCleanStartHydratesAnEmptyPacketTable) {
+  EXPECT_TRUE(db->load_hmas_tasks().empty());
+  EXPECT_FALSE(store.get_hmas_task("absent").has_value());
 }
 
 TEST_F(FleetDatabase, FenceWritesAreConditionalAndTheirTokensAreCanonical) {

@@ -26,6 +26,7 @@ using json = nlohmann::json;
 class MetricsRegistry;
 struct IssueImportConfiguration;
 struct CanonicalWorkIssue;
+class FleetDatabase;
 
 /// Import reconciliation conflict; a reference is present only after a complete
 /// history scan verifies one retained task. It grants no execution authority.
@@ -44,8 +45,9 @@ std::string generate_uuid();
 std::string now_iso8601();
 
 /// Thread-safe store for agents, teams, tasks, and faults.
-/// In-memory maps act as a write-through cache backed by GitHub Issues.
-/// Pass nullptr (or use the default constructor) for pure in-memory mode.
+/// In-memory maps act as a write-through cache: agents/teams/tasks/faults are
+/// backed by GitHub Issues, HMAS task packets by the fleet database. Pass
+/// nullptr (or use the default constructor) for pure in-memory mode.
 class Store {
  public:
   explicit Store(std::shared_ptr<IGitHubClient> gh = nullptr,
@@ -57,6 +59,15 @@ class Store {
   std::shared_ptr<const IssueImportConfiguration> import_configuration() const {
     return import_configuration_;
   }
+
+  /// Attach the fleet database that durably holds HMAS task packets. A packet
+  /// is execution state, not a task: no GitHub issue is created to carry one,
+  /// and the canonical planned issue a packet references stays the only GitHub
+  /// artifact. Without a database the HMAS packet maps are memory-only.
+  void set_fleet_database(std::shared_ptr<FleetDatabase> database) noexcept {
+    fleet_database_ = std::move(database);
+  }
+  std::shared_ptr<FleetDatabase> fleet_database() const { return fleet_database_; }
 
   /// Attach a MetricsRegistry for instrumentation (nullable; pass nullptr to disable).
   void set_metrics(MetricsRegistry* metrics) noexcept { metrics_ = metrics; }
@@ -165,7 +176,7 @@ class Store {
   // One mutex per collection (#184): agents_/teams_/tasks_/faults_ each get
   // their own shared_mutex so operations on different collections proceed in
   // parallel. hmas_mutex_ covers hmas_tasks_, hmas_tasks_by_brief_, and
-  // hmas_task_issue_numbers_; briefs_mutex_ covers task_briefs_ and
+  // hmas_task_record_refs_; briefs_mutex_ covers task_briefs_ and
   // brief_issue_numbers_. No function ever holds two collection mutexes at once.
   mutable std::shared_mutex agents_mutex_;
   mutable std::shared_mutex teams_mutex_;
@@ -185,8 +196,13 @@ class Store {
   // #156: avoids O(n) full-map scan on every myrmidon completion.
   std::unordered_map<std::string, std::vector<std::string>> hmas_tasks_by_brief_;
   std::unordered_map<std::string, TaskBrief> task_briefs_;
-  std::unordered_map<std::string, std::string> hmas_task_issue_numbers_;
+  // HMAS task packet durability: task id -> fleet database record reference.
+  std::unordered_map<std::string, std::string> hmas_task_record_refs_;
   std::unordered_map<std::string, std::string> brief_issue_numbers_;
+
+  // The fleet database durably holds HMAS task packets (execution state);
+  // attached by the daemon after construction. Null means memory-only packets.
+  std::shared_ptr<FleetDatabase> fleet_database_;
 
   // Atomic flags: checked outside the lock. Legacy once_flags guard a single
   // fetch; retryable HMAS hydration and invalidation use hmas_mutex_.

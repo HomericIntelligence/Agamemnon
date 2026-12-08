@@ -159,7 +159,11 @@ class FleetBuildRoutes : public ::testing::Test {
     client->set_default_headers({{"Authorization", "Bearer build-requester-fixture"}});
   }
 
-  void SetUp() override { start_service(build_catalog(), build_authorities()); }
+  void SetUp() override {
+    // HMAS task packets are execution state in the fleet database.
+    store.set_fleet_database(db);
+    start_service(build_catalog(), build_authorities());
+  }
 
   void TearDown() override {
     if (server) server->stop();

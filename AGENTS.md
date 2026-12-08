@@ -202,9 +202,13 @@ GitHub Issues and GitHub Projects are the sole backing store for task and pipeli
 - State transitions are durable and auditable via GitHub's event timeline.
 
 Fleet control records (pools, workers, sessions, executions, build jobs,
-commands, events) are the exception: their durable record is the fleet
-PostgreSQL database configured by `AGAMEMNON_DATABASE_URL`, with one table per
-record kind keyed by resource id plus generation. Build creation and generic
+commands, events) and HMAS task packets are the exception: their durable
+record is the fleet PostgreSQL database configured by
+`AGAMEMNON_DATABASE_URL`, with one table per record kind keyed by resource id
+plus generation. An HMAS task packet is execution state, not a task: no issue
+is created to carry a packet, intake reference, claim, workspace path, or plan
+digest, and the canonical planned issue a packet references stays the only
+GitHub artifact. Build creation and generic
 Fleet creation retain a conditional attempt record in the `fleet_fences` table
 before their record writes. Until that attempt links to its exact canonical
 record, all Fleet reads, admissions, and commands fail closed. These records
