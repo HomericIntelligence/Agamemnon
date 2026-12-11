@@ -1,3 +1,4 @@
+#include "agamemnon/fake_fleet_database.hpp"
 #include "agamemnon/fake_nats_publisher.hpp"
 #include "agamemnon/fleet_issue.hpp"
 #include "agamemnon/github_client.hpp"
@@ -42,10 +43,6 @@ class EpicGitHub : public ConditionalAuthority {
                 {"state", "OPEN"},
                 {"title", "Controlled epic"},
                 {"body", "Explicit unreserved work namespace"}}}}}};
-  }
-  std::vector<json> import_list_issues(ImportContext& context) override {
-    context.checkpoint();
-    return list_issues_including_closed("agamemnon-hmas-task");
   }
   std::optional<ImportFence> import_read_fence(const std::string& branch, const std::string& key,
                                                ImportContext& context) override {
@@ -115,23 +112,28 @@ static const std::string subject = "hi.pipeline.epic.homeric-repo-42.registered"
 
 TEST(DurableEpics, ReplayUsesOneBriefAndTaskAcrossRestart) {
   auto gh = std::make_shared<EpicGitHub>();
+  auto db = std::make_shared<FakeFleetDatabase>();
   FakeNatsPublisher bus;
   Store store(gh, epic_configuration());
+  store.set_fleet_database(db);
   Orchestrator first(store, bus);
   const auto id = first.on_epic_registered(subject, epic().dump(), true);
   ASSERT_FALSE(id.empty());
   Store restarted(gh, epic_configuration());
+  restarted.set_fleet_database(db);
   Orchestrator second(restarted, bus);
   EXPECT_EQ(second.on_epic_registered(subject, epic().dump(), true), id);
-  EXPECT_EQ(gh->created_issues.size(), 2u);
+  EXPECT_EQ(gh->created_issues.size(), 1u);  // the brief; the root packet is a database record
   EXPECT_EQ(bus.calls.size(), 1u);
 }
 
 TEST(DurableEpics, FailedBriefWriteCannotPublishOrCache) {
   auto gh = std::make_shared<EpicGitHub>();
+  auto db = std::make_shared<FakeFleetDatabase>();
   gh->fail_create = true;
   FakeNatsPublisher bus;
   Store store(gh, epic_configuration());
+  store.set_fleet_database(db);
   Orchestrator orch(store, bus);
   EXPECT_THROW(orch.on_epic_registered(subject, epic().dump(), true), std::runtime_error);
   EXPECT_TRUE(bus.calls.empty());
@@ -142,9 +144,11 @@ TEST(DurableEpics, MissingConfigurationOrRetainedImportFenceCannotAcquireWork) {
   for (const bool configured : {false, true}) {
     SCOPED_TRACE(configured);
     auto gh = std::make_shared<EpicGitHub>();
+    auto db = std::make_shared<FakeFleetDatabase>();
     gh->reserved_work = true;
     FakeNatsPublisher bus;
     Store store(gh, configured ? epic_configuration() : nullptr);
+    if (configured) store.set_fleet_database(db);
     Orchestrator orchestrator(store, bus);
     EXPECT_THROW(orchestrator.on_epic_registered(subject, epic().dump(), true), std::runtime_error);
     EXPECT_TRUE(bus.calls.empty());
@@ -162,7 +166,9 @@ TEST(DurableEpics, MemoryOnlyAndSubjectMismatchAreRejected) {
   Orchestrator orch(memory, bus);
   EXPECT_THROW(orch.on_epic_registered(subject, epic().dump(), true), std::runtime_error);
   auto gh = std::make_shared<EpicGitHub>();
+  auto db = std::make_shared<FakeFleetDatabase>();
   Store store(gh, epic_configuration());
+  store.set_fleet_database(db);
   Orchestrator durable(store, bus);
   EXPECT_THROW(durable.on_epic_registered("hi.pipeline.epic.other.registered", epic().dump(), true),
                std::invalid_argument);
@@ -171,8 +177,10 @@ TEST(DurableEpics, MemoryOnlyAndSubjectMismatchAreRejected) {
 
 TEST(DurableEpics, ChangedMessageIdReplaysButChangedPlanConflicts) {
   auto gh = std::make_shared<EpicGitHub>();
+  auto db = std::make_shared<FakeFleetDatabase>();
   FakeNatsPublisher bus;
   Store store(gh, epic_configuration());
+  store.set_fleet_database(db);
   Orchestrator orch(store, bus);
   auto id = orch.on_epic_registered(subject, epic().dump(), true);
   auto replay = epic();
@@ -180,25 +188,28 @@ TEST(DurableEpics, ChangedMessageIdReplaysButChangedPlanConflicts) {
   EXPECT_EQ(orch.on_epic_registered(subject, replay.dump(), true), id);
   replay["children"].push_back(45);
   EXPECT_THROW(orch.on_epic_registered(subject, replay.dump(), true), std::invalid_argument);
-  EXPECT_EQ(gh->created_issues.size(), 2u);
+  EXPECT_EQ(gh->created_issues.size(), 1u);
   EXPECT_EQ(bus.calls.size(), 1u);
 }
 
 TEST(DurableEpics, RepositoryCaseVariantsConvergeAcrossRestart) {
   auto gh = std::make_shared<EpicGitHub>();
+  auto db = std::make_shared<FakeFleetDatabase>();
   FakeNatsPublisher bus;
   Store store(gh, epic_configuration());
+  store.set_fleet_database(db);
   Orchestrator first(store, bus);
   auto original = epic();
   original["workflow"] = "BuildFeature";
   const auto id = first.on_epic_registered(subject, original.dump(), true);
   Store restarted(gh, epic_configuration());
+  restarted.set_fleet_database(db);
   Orchestrator second(restarted, bus);
   auto replay = original;
   replay["msg_id"] = "other-producer-uuid";
   replay["epic"]["repo"] = "homeric/REPO";
   EXPECT_EQ(second.on_epic_registered(subject, replay.dump(), true), id);
-  EXPECT_EQ(gh->created_issues.size(), 2u);
+  EXPECT_EQ(gh->created_issues.size(), 1u);
   ASSERT_EQ(bus.calls.size(), 1u);
   const auto sent = json::parse(bus.calls[0].payload);
   EXPECT_EQ(sent["epic"]["repo"], "homeric/repo");
@@ -206,14 +217,16 @@ TEST(DurableEpics, RepositoryCaseVariantsConvergeAcrossRestart) {
   EXPECT_EQ(restarted.list_hmas_tasks_by_brief(id).at(0).repo, "homeric/repo");
   replay["workflow"] = "buildfeature";
   EXPECT_THROW(second.on_epic_registered(subject, replay.dump(), true), std::invalid_argument);
-  EXPECT_EQ(gh->created_issues.size(), 2u);
+  EXPECT_EQ(gh->created_issues.size(), 1u);
   EXPECT_EQ(bus.calls.size(), 1u);
 }
 
 TEST(DurableEpics, PriorCaseSensitiveRootRequiresExplicitMigration) {
   auto gh = std::make_shared<EpicGitHub>();
+  auto db = std::make_shared<FakeFleetDatabase>();
   FakeNatsPublisher bus;
   Store store(gh, epic_configuration());
+  store.set_fleet_database(db);
   HmasTask legacy;
   legacy.id = "epic-root-prior-uppercase-hash";
   legacy.layer = HmasLayer::L0_ChiefArchitect;
@@ -227,33 +240,40 @@ TEST(DurableEpics, PriorCaseSensitiveRootRequiresExplicitMigration) {
                                      {"team_id", "mesh"}};
   store.create_hmas_task(legacy);
   Store restarted(gh, epic_configuration());
+  restarted.set_fleet_database(db);
   Orchestrator orch(restarted, bus);
   auto incoming = epic();
   incoming["epic"]["repo"] = "homeric/repo";
   EXPECT_THROW(orch.on_epic_registered(subject, incoming.dump(), true), std::invalid_argument);
-  EXPECT_EQ(gh->created_issues.size(), 1u);
+  // The legacy root packet lives in the database; the conflict is detected
+  // before the durable brief registration, so no GitHub issue is created.
+  EXPECT_EQ(gh->created_issues.size(), 0u);
   EXPECT_TRUE(bus.calls.empty());
 }
 
 TEST(DurableEpics, UncertainBriefCreateRecoversFromAcknowledgedRead) {
   auto gh = std::make_shared<EpicGitHub>();
+  auto db = std::make_shared<FakeFleetDatabase>();
   gh->lose_create_response = true;
   FakeNatsPublisher bus;
   Store store(gh, epic_configuration());
+  store.set_fleet_database(db);
   Orchestrator orch(store, bus);
   EXPECT_THROW(orch.on_epic_registered(subject, epic().dump(), true), std::runtime_error);
   EXPECT_TRUE(bus.calls.empty());
   EXPECT_FALSE(orch.on_epic_registered(subject, epic().dump(), true).empty());
-  EXPECT_EQ(gh->created_issues.size(), 2u);
+  EXPECT_EQ(gh->created_issues.size(), 1u);  // the brief only
 }
 
 TEST(DurableEpics, EmptyScanCannotRetryUncertainCreationAcrossRestart) {
-  for (const auto* label : {"agamemnon-brief", "agamemnon-hmas-task"}) {
+  for (const auto* label : {"agamemnon-brief"}) {
     SCOPED_TRACE(label);
     auto gh = std::make_shared<EpicGitHub>();
+    auto db = std::make_shared<FakeFleetDatabase>();
     gh->delayed_create_label = label;
     FakeNatsPublisher bus;
     Store store(gh, epic_configuration());
+    store.set_fleet_database(db);
     Orchestrator first(store, bus);
     ASSERT_THROW(first.on_epic_registered(subject, epic().dump(), true), std::runtime_error);
     ASSERT_TRUE(gh->delayed_create.has_value());
@@ -267,6 +287,7 @@ TEST(DurableEpics, EmptyScanCannotRetryUncertainCreationAcrossRestart) {
     EXPECT_TRUE(bus.calls.empty());
 
     Store restarted(gh, epic_configuration());
+    restarted.set_fleet_database(db);
     Orchestrator second(restarted, bus);
     EXPECT_THROW(second.on_epic_registered(subject, epic().dump(), true), std::runtime_error);
     EXPECT_EQ(gh->create_attempts, attempts);
@@ -277,12 +298,13 @@ TEST(DurableEpics, EmptyScanCannotRetryUncertainCreationAcrossRestart) {
     // next fresh controller must adopt that record without another issue POST.
     gh->complete_delayed_create();
     Store reconciled(gh, epic_configuration());
+    reconciled.set_fleet_database(db);
     Orchestrator third(reconciled, bus);
     std::string brief;
     EXPECT_NO_THROW(brief = third.on_epic_registered(subject, epic().dump(), true));
     EXPECT_FALSE(brief.empty());
-    EXPECT_EQ(gh->create_attempts, 2);
-    EXPECT_EQ(gh->created_issues.size(), 2u);
+    EXPECT_EQ(gh->create_attempts, 1);  // the delayed brief; the root packet is a database record
+    EXPECT_EQ(gh->created_issues.size(), 1u);
     EXPECT_EQ(bus.calls.size(), 1u);
   }
 }
@@ -291,11 +313,13 @@ TEST(DurableEpics, UnconfirmedCreationIntentCannotPostOrDispatch) {
   for (const auto* failure : {"rejected", "lost", "mismatched"}) {
     SCOPED_TRACE(failure);
     auto gh = std::make_shared<EpicGitHub>();
+    auto db = std::make_shared<FakeFleetDatabase>();
     gh->reject_next_fence_write = std::string(failure) == "rejected";
     gh->lose_next_fence_ack = std::string(failure) == "lost";
     gh->mismatch_next_fence_ack = std::string(failure) == "mismatched";
     FakeNatsPublisher bus;
     Store store(gh, epic_configuration());
+    store.set_fleet_database(db);
     Orchestrator first(store, bus);
     EXPECT_THROW(first.on_epic_registered(subject, epic().dump(), true), std::runtime_error);
     EXPECT_EQ(gh->create_attempts, 0);
@@ -303,12 +327,13 @@ TEST(DurableEpics, UnconfirmedCreationIntentCannotPostOrDispatch) {
     EXPECT_TRUE(bus.calls.empty());
 
     Store restarted(gh, epic_configuration());
+    restarted.set_fleet_database(db);
     Orchestrator second(restarted, bus);
     if (std::string(failure) == "rejected") {
       // No issue POST was attempted, and conditional insertion can establish a
       // new confirmed intent after an explicitly rejected fixture write.
       EXPECT_NO_THROW(second.on_epic_registered(subject, epic().dump(), true));
-      EXPECT_EQ(gh->create_attempts, 2);
+      EXPECT_EQ(gh->create_attempts, 1);
       EXPECT_EQ(bus.calls.size(), 1u);
     } else {
       EXPECT_THROW(second.on_epic_registered(subject, epic().dump(), true), std::runtime_error);
@@ -321,13 +346,16 @@ TEST(DurableEpics, UnconfirmedCreationIntentCannotPostOrDispatch) {
 
 TEST(DurableEpics, MissingIntentReadCannotBypassConditionalCreation) {
   auto gh = std::make_shared<EpicGitHub>();
+  auto db = std::make_shared<FakeFleetDatabase>();
   gh->delayed_create_label = "agamemnon-brief";
   FakeNatsPublisher bus;
   Store store(gh, epic_configuration());
+  store.set_fleet_database(db);
   Orchestrator first(store, bus);
   ASSERT_THROW(first.on_epic_registered(subject, epic().dump(), true), std::runtime_error);
   gh->hide_fences = true;
   Store restarted(gh, epic_configuration());
+  restarted.set_fleet_database(db);
   Orchestrator second(restarted, bus);
   EXPECT_THROW(second.on_epic_registered(subject, epic().dump(), true), std::runtime_error);
   EXPECT_EQ(gh->create_attempts, 1);
@@ -337,9 +365,11 @@ TEST(DurableEpics, MissingIntentReadCannotBypassConditionalCreation) {
 
 TEST(DurableEpics, UncertainPublicationBeyondDedupWindowRequiresReconciliation) {
   auto gh = std::make_shared<EpicGitHub>();
-  gh->fail_update = 2;  // pending intent persisted; publication receipt write fails
+  auto db = std::make_shared<FakeFleetDatabase>();
+  db->fail_hmas_update = 2;  // pending intent persisted; publication receipt write fails
   FakeNatsPublisher bus;
   Store store(gh, epic_configuration());
+  store.set_fleet_database(db);
   Orchestrator orch(store, bus);
   EXPECT_THROW(orch.on_epic_registered(subject, epic().dump(), true), std::runtime_error);
   ASSERT_EQ(bus.calls.size(), 1u);
@@ -353,8 +383,10 @@ TEST(DurableEpics, UncertainPublicationBeyondDedupWindowRequiresReconciliation) 
 
 TEST(DurableEpics, CanonicalChildCompletionWakesParentOnceWithoutCompletingIt) {
   auto gh = std::make_shared<EpicGitHub>();
+  auto db = std::make_shared<FakeFleetDatabase>();
   FakeNatsPublisher bus;
   Store store(gh, epic_configuration());
+  store.set_fleet_database(db);
   Orchestrator orch(store, bus);
   const auto brief = orch.on_epic_registered(subject, epic().dump(), true);
   auto parent = store.list_hmas_tasks_by_brief(brief).at(0);
@@ -376,6 +408,7 @@ TEST(DurableEpics, CanonicalChildCompletionWakesParentOnceWithoutCompletingIt) {
   EXPECT_EQ(json::parse(bus.calls[0].payload)["operation"], "child_completed");
   EXPECT_EQ(store.get_hmas_task(parent.id)->state, TaskState::Decomposing);
   Store restarted(gh, epic_configuration());
+  restarted.set_fleet_database(db);
   Orchestrator after_restart(restarted, bus);
   after_restart.reconcile_parent_wakeups();
   EXPECT_EQ(bus.calls.size(), 1u);
@@ -414,19 +447,19 @@ struct WakeupOrder {
   int publication = 0;
 };
 
-class OrderedEpicGitHub : public EpicGitHub {
+class OrderedFleetDatabase final : public FakeFleetDatabase {
  public:
-  explicit OrderedEpicGitHub(WakeupOrder& order) : order_(order) {}
-  std::string parent_issue;
-  void update_issue_body(std::string_view id, std::string_view body) override {
-    if (id != parent_issue) {
-      EpicGitHub::update_issue_body(id, body);
+  explicit OrderedFleetDatabase(WakeupOrder& order) : order_(order) {}
+  std::string parent_ref;
+  void update_hmas_task(const std::string& ref, const json& document) override {
+    if (ref != parent_ref) {
+      FakeFleetDatabase::update_hmas_task(ref, document);
       return;
     }
     // The fixture commit and its order record share the publication trace lock.
     // Preemption after this write cannot let the publication appear earlier.
     std::lock_guard lock(order_.mutex);
-    EpicGitHub::update_issue_body(id, body);
+    FakeFleetDatabase::update_hmas_task(ref, document);
     order_.mutation = ++order_.sequence;
   }
 
@@ -436,15 +469,16 @@ class OrderedEpicGitHub : public EpicGitHub {
 
 TEST_P(ParentWakeupRace, CanonicalMutationCannotCommitDuringWakePublication) {
   WakeupOrder order;
-  auto gh = std::make_shared<OrderedEpicGitHub>(order);
+  auto gh = std::make_shared<EpicGitHub>();
+  auto db = std::make_shared<OrderedFleetDatabase>(order);
   ConcurrentEpicBus bus;
   Store store(gh, epic_configuration());
+  store.set_fleet_database(db);
   Orchestrator orch(store, bus);
   const auto brief = orch.on_epic_registered(subject, epic().dump(), true);
   const auto parent = store.list_hmas_tasks_by_brief(brief).at(0);
-  for (const auto& [id, issue] : gh->created_issues)
-    if (issue["title"] == "hmas-task: " + parent.id) gh->parent_issue = id;
-  ASSERT_FALSE(gh->parent_issue.empty());
+  ASSERT_TRUE(db->hmas_refs.contains(parent.id));
+  db->parent_ref = db->hmas_refs.at(parent.id);
   HmasTask child;
   child.id = "completed-race-child";
   child.brief_id = brief;
@@ -570,8 +604,10 @@ TEST(DurableEpics, PendingWakeRejectsChangedCanonicalSnapshots) {
   for (const auto& [name, change] : changes) {
     SCOPED_TRACE(name);
     auto gh = std::make_shared<EpicGitHub>();
+    auto db = std::make_shared<FakeFleetDatabase>();
     ReplayEpicBus bus;
     Store store(gh, epic_configuration());
+    store.set_fleet_database(db);
     Orchestrator orch(store, bus);
     const auto brief = orch.on_epic_registered(subject, epic().dump(), true);
     auto root = store.list_hmas_tasks_by_brief(brief).at(0);
@@ -610,10 +646,12 @@ TEST(DurableEpics, PendingWakeRejectsChangedCanonicalSnapshots) {
 
 TEST(DurableEpics, ParentPublicationLossReplaysSameIntentAcrossRestart) {
   for (const bool broker_ack_lost : {true, false}) {
-    SCOPED_TRACE(broker_ack_lost ? "broker acknowledgment" : "GitHub receipt");
+    SCOPED_TRACE(broker_ack_lost ? "broker acknowledgment" : "database receipt");
     auto gh = std::make_shared<EpicGitHub>();
+    auto db = std::make_shared<FakeFleetDatabase>();
     ReplayEpicBus bus;
     Store store(gh, epic_configuration());
+    store.set_fleet_database(db);
     Orchestrator orch(store, bus);
     const auto brief = orch.on_epic_registered(subject, epic().dump(), true);
     const auto parent = store.list_hmas_tasks_by_brief(brief).at(0);
@@ -627,10 +665,11 @@ TEST(DurableEpics, ParentPublicationLossReplaysSameIntentAcrossRestart) {
     store.create_hmas_task(child);
     bus.clear();
     bus.lose_ack = broker_ack_lost;
-    if (!broker_ack_lost) gh->fail_update = gh->updates + 2;
+    if (!broker_ack_lost) db->fail_hmas_update = db->hmas_update_attempts + 2;
     EXPECT_THROW(orch.reconcile_parent_wakeups(), std::runtime_error);
     ASSERT_EQ(bus.calls.size(), 1u);
     Store restarted(gh, epic_configuration());
+    restarted.set_fleet_database(db);
     Orchestrator resumed(restarted, bus);
     ASSERT_EQ(restarted.get_hmas_task(child.id)->delivery["parentWake"]["phase"], "pending");
     resumed.reconcile_parent_wakeups();

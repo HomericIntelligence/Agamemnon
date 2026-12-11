@@ -8,6 +8,21 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.0.0/).
 
 ### Added
 
+- `feat(fleet)`: store HMAS task packets in the co-located PostgreSQL fleet
+  database (`hmas_tasks` table), reclassifying a packet as execution state
+  rather than a task: no `agamemnon-hmas-task` issue is created or read
+  anywhere, packet hydration, imports, claims, and deliveries read and write
+  the database, the projects projection follows the canonical work issue a
+  packet references, and the import attempt fence on the state branch now
+  links a durable record reference (Refs #530).
+
+- `feat(fleet)`: store fleet state in a PostgreSQL database co-located with
+  Agamemnon, moving the durable record for pools, workers, sessions,
+  executions, build jobs, commands, and events off GitHub issues onto one
+  table per record kind keyed by resource id plus generation, with command and
+  event projections and conditional database creation fences, launched
+  alongside the controller by docker-compose (Refs #530).
+
 - `feat(fleet)`: import an explicitly selected planned GitHub issue from an
   operator registry as a durable Pending implementation leaf, preserving the
   canonical work issue and keeping worker admission separate (Refs #510).

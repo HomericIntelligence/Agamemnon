@@ -1,5 +1,6 @@
 #pragma once
 
+#include "agamemnon/fleet_database.hpp"
 #include "agamemnon/github_client.hpp"
 
 #include <cstdint>
@@ -25,16 +26,17 @@ class FleetError : public std::runtime_error {
   int status;
 };
 
-/// Single-controller GitHub-backed Fleet control records. No task scheduler.
-/// Commands and their state transitions share an atomic issue-body write.
-/// A conditional GitHub Contents record fences uncertain build creation.
+/// Single-controller Fleet control records persisted in the fleet database.
+/// No task scheduler. Commands and their state transitions share an atomic
+/// record write. A conditional database fence gates uncertain creation.
 class FleetService {
  public:
   FleetService(Store& store, NatsPublisher& publisher, Orchestrator* orchestrator = nullptr,
                std::string resolution_key = "",
                std::shared_ptr<ProjectProjection> projects = nullptr,
                json build_catalog = json::object(), json build_authorities = json::object(),
-               json build_artifacts = json::object(), std::string build_state_branch = "");
+               json build_artifacts = json::object(),
+               std::shared_ptr<FleetDatabase> database = nullptr);
   json projects_health() const;
   json reconcile_projects();
   json create(const std::string& kind, const json& body);
@@ -67,34 +69,29 @@ class FleetService {
   const json build_catalog_;
   const json build_authorities_;
   const json build_artifacts_;
-  const std::string build_state_branch_;
+  std::shared_ptr<FleetDatabase> database_;
   std::mutex mutex_;
   bool loaded_ = false;
   std::uint64_t sequence_ = 0;
   struct Entry {
-    std::string issue;
+    std::string ref;
     json document;
   };
   std::map<std::string, Entry> entries_;
   void load_(bool allow_creation_recovery = false);
   Entry& find_(const std::string& kind, const std::string& id);
-  /// Generic creation uses the configured build branch, or the import branch.
-  std::string creation_state_branch_(bool required = true) const;
-  std::optional<ImportFence> read_creation_fence_(ImportContext& context,
-                                                  bool required = true) const;
-  ImportFence write_creation_fence_(const json& document,
-                                    const std::optional<std::string>& expected_sha,
-                                    ImportContext& context);
-  void validate_creation_fence_(const ImportFence& fence, bool allow_recovery);
+  std::optional<FleetFence> read_creation_fence_() const;
+  FleetFence write_creation_fence_(const json& document,
+                                   const std::optional<std::string>& expected_token);
+  void validate_creation_fence_(const FleetFence& fence, bool allow_recovery);
   json prepare_create_(const std::string& kind, const json& body);
   void check_provider_isolation_(const json& worker) const;
   void check_tool_isolation_(const json& allocation) const;
   void persist_(Entry& entry, json document, const std::string& event);
-  std::optional<ImportFence> read_build_fence_(ImportContext& context) const;
-  ImportFence write_build_fence_(const json& document,
-                                 const std::optional<std::string>& expected_sha,
-                                 ImportContext& context);
-  std::optional<ImportFence> reconcile_build_fence_(ImportContext& context);
+  std::optional<FleetFence> read_build_fence_() const;
+  FleetFence write_build_fence_(const json& document,
+                                const std::optional<std::string>& expected_token);
+  std::optional<FleetFence> reconcile_build_fence_();
   json build_parent_(const json& requested_parent, const json& workspace);
   json cancel_build_(Entry& entry, const json& request);
   static std::string body_(const json& document);

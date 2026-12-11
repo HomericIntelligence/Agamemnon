@@ -1,3 +1,4 @@
+#include "agamemnon/fleet_database.hpp"
 #include "agamemnon/store.hpp"
 
 #include <barrier>
@@ -14,41 +15,38 @@
 namespace agamemnon::test {
 namespace {
 
-// All observations are recorded at the actual fake GitHub boundary or after an
-// actual Store call returns. No pre-call marker proves entry into a Store lock.
-class UncertainGitHub final : public IGitHubClient {
+// All observations are recorded at the actual fake fleet database boundary or
+// after an actual Store call returns. No pre-call marker proves entry into a
+// Store lock.
+class UncertainFleetDatabase final : public FleetDatabase {
  public:
   std::promise<void> update_entered;
   std::promise<void> release_update;
   std::shared_future<void> release = release_update.get_future().share();
 
-  std::vector<json> list_issues(std::string_view label) override {
+  std::vector<FleetRecordRow> load_hmas_tasks() override {
     std::lock_guard lock(mutex_);
-    trace_.push_back({{"event", "hydrate"}, {"label", label}});
-    std::vector<json> result;
-    for (const auto& [number, issue] : issues_)
-      if (issue.at("label") == label)
-        result.push_back({{"number", number}, {"body", issue.at("body")}});
-    if (label == "agamemnon-hmas-task") uncertain_ = false;
-    return result;
+    trace_.push_back({{"event", "hydrate"}});
+    std::vector<FleetRecordRow> rows;
+    for (const auto& [ref, document] : packets_) rows.push_back(FleetRecordRow{ref, document});
+    uncertain_ = false;
+    return rows;
   }
-  std::vector<json> list_issues_including_closed(std::string_view label) override {
-    return list_issues(label);
-  }
-  std::string create_issue(std::string_view title, std::string_view body,
-                           std::string_view label) override {
+
+  std::string create_hmas_task(const std::string& record_id, const json& document) override {
     std::lock_guard lock(mutex_);
-    const auto number = ++next_number_;
-    trace_.push_back({{"event", "create"}, {"title", title}, {"uncertain", uncertain_}});
-    if (uncertain_) violations_.push_back("new GitHub issue before reconciliation");
-    issues_[number] = {{"label", label}, {"body", body}};
-    return std::to_string(number);
+    trace_.push_back({{"event", "create"}, {"id", record_id}, {"uncertain", uncertain_}});
+    if (uncertain_) violations_.push_back("new packet create before reconciliation");
+    const auto ref = std::to_string(++next_ref_);
+    packets_[ref] = document;
+    return ref;
   }
-  void update_issue_body(std::string_view number, std::string_view body) override {
+
+  void update_hmas_task(const std::string& record_ref, const json& document) override {
     {
       std::lock_guard lock(mutex_);
-      issues_.at(std::stoi(std::string(number)))["body"] = body;
-      trace_.push_back({{"event", "update_committed"}, {"number", number}});
+      packets_.at(record_ref) = document;
+      trace_.push_back({{"event", "update_committed"}, {"ref", record_ref}});
     }
     update_entered.set_value();
     release.wait();
@@ -59,9 +57,7 @@ class UncertainGitHub final : public IGitHubClient {
     }
     throw std::runtime_error("update response lost after commit");
   }
-  void close_issue(std::string_view) override {
-    throw std::runtime_error("unexpected close in uncertainty test");
-  }
+
   void observed_snapshot(const std::vector<HmasTask>& tasks) {
     std::lock_guard lock(mutex_);
     bool found_seed = false;
@@ -81,11 +77,25 @@ class UncertainGitHub final : public IGitHubClient {
     return {{"trace", trace_}, {"violations", violations_}};
   }
 
+  // Unused by this fixture.
+  std::vector<FleetRecordRow> load_records() override { return {}; }
+  std::string create_record(const std::string&, const std::string&, const json&) override {
+    throw std::logic_error("fleet records are not exercised here");
+  }
+  void update_record(const std::string&, const std::string&, const json&) override {
+    throw std::logic_error("fleet records are not exercised here");
+  }
+  std::optional<FleetFence> read_fence(const std::string&) override { return std::nullopt; }
+  FleetFence write_fence(const std::string&, const json&,
+                         const std::optional<std::string>&) override {
+    throw std::logic_error("fences are not exercised here");
+  }
+
  private:
   std::mutex mutex_;
-  int next_number_ = 0;
+  int next_ref_ = 0;
   bool uncertain_ = false;
-  std::map<int, json> issues_;
+  std::map<std::string, json> packets_;
   json trace_ = json::array();
   std::vector<std::string> violations_;
 };
@@ -101,8 +111,9 @@ TEST_P(StoreUncertaintyRace, NoNewWriteOrStaleSnapshotBeforeReconciliation) {
   constexpr int kAttempts = 8;
   constexpr int kWaiters = 8;
   for (int attempt = 0; attempt < kAttempts; ++attempt) {
-    auto github = std::make_shared<UncertainGitHub>();
-    Store store(github);
+    auto db = std::make_shared<UncertainFleetDatabase>();
+    Store store;
+    store.set_fleet_database(db);
     HmasTask initial;
     initial.id = "leaf";
     initial.layer = HmasLayer::L3_TaskAgent;
@@ -110,7 +121,7 @@ TEST_P(StoreUncertaintyRace, NoNewWriteOrStaleSnapshotBeforeReconciliation) {
     initial.parent_task_id = "parent";
     initial.brief_id = "brief";
     store.create_hmas_task(initial);
-    auto entered = github->update_entered.get_future();
+    auto entered = db->update_entered.get_future();
     auto writer = std::async(std::launch::async, [&] {
       try {
         store.update_hmas_task_state(initial.id, TaskState::InProgress);
@@ -121,9 +132,9 @@ TEST_P(StoreUncertaintyRace, NoNewWriteOrStaleSnapshotBeforeReconciliation) {
     });
     const bool did_enter = entered.wait_for(std::chrono::seconds{2}) == std::future_status::ready;
     if (!did_enter) {
-      github->release_update.set_value();
+      db->release_update.set_value();
       (void)writer.get();
-      FAIL() << "the actual GitHub update boundary was not reached";
+      FAIL() << "the actual database update boundary was not reached";
     }
 
     std::barrier start{kWaiters + 1};
@@ -142,17 +153,17 @@ TEST_P(StoreUncertaintyRace, NoNewWriteOrStaleSnapshotBeforeReconciliation) {
             case WaitingOperation::ReadOne: {
               const auto task = store.get_hmas_task(initial.id);
               if (!task) throw std::logic_error("seed task disappeared");
-              github->observed_snapshot({*task});
+              db->observed_snapshot({*task});
               break;
             }
             case WaitingOperation::ReadLayer:
-              github->observed_snapshot(store.list_hmas_tasks_by_layer(initial.layer));
+              db->observed_snapshot(store.list_hmas_tasks_by_layer(initial.layer));
               break;
             case WaitingOperation::ReadParent:
-              github->observed_snapshot(store.list_hmas_tasks_by_parent(initial.parent_task_id));
+              db->observed_snapshot(store.list_hmas_tasks_by_parent(initial.parent_task_id));
               break;
             case WaitingOperation::ReadBrief:
-              github->observed_snapshot(store.list_hmas_tasks_by_brief(initial.brief_id));
+              db->observed_snapshot(store.list_hmas_tasks_by_brief(initial.brief_id));
               break;
           }
         } catch (const std::runtime_error&) {
@@ -162,12 +173,12 @@ TEST_P(StoreUncertaintyRace, NoNewWriteOrStaleSnapshotBeforeReconciliation) {
     }
     start.arrive_and_wait();
     std::this_thread::sleep_for(std::chrono::milliseconds{5});
-    github->release_update.set_value();
+    db->release_update.set_value();
     const bool lost_response = writer.get();
     for (auto& waiter : waiters) waiter.get();
     ASSERT_TRUE(lost_response);
 
-    const auto evidence = github->evidence();
+    const auto evidence = db->evidence();
     const auto refreshed = store.get_hmas_task(initial.id);
     ASSERT_TRUE(refreshed.has_value());
     EXPECT_EQ(refreshed->state, TaskState::InProgress);
