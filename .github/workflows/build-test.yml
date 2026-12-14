@@ -1,143 +1,156 @@
 name: Build and Test
 
+permissions:
+  contents: read
+  packages: write
+
 on:
   push:
     branches: [main]
   pull_request:
     branches: [main]
-  # merge_group is intentionally absent: the merge queue runs only the fast
-  # merge-queue-smoke.yml workflow (single merge-queue-smoke job, <5 min).
+  merge_group:
+    types: [checks_requested]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.ref }}
+  cancel-in-progress: true
 
 jobs:
+  prepare-ci-image:
+    name: Prepare CI image (GHCR)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Build CI image (podman)
+        run: podman build -f ci/Containerfile -t agamemnon-ci:local .
+      - name: Push CI image to GHCR
+        run: |
+          echo "${{ secrets.GITHUB_TOKEN }}" | podman login ghcr.io --username "${{ github.actor }}" --password-stdin
+          podman tag agamemnon-ci:local ghcr.io/homericintelligence/agamemnon-ci:${{ github.sha }}
+          podman push ghcr.io/homericintelligence/agamemnon-ci:${{ github.sha }}
+
   build-test:
     name: ${{ matrix.os }}-${{ matrix.compiler }}-${{ matrix.build_type }}
-    runs-on: ${{ matrix.os }}
+    needs: prepare-ci-image
+    runs-on: ubuntu-24.04
     timeout-minutes: 30
     strategy:
       fail-fast: false
+      max-parallel: 2
       matrix:
         os: [ubuntu-24.04]
         compiler: [gcc, clang]
         build_type: [debug, release]
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
-
-      - name: Restore Conan cache
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae  # v5.0.5
-        with:
-          path: ~/.conan2
-          key: conan-${{ runner.os }}-${{ matrix.build_type }}-${{ hashFiles('conanfile.py') }}
-          restore-keys: |
-            conan-${{ runner.os }}-${{ matrix.build_type }}-
-            conan-${{ runner.os }}-
-
-      - name: Restore FetchContent cache
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae  # v5.0.5
-        with:
-          path: build/**/_deps
-          key: fetchcontent-r2-${{ runner.os }}-${{ matrix.compiler }}-${{ matrix.build_type }}-${{ hashFiles('CMakeLists.txt', 'cmake/**/*.cmake') }}
-          restore-keys: |
-            fetchcontent-r2-${{ runner.os }}-${{ matrix.compiler }}-${{ matrix.build_type }}-
-            fetchcontent-r2-${{ runner.os }}-${{ matrix.compiler }}-
-            fetchcontent-r2-${{ runner.os }}-
-
-      - name: Install dependencies
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Prune stale podman storage (self-hosted disk pressure)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build
-          if [ "${{ matrix.compiler }}" = "clang" ]; then
-            sudo apt-get install -y clang
-          fi
-          pip install conan
-          conan profile detect --force
+          podman container prune -af --volumes=false 2>/dev/null || exit 0
+          podman system prune -af --volumes=false || exit 0
 
-      - name: Install Conan dependencies
-        env:
-          BUILD_TYPE: ${{ matrix.build_type }}
+
+
+
+      - name: Pull CI image from GHCR
         run: |
-          BUILD_TYPE_CAP="${BUILD_TYPE^}"
-          conan install . --build=missing -s build_type="$BUILD_TYPE_CAP" \
-            --output-folder "build/$BUILD_TYPE"
+          echo "${{ secrets.GITHUB_TOKEN }}" | podman login ghcr.io --username "${{ github.actor }}" --password-stdin
+          podman pull ghcr.io/homericintelligence/agamemnon-ci:${{ github.sha }}
+          podman tag ghcr.io/homericintelligence/agamemnon-ci:${{ github.sha }} agamemnon-ci:local
 
-      - name: Configure (${{ matrix.compiler }}, ${{ matrix.build_type }})
+      - name: Configure + build + test (in container)
         env:
+          CONAN_HOME: /home/ci/.conan2
           COMPILER: ${{ matrix.compiler }}
           BUILD_TYPE: ${{ matrix.build_type }}
         run: |
-          if [ "$COMPILER" = "clang" ]; then
-            export CC=clang CXX=clang++
-          fi
-          cmake --preset "$BUILD_TYPE"
-
-      - name: Build
-        env:
-          BUILD_TYPE: ${{ matrix.build_type }}
-        run: cmake --build --preset "$BUILD_TYPE"
-
-      - name: Test
-        env:
-          BUILD_TYPE: ${{ matrix.build_type }}
-        run: ctest --preset "$BUILD_TYPE" --timeout 120 --parallel 4
+          mkdir -p "$HOME/.conan2"
+          podman run --rm \
+            --userns=keep-id:uid=1000,gid=1000 \
+            -v "$PWD:/workspace:Z" \
+            -v "$HOME/.conan2:/home/ci/.conan2:Z" \
+            -e "BUILD_TYPE=$BUILD_TYPE" \
+            -e "COMPILER=$COMPILER" \
+            -w /workspace agamemnon-ci:local \
+            bash -c '
+              set -euo pipefail
+              conan profile detect --exist-ok >/dev/null 2>&1
+              BUILD_TYPE_CAP="${BUILD_TYPE^}"
+              if [ "$COMPILER" = "clang" ]; then
+                export CC=clang CXX=clang++
+                CONAN_CC="-s compiler=clang -s compiler.version=18"
+              else
+                CONAN_CC="-s compiler=gcc -s compiler.version=13"
+              fi
+              conan install . --build=missing -s build_type="$BUILD_TYPE_CAP" \
+                $CONAN_CC -s compiler.libcxx=libstdc++11 -s compiler.cppstd=20 \
+                --output-folder "build/$BUILD_TYPE" >/dev/null
+              cmake --preset "$BUILD_TYPE"
+              cmake --build --preset "$BUILD_TYPE"
+              ctest --preset "$BUILD_TYPE" --timeout 120 --parallel 4
+            '
 
   # AddressSanitizer job -- catches dangling-reference / use-after-free regressions
   # introduced by incorrect lambda captures in routes.cpp (see #220).
   asan:
     name: ubuntu-24.04-clang-asan
+    needs: prepare-ci-image
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
-
-      - name: Restore Conan cache
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae  # v5.0.5
-        with:
-          path: ~/.conan2
-          key: conan-${{ runner.os }}-asan-${{ hashFiles('conanfile.py') }}
-          restore-keys: |
-            conan-${{ runner.os }}-asan-
-            conan-${{ runner.os }}-
-
-      - name: Restore FetchContent cache
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae  # v5.0.5
-        with:
-          path: build/_deps
-          key: fetchcontent-r2-${{ runner.os }}-clang-asan-${{ hashFiles('CMakeLists.txt', 'cmake/**/*.cmake') }}
-          restore-keys: |
-            fetchcontent-r2-${{ runner.os }}-clang-asan-
-            fetchcontent-r2-${{ runner.os }}-clang-
-
-      - name: Install dependencies
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Prune stale podman storage (self-hosted disk pressure)
         run: |
-          sudo apt-get update
-          sudo apt-get install -y ninja-build clang
-          pip install conan
-          conan profile detect --force
+          podman container prune -af --volumes=false 2>/dev/null || exit 0
+          podman system prune -af --volumes=false || exit 0
 
-      - name: Install Conan dependencies
+
+
+
+      - name: Pull CI image from GHCR
         run: |
-          conan install . --build=missing -s build_type=Debug \
-            --output-folder build/asan
+          echo "${{ secrets.GITHUB_TOKEN }}" | podman login ghcr.io --username "${{ github.actor }}" --password-stdin
+          podman pull ghcr.io/homericintelligence/agamemnon-ci:${{ github.sha }}
+          podman tag ghcr.io/homericintelligence/agamemnon-ci:${{ github.sha }} agamemnon-ci:local
 
-      - name: Configure (clang, asan)
-        run: |
-          export CC=clang CXX=clang++
-          cmake --preset asan
-
-      - name: Build
-        run: cmake --build --preset asan
-
-      - name: Test
+      - name: Configure + build + test under ASAN (in container)
         env:
-          ASAN_OPTIONS: halt_on_error=1:detect_leaks=1
-        run: ctest --preset asan --timeout 120 --parallel 4
+          CONAN_HOME: /home/ci/.conan2
+        run: |
+          mkdir -p "$HOME/.conan2"
+          podman run --rm \
+            --userns=keep-id:uid=1000,gid=1000 \
+            -v "$PWD:/workspace:Z" \
+            -v "$HOME/.conan2:/home/ci/.conan2:Z" \
+            -w /workspace agamemnon-ci:local \
+            bash -c '
+              set -euo pipefail
+              conan profile detect --exist-ok >/dev/null 2>&1
+              export CC=clang CXX=clang++
+              conan install . --build=missing -s build_type=Debug \
+                -s compiler=clang -s compiler.version=18 \
+                -s compiler.libcxx=libstdc++11 -s compiler.cppstd=20 \
+                --output-folder build/asan >/dev/null
+              cmake --preset asan
+              cmake --build --preset asan
+              ASAN_OPTIONS=halt_on_error=1:detect_leaks=1 \
+                ctest --preset asan --timeout 120 --parallel 4
+            '
 
   python-orchestration:
     name: python-orchestration
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Prune stale podman storage (self-hosted disk pressure)
+        run: |
+          podman container prune -af --volumes=false 2>/dev/null || exit 0
+          podman system prune -af --volumes=false || exit 0
 
-      - uses: astral-sh/setup-uv@37802adc94f370d6bfd71619e3f0bf239e1f3b78  # v7.6.0
+
+
+      - uses: astral-sh/setup-uv@c771a70e6277c0a99b617c7a806ffedaca235ff9  # v9.0.0
         with:
           enable-cache: true
 
@@ -161,7 +174,13 @@ jobs:
     name: schema-validation
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Prune stale podman storage (self-hosted disk pressure)
+        run: |
+          podman container prune -af --volumes=false 2>/dev/null || exit 0
+          podman system prune -af --volumes=false || exit 0
+
+
 
       - name: Install check-jsonschema
         run: pip install check-jsonschema
@@ -188,7 +207,13 @@ jobs:
     name: cyclonedx-validate
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Prune stale podman storage (self-hosted disk pressure)
+        run: |
+          podman container prune -af --volumes=false 2>/dev/null || exit 0
+          podman system prune -af --volumes=false || exit 0
+
+
 
       - name: Install check-jsonschema
         run: pip install check-jsonschema
@@ -203,10 +228,16 @@ jobs:
     name: port-smoke-test
     runs-on: ubuntu-24.04
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Prune stale podman storage (self-hosted disk pressure)
+        run: |
+          podman container prune -af --volumes=false 2>/dev/null || exit 0
+          podman system prune -af --volumes=false || exit 0
+
+
 
       - name: Restore Conan cache
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae  # v5.0.5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: ~/.conan2
           key: conan-${{ runner.os }}-debug-${{ hashFiles('conanfile.py') }}
@@ -215,7 +246,7 @@ jobs:
             conan-${{ runner.os }}-
 
       - name: Restore FetchContent cache
-        uses: actions/cache@27d5ce7f107fe9357f9df03efb73ab90386fccae  # v5.0.5
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9  # v6.1.0
         with:
           path: build/_deps
           key: fetchcontent-r2-${{ runner.os }}-gcc-debug-${{ hashFiles('CMakeLists.txt', 'cmake/**/*.cmake') }}
@@ -238,7 +269,12 @@ jobs:
 
       - name: Negative PORT parsing smoke test
         env:
-          AGAMEMNON_API_KEY: ${{ secrets.AGAMEMNON_API_KEY }}
+          # Local test fixture only; startup authentication must remain enabled.
+          AGAMEMNON_API_KEY: port-smoke-fixture-only
+          AGAMEMNON_BIND_ADDRESS: 127.0.0.1
+          NATS_URL: nats://127.0.0.1:1
+          GITHUB_TOKEN: ""
+          AGAMEMNON_PROJECTS_CONFIG: ""
         run: |
           SERVER=./build/debug/Agamemnon_server
           # PORT=abc must warn and fall back to 8080
@@ -265,10 +301,16 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 20
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
+      - name: Prune stale podman storage (self-hosted disk pressure)
+        run: |
+          podman container prune -af --volumes=false 2>/dev/null || exit 0
+          podman system prune -af --volumes=false || exit 0
+
+
 
       - name: Restore Conan cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: ~/.conan2
           key: conan-${{ runner.os }}-debug-${{ hashFiles('conanfile.py') }}
@@ -277,7 +319,7 @@ jobs:
             conan-${{ runner.os }}-
 
       - name: Restore FetchContent cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: build/debug/_deps
           key: fetchcontent-r2-${{ runner.os }}-gcc-debug-${{ hashFiles('CMakeLists.txt', 'cmake/**/*.cmake') }}
@@ -336,17 +378,25 @@ jobs:
         env:
           AGAMEMNON_PEER_DISCOVERY_INTEGRATION: required
         working-directory: build/debug
-        run: ctest -L integration -R PeerDiscovery --output-on-failure --timeout 60
+        run: >-
+          ctest -L integration -R '^NatsServerFixture\.'
+          --no-tests=error --output-on-failure --timeout 60
 
   docs:
     name: docs-validate
     runs-on: ubuntu-24.04
-    if: github.event_name == 'pull_request'
+    if: github.event_name != 'push'
     steps:
-      - uses: actions/checkout@df4cb1c069e1874edd31b4311f1884172cec0e10  # v6.0.3
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+      - name: Prune stale podman storage (self-hosted disk pressure)
+        run: |
+          podman container prune -af --volumes=false 2>/dev/null || exit 0
+          podman system prune -af --volumes=false || exit 0
+
+
 
       - name: Install just
-        uses: extractions/setup-just@dd310ad5a97d8e7b41793f8ef055398d51ad4de6  # v2.0.0
+        uses: extractions/setup-just@53165ef7e734c5c07cb06b3c8e7b647c5aa16db3  # v4.0.0
         with:
           just-version: "1.36.0"
 
@@ -365,6 +415,7 @@ jobs:
           ASAN_RESULT: ${{ needs.asan.result }}
           PYTHON_ORCHESTRATION_RESULT: ${{ needs.python-orchestration.result }}
           DOCS_RESULT: ${{ needs.docs.result }}
+          EVENT_NAME: ${{ github.event_name }}
           SCHEMA_VALIDATION_RESULT: ${{ needs.schema-validation.result }}
           CYCLONEDX_RESULT: ${{ needs.cyclonedx-validate.result }}
           PORT_SMOKE_RESULT: ${{ needs.port-smoke-test.result }}
@@ -382,9 +433,11 @@ jobs:
             echo "python-orchestration failed"
             exit 1
           fi
-          if [ "$DOCS_RESULT" != "success" ] && [ "$DOCS_RESULT" != "skipped" ]; then
-            echo "docs-validate failed"
-            exit 1
+          if [ "$DOCS_RESULT" != "success" ]; then
+            if [ "$EVENT_NAME" != "push" ] || [ "$DOCS_RESULT" != "skipped" ]; then
+              echo "docs-validate failed"
+              exit 1
+            fi
           fi
           if [ "$SCHEMA_VALIDATION_RESULT" != "success" ]; then
             echo "schema-validation failed"

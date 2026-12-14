@@ -3,9 +3,9 @@
 # uv provides the CMake / Ninja / Conan build toolchain as locked wheels
 # (Odysseus ADR-018). Pinned by digest for reproducibility. This is a podman-safe
 # named stage — the `COPY --from=uv` below lifts only the static `uv` binary.
-FROM ghcr.io/astral-sh/uv:0.11.29@sha256:0df5bcf6657fdc6da7cd14e35f2af148c9d10e4e2435ddb97789a89ff45498fb AS uv
+FROM ghcr.io/astral-sh/uv:0.12.2@sha256:069a51314a7bb6031777a9273205fe1b0b19e914ef418207d1338b268df641dd AS uv
 
-FROM ubuntu:24.04@sha256:c4a8d5503dfb2a3eb8ab5f807da5bc69a85730fb49b5cfca2330194ebcc41c7b AS builder
+FROM ubuntu:26.04@sha256:513c074113a871b51a8d16ab445c88779d6452d937a164fb5cc479f32668a41d AS builder
 
 # The system compiler (g++) and OpenSSL dev headers come from apt; the
 # CMake / Ninja / Conan toolchain comes from uv (see the `uv` stage above), so
@@ -76,16 +76,26 @@ RUN cmake -B build -G Ninja \
     && cmake --build build --target Agamemnon_server Agamemnon_healthcheck
 
 # ── Runtime image ─────────────────────────────────────────────────────────────
-FROM debian:12-slim@sha256:f9c6a2fd2ddbc23e336b6257a5245e31f996953ef06cd13a59fa0a1df2d5c252
+FROM debian:13-slim@sha256:d7e12182ce18b85b93007c1dedf31f2d29e01ccf3182cc4017c709b6259bc132
 
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt,sharing=locked \
-    apt-get update && apt-get install -y --no-install-recommends \
-    libssl3 \
-    && rm -rf /var/lib/apt/lists/*
+# NOTE (issue #279): NO libssl3 here. Conan links OpenSSL statically
+# (openssl/3.6.2 with default shared=False -> libssl.a/libcrypto.a baked into
+# Agamemnon_server), so neither binary should have a runtime NEEDED entry for
+# libssl3/libcrypto.so.3. The RUN gate below enforces this at image-build time:
+# if a dependency change (e.g. a Conan profile switch to shared OpenSSL) ever
+# reintroduces a NEEDED entry, the build fails instead of shipping an image
+# whose binaries abort at startup with a missing loader object.
 
 COPY --from=builder /src/build/Agamemnon_server /usr/local/bin/Agamemnon_server
 COPY --from=builder /src/build/Agamemnon_healthcheck /usr/local/bin/Agamemnon_healthcheck
+
+# Guard (issue #279): fail the build on any runtime OpenSSL shared-library
+# dependency in the shipped binaries.
+RUN if ldd /usr/local/bin/Agamemnon_server /usr/local/bin/Agamemnon_healthcheck \
+        | grep -E 'libssl|libcrypto'; then \
+        echo 'FAIL: runtime NEEDED entry on libssl/libcrypto (issue #279 regression)'; \
+        exit 1; \
+    fi
 
 EXPOSE 8080
 

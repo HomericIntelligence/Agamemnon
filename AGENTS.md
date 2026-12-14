@@ -19,19 +19,30 @@ Agamemnon receives researched briefs from ProjectNestor and manages:
 - HMAS 4-layer agentic hierarchy (L0 ChiefArchitect → L1 ComponentLead → L2 ModuleLead → L3 TaskAgent)
 - State machine coordination for each task
 - Pull-based work queue: enqueues tasks for myrmidons to pull
-- GitHub Issues/Projects as backing store (not SQLite)
+- GitHub Issues/Projects as backing store (no local RDBMS)
 - REST API: `/v1/*` (coordination) and `/v1/chaos/*` (chaos injection for ProjectCharybdis)
 - Peer discovery via Tailscale (100.x.x.x scan)
 
-Agamemnon does **not** perform research (Nestor's responsibility), provide UI (Odysseus), or make
-myrmidon-level decisions (myrmidons communicate peer-to-peer directly).
+Nestor owns research questions, content, and the canonical research issue. Agamemnon may import
+a confirmed Nestor intake reference as a durable Pending L3 execution leaf; import does not
+dispatch work or grant worker admission. Later execution uses existing Fleet controls and
+separate environment gates. See [the research import contract](docs/fleet.md#import-a-nestor-research-intake).
+Independently of Nestor, Agamemnon may import an explicitly selected planned GitHub issue
+from an operator registry as a Pending implementation leaf. Both import paths share bounded
+GitHub reconciliation and a conditional creation-attempt record; neither approves plan content
+nor dispatches work. Generic work acquisition cannot bypass retained ownership or unresolved
+attempts when routes or configuration are disabled. See
+[the direct import and recovery contract](docs/fleet.md#import-a-planned-github-issue).
+Agamemnon does **not** provide UI (Odysseus) or make myrmidon-level decisions
+(myrmidons communicate peer-to-peer directly).
 
 ### Key Principles
 
 1. **Pull-based:** Agamemnon enqueues work. Myrmidons pull when ready. MaxAckPending=1.
 2. **GitHub = backing store:** All task state lives in GitHub Issues/Projects.
 3. **Bidirectional:** Agents can clarify upstream at every stage.
-4. **No research:** Receives researched briefs only. All research is Nestor's responsibility.
+4. **Research ownership:** Nestor owns content and handoff. Agamemnon receives briefs and may
+   admit confirmed intake metadata for later execution, without researching or dispatching at import.
 5. **HMAS hierarchy:** L0→L3 internal orchestration primitives manage delegation and escalation.
 
 ---
@@ -123,7 +134,7 @@ graph TD
 All inter-component messaging flows through ProjectKeystone as the invisible transport layer.
 Components publish and subscribe to logical NATS subjects; routing is transparent:
 
-- Local (intra-host): BlazingMQ + C++20 MessageBus
+- Local (intra-host): C++20 message-bus transport
 - Cross-host: NATS JetStream via nats.c v3.9.1 over Tailscale
 
 | Subject | Direction | Purpose |
@@ -187,8 +198,26 @@ GitHub Issues and GitHub Projects are the sole backing store for task and pipeli
 
 - Each task maps to a GitHub Issue.
 - Each pipeline corresponds to a GitHub Project.
-- No relational database, no in-memory store, no SQLite.
+- No relational database, no in-memory store.
 - State transitions are durable and auditable via GitHub's event timeline.
+
+Build creation also uses a conditional attempt record on an explicit branch in
+the same GitHub backing repository. Generic Fleet creation retains the current
+conditional attempt on that branch (or the configured import-state branch)
+before its issue POST. Until that attempt links to its exact canonical issue,
+all Fleet reads, admissions, and commands fail closed. These records reserve
+uncertain creation; they do not replace canonical issues, grant execution, or
+create another queue. Keep the build branch configured when the build catalog is
+disabled and generic creation is required. Retained attempts and canonical issues
+continue to protect capacity and identity. See
+[build admission and recovery](docs/fleet.md#subordinate-build-jobs) and
+[persistence and observability](docs/fleet.md#persistence-and-observability).
+
+Durable epic registration also confirms a conditional creation-attempt record
+on the configured import state branch before each brief or root issue POST.
+An uncertain attempt survives an empty issue scan and controller restart; only
+an exact canonical issue can reconcile it. These records do not grant dispatch
+or replace issue-backed task authority. See [durable epic registration](docs/durable-epics.md).
 
 ---
 
@@ -279,7 +308,7 @@ cd agamemnon && pixi run typecheck  # mypy --strict src/agamemnon/
 
 Modules under `agamemnon/src/agamemnon/orchestration/` were lifted from
 ProjectKeystone as part of consolidating orchestration logic into Agamemnon.
-Keystone retains only the invisible transport layer (BlazingMQ + NATS routing);
+Keystone retains only the invisible transport layer (message-bus + NATS routing);
 all task state-machine, DAG walking, and claim-coordination logic now lives
 here.
 
