@@ -5,7 +5,7 @@
 # named stage — the `COPY --from=uv` below lifts only the static `uv` binary.
 FROM ghcr.io/astral-sh/uv:0.12.21@sha256:a7aed3216253ee804de3e2d8afa5073baa1a177335345d43845cd4165e43b711 AS uv
 
-FROM ubuntu:26.04@sha256:678c6550cc43645e08669028bc177f50be4e7c5b8cca677067b1914d4afc7a03 AS builder
+FROM ubuntu:26.04@sha256:513c074113a871b51a8d16ab445c88779d6452d937a164fb5cc479f32668a41d AS builder
 
 # The system compiler (g++) and OpenSSL dev headers come from apt; the
 # CMake / Ninja / Conan toolchain comes from uv (see the `uv` stage above), so
@@ -76,7 +76,7 @@ RUN cmake -B build -G Ninja \
     && cmake --build build --target Agamemnon_server Agamemnon_healthcheck
 
 # ── Runtime image ─────────────────────────────────────────────────────────────
-FROM debian:13-slim@sha256:3a39a0592364683e6bab97937b72cad5a8fa6dcbbee90edb3bb48c7f8e94f258
+FROM debian:13-slim@sha256:d7e12182ce18b85b93007c1dedf31f2d29e01ccf3182cc4017c709b6259bc132
 
 # NOTE (issue #279): NO libssl3 here. Conan links OpenSSL statically
 # (openssl/3.6.2 with default shared=False -> libssl.a/libcrypto.a baked into
