@@ -5,7 +5,7 @@
 # named stage — the `COPY --from=uv` below lifts only the static `uv` binary.
 FROM ghcr.io/astral-sh/uv:0.12.2@sha256:069a51314a7bb6031777a9273205fe1b0b19e914ef418207d1338b268df641dd AS uv
 
-FROM ubuntu:26.04@sha256:678c6550cc43645e08669028bc177f50be4e7c5b8cca677067b1914d4afc7a03 AS builder
+FROM ubuntu:26.04@sha256:513c074113a871b51a8d16ab445c88779d6452d937a164fb5cc479f32668a41d AS builder
 
 # The system compiler (g++) and OpenSSL dev headers come from apt; the
 # CMake / Ninja / Conan toolchain comes from uv (see the `uv` stage above), so
@@ -76,16 +76,26 @@ RUN cmake -B build -G Ninja \
     && cmake --build build --target Agamemnon_server Agamemnon_healthcheck
 
 # ── Runtime image ─────────────────────────────────────────────────────────────
-FROM debian:13-slim@sha256:3a39a0592364683e6bab97937b72cad5a8fa6dcbbee90edb3bb48c7f8e94f258
+FROM debian:13-slim@sha256:d7e12182ce18b85b93007c1dedf31f2d29e01ccf3182cc4017c709b6259bc132
 
-RUN --mount=type=cache,target=/var/cache/apt,sharing=locked \
-    --mount=type=cache,target=/var/lib/apt,sharing=locked \
-    apt-get update && apt-get install -y --no-install-recommends \
-    libssl3 \
-    && rm -rf /var/lib/apt/lists/*
+# NOTE (issue #279): NO libssl3 here. Conan links OpenSSL statically
+# (openssl/3.6.2 with default shared=False -> libssl.a/libcrypto.a baked into
+# Agamemnon_server), so neither binary should have a runtime NEEDED entry for
+# libssl3/libcrypto.so.3. The RUN gate below enforces this at image-build time:
+# if a dependency change (e.g. a Conan profile switch to shared OpenSSL) ever
+# reintroduces a NEEDED entry, the build fails instead of shipping an image
+# whose binaries abort at startup with a missing loader object.
 
 COPY --from=builder /src/build/Agamemnon_server /usr/local/bin/Agamemnon_server
 COPY --from=builder /src/build/Agamemnon_healthcheck /usr/local/bin/Agamemnon_healthcheck
+
+# Guard (issue #279): fail the build on any runtime OpenSSL shared-library
+# dependency in the shipped binaries.
+RUN if ldd /usr/local/bin/Agamemnon_server /usr/local/bin/Agamemnon_healthcheck \
+        | grep -E 'libssl|libcrypto'; then \
+        echo 'FAIL: runtime NEEDED entry on libssl/libcrypto (issue #279 regression)'; \
+        exit 1; \
+    fi
 
 EXPOSE 8080
 

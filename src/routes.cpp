@@ -3,6 +3,9 @@
 #include "agamemnon/auth.hpp"
 #include "agamemnon/circuit_breaker.hpp"
 #include "agamemnon/dead_letter_queue.hpp"
+#include "agamemnon/fleet.hpp"
+#include "agamemnon/fleet_issue.hpp"
+#include "agamemnon/fleet_research.hpp"
 #include "agamemnon/github_webhook.hpp"
 #include "agamemnon/hmas_types.hpp"
 #include "agamemnon/metrics.hpp"
@@ -147,6 +150,18 @@ static bool require_string_if_present(httplib::Response& res, const json& body,
   return true;
 }
 
+// Returns false and sets 400 if body does not contain field_name. Use for required string
+// fields on create endpoints. Pairs with require_string_if_present for required-string
+// semantics. NOTE: PATCH/PUT routes must NOT use this — they allow partial updates.
+static bool require_field_present(httplib::Response& res, const json& body,
+                                  const std::string& field_name) {
+  if (!body.contains(field_name)) {
+    reply_bad_request(res, "'" + field_name + "' is required");
+    return false;
+  }
+  return true;
+}
+
 // Returns false and sets 400 if any element of a JSON array is not a string.
 static bool require_string_array(httplib::Response& res, const json& arr,
                                  const std::string& field_name) {
@@ -205,7 +220,15 @@ std::optional<PaginationParams> parse_pagination(const httplib::Request& req,
 // register_routes is the public entry point invoked from server_main.cpp.
 void register_routes(httplib::Server& server, Store& store, NatsPublisher& nats,
                      RateLimiter& rate_limiter, AuthMiddleware& auth, MetricsRegistry& metrics,
-                     Orchestrator& orchestrator) {
+                     Orchestrator& orchestrator, std::shared_ptr<FleetService> fleet,
+                     std::shared_ptr<FleetResearchService> research,
+                     std::shared_ptr<FleetIssueService> issue) {
+  if (research || issue) {
+    httplib::Request unauthenticated;
+    unauthenticated.path = "/v1/fleet/research-intakes";
+    if (auth.validate(unauthenticated))
+      throw std::invalid_argument("Research import requires authenticated route middleware");
+  }
   Store* sp = &store;
   NatsPublisher* np = &nats;
   // Production NatsClient overrides dead_letter_queue()/circuit_breaker() to
@@ -259,6 +282,10 @@ void register_routes(httplib::Server& server, Store& store, NatsPublisher& nats,
   // ── Global transport-layer body size limit (1 MB) ───────────────────────
   static constexpr std::size_t kMaxBodyBytes = 1U << 20U;
   server.set_payload_max_length(kMaxBodyBytes);
+  if (!fleet) fleet = std::make_shared<FleetService>(store, nats, &orchestrator);
+  register_fleet_routes(server, std::move(fleet));
+  register_fleet_research_routes(server, std::move(research));
+  register_fleet_issue_routes(server, std::move(issue));
 
   // ── Health / version ────────────────────────────────────────────────────
   server.Get("/health", [](const httplib::Request&, httplib::Response& res) {
@@ -322,6 +349,7 @@ void register_routes(httplib::Server& server, Store& store, NatsPublisher& nats,
   server.Post("/v1/agents", [sp, np](const httplib::Request& req, httplib::Response& res) {
     json body;
     if (!parse_body(req, res, body)) return;
+    if (!require_field_present(res, body, "name")) return;
     if (!require_string_if_present(res, body, "name")) return;
     if (body.contains("name") &&
         !require_nonempty_string(res, body["name"].get<std::string>(), "name"))
@@ -484,6 +512,7 @@ void register_routes(httplib::Server& server, Store& store, NatsPublisher& nats,
   server.Post("/v1/teams", [sp, np](const httplib::Request& req, httplib::Response& res) {
     json body;
     if (!parse_body(req, res, body)) return;
+    if (!require_field_present(res, body, "name")) return;
     if (!require_string_if_present(res, body, "name")) return;
     if (body.contains("name") &&
         !require_nonempty_string(res, body["name"].get<std::string>(), "name"))
@@ -572,6 +601,7 @@ void register_routes(httplib::Server& server, Store& store, NatsPublisher& nats,
     std::string team_id = req.matches[1];
     json body;
     if (!parse_body(req, res, body)) return;
+    if (!require_field_present(res, body, "subject")) return;
     if (!require_string_if_present(res, body, "subject")) return;
     if (body.contains("subject") &&
         !require_nonempty_string(res, body["subject"].get<std::string>(), "subject"))
@@ -798,17 +828,31 @@ void register_routes(httplib::Server& server, Store& store, NatsPublisher& nats,
   });
 
   // POST /v1/tasks/:task_id/complete — mark an HMAS task completed
-  server.Post(R"(/v1/tasks/([^/]+)/complete)",
-              [op](const httplib::Request& req, httplib::Response& res) {
-                const std::string task_id = req.matches[1];
-                json body;
-                if (!parse_body(req, res, body)) {
-                  return;
-                }
-                const json payload = {{"task_id", task_id}};
-                op->on_myrmidon_completion("v1.tasks." + task_id + ".complete", payload.dump());
-                reply_json(res, 200, {{"task_id", task_id}, {"completed", true}});
-              });
+  server.Post(R"(/v1/tasks/([^/]+)/complete)", [op, sp](const httplib::Request& req,
+                                                        httplib::Response& res) {
+    const std::string task_id = req.matches[1];
+    json body;
+    if (!parse_body(req, res, body)) {
+      return;
+    }
+    const auto before = sp->get_hmas_task(task_id);
+    if (before && !before->fleet_claim.is_null()) {
+      reply_json(res, 409, {{"error", "Fleet-owned task requires reviewed resolution"}});
+      return;
+    }
+    const json payload = {{"task_id", task_id}};
+    op->on_myrmidon_completion("v1.tasks." + task_id + ".complete", payload.dump());
+    const auto after = sp->get_hmas_task(task_id);
+    if (after && !after->fleet_claim.is_null()) {
+      reply_json(res, 409, {{"error", "Fleet ownership changed during completion"}});
+      return;
+    }
+    if (before && (!after || after->state != TaskState::Completed)) {
+      reply_json(res, 503, {{"error", "Canonical completion was not acknowledged"}});
+      return;
+    }
+    reply_json(res, 200, {{"task_id", task_id}, {"completed", true}});
+  });
 
   // GET /v1/tasks/:task_id/state — return current HMAS task state
   server.Get(R"(/v1/tasks/([^/]+)/state)",
