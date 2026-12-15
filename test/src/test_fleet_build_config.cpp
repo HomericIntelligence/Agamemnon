@@ -216,7 +216,7 @@ TEST_F(FleetBuildConfig, RejectsPermissionsBeyondOwnerReadOrReadWrite) {
   for (const mode_t mode : {0000, 0200, 0644, 0620, 0610, 0700, 01600}) {
     SCOPED_TRACE(mode);
     write(document().dump(), mode);
-    struct stat observed{};
+    struct stat observed {};
     ASSERT_EQ(::lstat(path.c_str(), &observed), 0);
     ASSERT_EQ(observed.st_mode & 07777, mode);
     rejects(path.string());

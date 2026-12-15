@@ -117,13 +117,13 @@ int main(int argc, char** argv) {
       require(publisher.connect(), "fixture publisher connection failed");
       publisher.ensure_streams(true);
       const std::string subject = "hi.pipeline.epic.receiver-fixture.registered";
-      const auto payload =
-          json{{"schema", "hi/v1"},
-               {"msg_id", "receiver-fixture-1"},
-               {"epic", {{"repo", "homeric/repo"}, {"issue", 42}, {"key", "receiver-fixture"}}},
-               {"children", {43, 44}},
-               {"workflow", "feature"}}
-              .dump();
+      const auto payload = json{
+          {"schema", "hi/v1"},
+          {"msg_id", "receiver-fixture-1"},
+          {"epic", {{"repo", "homeric/repo"}, {"issue", 42}, {"key", "receiver-fixture"}}},
+          {"children", {43, 44}},
+          {"workflow",
+           "feature"}}.dump();
       jsPubAck* acknowledgement = nullptr;
       const auto status =
           js_Publish(&acknowledgement, inspection.js, subject.c_str(), payload.data(),

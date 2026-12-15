@@ -573,7 +573,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 struct BuildFenceFailureCase {
   const char* name;
-  bool FakeFleetDatabase::* flag;
+  bool FakeFleetDatabase::*flag;
   bool retained;
 };
 

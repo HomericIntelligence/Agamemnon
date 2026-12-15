@@ -57,7 +57,7 @@ json read_configuration(const std::string& selected) {
     directory.replace(
         ::openat(directory.get(), part.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC));
   }
-  struct stat named{};
+  struct stat named {};
   if (::fstatat(directory.get(), path.filename().c_str(), &named, AT_SYMLINK_NOFOLLOW) != 0)
     invalid();
   // Reject special files before opening them, including Darwin's /dev/fd
@@ -65,7 +65,7 @@ json read_configuration(const std::string& selected) {
   private_file(named);
   Descriptor input(::openat(directory.get(), path.filename().c_str(),
                             O_RDONLY | O_NOFOLLOW | O_NONBLOCK | O_CLOEXEC));
-  struct stat opened{};
+  struct stat opened {};
   if (::fstat(input.get(), &opened) != 0) invalid();
   private_file(opened);
   if (named.st_dev != opened.st_dev || named.st_ino != opened.st_ino) invalid();
@@ -81,7 +81,7 @@ json read_configuration(const std::string& selected) {
     if (static_cast<std::size_t>(count) > max_bytes - bytes.size()) invalid();
     bytes.append(buffer.data(), static_cast<std::size_t>(count));
   }
-  struct stat after{};
+  struct stat after {};
   if (::fstat(input.get(), &after) != 0) invalid();
   private_file(after);
   if (after.st_size != opened.st_size || bytes.size() != static_cast<std::size_t>(after.st_size))
