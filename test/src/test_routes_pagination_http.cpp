@@ -1,9 +1,9 @@
 #define CPPHTTPLIB_NO_EXCEPTIONS
-#include "route_test_fixture.hpp"
-
 #include <algorithm>
 #include <string>
 #include <vector>
+
+#include "route_test_fixture.hpp"
 
 namespace agamemnon::test {
 
@@ -38,8 +38,7 @@ class RoutesPaginationHttpTest : public RouteTestFixture {
     auto res = Post("/v1/briefs", brief);
     if (!res || res->status != 201) return {};
     std::vector<std::string> ids;
-    for (const auto& t : json::parse(res->body)["tasks"])
-      ids.push_back(t["id"].get<std::string>());
+    for (const auto& t : json::parse(res->body)["tasks"]) ids.push_back(t["id"].get<std::string>());
     return ids;
   }
 };
@@ -58,8 +57,7 @@ TEST_F(RoutesPaginationHttpTest, AgentsListRespectsLimit) {
   // Membership, not ordering: Store::list_agents sorts by id before slicing,
   // but coupling to lexicographic UUID order is brittle to future reordering.
   for (const auto& a : body["agents"]) {
-    EXPECT_NE(std::find(seeded.begin(), seeded.end(), a["id"].get<std::string>()),
-              seeded.end());
+    EXPECT_NE(std::find(seeded.begin(), seeded.end(), a["id"].get<std::string>()), seeded.end());
   }
 }
 
@@ -118,8 +116,7 @@ TEST_F(RoutesPaginationHttpTest, TasksListRespectsLimit) {
   EXPECT_EQ(body["tasks"].size(), 2u);
   EXPECT_EQ(body["total"], 9);
   for (const auto& t : body["tasks"]) {
-    EXPECT_NE(std::find(seeded.begin(), seeded.end(), t["id"].get<std::string>()),
-              seeded.end());
+    EXPECT_NE(std::find(seeded.begin(), seeded.end(), t["id"].get<std::string>()), seeded.end());
   }
 }
 

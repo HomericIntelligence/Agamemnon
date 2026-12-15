@@ -1,7 +1,7 @@
 #define CPPHTTPLIB_NO_EXCEPTIONS
-#include "route_test_fixture.hpp"
-
 #include "agamemnon/state_machine.hpp"
+
+#include "route_test_fixture.hpp"
 
 namespace agamemnon::test {
 
@@ -95,8 +95,8 @@ TEST_F(RoutesExtraTest, EscalateTaskHappyPath) {
   // Reach the 200 branch of POST /v1/tasks/:id/escalate the same way
   // test_orchestrator.cpp does: drive the state machine directly, then
   // exercise the HTTP route.
-  auto create = Post("/v1/briefs", {{"title", "escalate brief"},
-                                    {"repos", json::array({"repo-e"})}});
+  auto create =
+      Post("/v1/briefs", {{"title", "escalate brief"}, {"repos", json::array({"repo-e"})}});
   ASSERT_TRUE(create);
   ASSERT_EQ(create->status, 201);
 
