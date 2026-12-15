@@ -1,7 +1,7 @@
 #define CPPHTTPLIB_NO_EXCEPTIONS
-#include "route_test_fixture.hpp"
-
 #include <cstdlib>
+
+#include "route_test_fixture.hpp"
 
 namespace agamemnon::test {
 

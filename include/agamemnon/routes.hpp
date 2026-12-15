@@ -2,6 +2,8 @@
 
 #include "agamemnon/route_limits.hpp"  // RouteLimits — full type needed for the default arg
 
+#include <memory>
+
 // Forward declarations to avoid pulling in heavy headers here.
 namespace httplib {
 class Server;
@@ -15,6 +17,9 @@ class RateLimiter;
 class AuthMiddleware;
 class MetricsRegistry;
 class Orchestrator;
+class FleetService;
+class FleetResearchService;
+class FleetIssueService;
 
 /// Register all /v1/ route handlers on the given server.
 /// Store, NatsPublisher, RateLimiter, AuthMiddleware, MetricsRegistry, and
@@ -28,7 +33,9 @@ const RouteLimits& default_route_limits();
 
 void register_routes(httplib::Server& server, Store& store, NatsPublisher& nats,
                      RateLimiter& rate_limiter, AuthMiddleware& auth, MetricsRegistry& metrics,
-                     Orchestrator& orchestrator, const RouteLimits& limits = default_route_limits());
-
+                     Orchestrator& orchestrator, std::shared_ptr<FleetService> fleet = nullptr,
+                     std::shared_ptr<FleetResearchService> research = nullptr,
+                     std::shared_ptr<FleetIssueService> issue = nullptr,
+                     const RouteLimits& limits = default_route_limits());
 
 }  // namespace agamemnon

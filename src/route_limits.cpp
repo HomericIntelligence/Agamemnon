@@ -40,7 +40,8 @@ RouteLimits RouteLimits::from_env() {
   if (std::getenv("AGAMEMNON_MAX_BODY_BYTES") != nullptr) {
     l.max_body_bytes = env_size("AGAMEMNON_MAX_BODY_BYTES", l.max_body_bytes);
   } else if (std::getenv("SERVER_REQUEST_SIZE_LIMIT_MB") != nullptr) {
-    const std::size_t mb = env_size("SERVER_REQUEST_SIZE_LIMIT_MB", l.max_body_bytes / (1024U * 1024U));
+    const std::size_t mb =
+        env_size("SERVER_REQUEST_SIZE_LIMIT_MB", l.max_body_bytes / (1024U * 1024U));
     l.max_body_bytes = mb * 1024U * 1024U;
   }
   return l;

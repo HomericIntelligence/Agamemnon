@@ -37,10 +37,10 @@ TEST(EnvSizeTest, RejectsZeroNegativeAndGarbage) {
 
 namespace {
 void unset_all_limit_env_vars() {
-  for (const char* n : {"AGAMEMNON_MAX_NAME_LEN", "AGAMEMNON_MAX_LABEL_LEN",
-                        "AGAMEMNON_MAX_DESCRIPTION_LEN", "AGAMEMNON_MAX_SUBJECT_LEN",
-                        "AGAMEMNON_MAX_PROGRAM_LEN", "AGAMEMNON_MAX_BODY_BYTES",
-                        "SERVER_REQUEST_SIZE_LIMIT_MB"}) {
+  for (const char* n :
+       {"AGAMEMNON_MAX_NAME_LEN", "AGAMEMNON_MAX_LABEL_LEN", "AGAMEMNON_MAX_DESCRIPTION_LEN",
+        "AGAMEMNON_MAX_SUBJECT_LEN", "AGAMEMNON_MAX_PROGRAM_LEN", "AGAMEMNON_MAX_BODY_BYTES",
+        "SERVER_REQUEST_SIZE_LIMIT_MB"}) {
     unsetenv(n);
   }
 }

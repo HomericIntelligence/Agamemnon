@@ -3,6 +3,9 @@
 #include "agamemnon/auth.hpp"
 #include "agamemnon/circuit_breaker.hpp"
 #include "agamemnon/dead_letter_queue.hpp"
+#include "agamemnon/fleet.hpp"
+#include "agamemnon/fleet_issue.hpp"
+#include "agamemnon/fleet_research.hpp"
 #include "agamemnon/github_webhook.hpp"
 #include "agamemnon/hmas_types.hpp"
 #include "agamemnon/metrics.hpp"
@@ -217,7 +220,15 @@ const RouteLimits& default_route_limits() {
 
 void register_routes(httplib::Server& server, Store& store, NatsPublisher& nats,
                      RateLimiter& rate_limiter, AuthMiddleware& auth, MetricsRegistry& metrics,
-                     Orchestrator& orchestrator, const RouteLimits& limits) {
+                     Orchestrator& orchestrator, std::shared_ptr<FleetService> fleet,
+                     std::shared_ptr<FleetResearchService> research,
+                     std::shared_ptr<FleetIssueService> issue, const RouteLimits& limits) {
+  if (research || issue) {
+    httplib::Request unauthenticated;
+    unauthenticated.path = "/v1/fleet/research-intakes";
+    if (auth.validate(unauthenticated))
+      throw std::invalid_argument("Research import requires authenticated route middleware");
+  }
   Store* sp = &store;
   NatsPublisher* np = &nats;
   const RouteLimits* lp = &limits;
@@ -271,6 +282,10 @@ void register_routes(httplib::Server& server, Store& store, NatsPublisher& nats,
 
   // ── Global transport-layer body size limit (configurable, #275) ────────
   server.set_payload_max_length(lp->max_body_bytes);
+  if (!fleet) fleet = std::make_shared<FleetService>(store, nats, &orchestrator);
+  register_fleet_routes(server, std::move(fleet));
+  register_fleet_research_routes(server, std::move(research));
+  register_fleet_issue_routes(server, std::move(issue));
 
   // ── Health / version ────────────────────────────────────────────────────
   server.Get("/health", [](const httplib::Request&, httplib::Response& res) {
@@ -346,7 +361,8 @@ void register_routes(httplib::Server& server, Store& store, NatsPublisher& nats,
         !check_field_length(res, "label", body["label"].get<std::string>(), lp->max_label_len))
       return;
     if (body.contains("program") &&
-        !check_field_length(res, "program", body["program"].get<std::string>(), lp->max_program_len))
+        !check_field_length(res, "program", body["program"].get<std::string>(),
+                            lp->max_program_len))
       return;
     if (body.contains("taskDescription") &&
         !check_field_length(res, "taskDescription", body["taskDescription"].get<std::string>(),
@@ -444,9 +460,9 @@ void register_routes(httplib::Server& server, Store& store, NatsPublisher& nats,
           reply_bad_request(res, "'program' must be a string");
           return;
         }
-        if (body.contains("program") && !check_field_length(res, "program",
-                                                            body["program"].get<std::string>(),
-                                                            lp->max_program_len))
+        if (body.contains("program") &&
+            !check_field_length(res, "program", body["program"].get<std::string>(),
+                                lp->max_program_len))
           return;
         if (body.contains("taskDescription") && !body["taskDescription"].is_string()) {
           reply_bad_request(res, "'taskDescription' must be a string");
@@ -527,33 +543,30 @@ void register_routes(httplib::Server& server, Store& store, NatsPublisher& nats,
   });
 
   // PUT /v1/teams/:id
-  server.Put(R"(/v1/teams/([^/]+))",
-             [sp, np, lp](const httplib::Request& req, httplib::Response& res) {
-               std::string id = req.matches[1];
-               json body;
-               if (!parse_body(req, res, body, lp->max_body_bytes)) return;
-               if (!require_string_if_present(res, body, "name")) return;
-               if (body.contains("name") &&
-                   !require_nonempty_string(res, body["name"].get<std::string>(), "name"))
-                 return;
-               if (body.contains("name") &&
-                   !check_field_length(res, "name", body["name"].get<std::string>(),
-                                       lp->max_name_len))
-                 return;
-               if (body.contains("agentIds") &&
-                   !require_string_array(res, body["agentIds"], "agentIds"))
-                 return;
-               if (body.contains("agent_ids") &&
-                   !require_string_array(res, body["agent_ids"], "agent_ids"))
-                 return;
-               json result = sp->update_team(id, body);
-               if (result.is_null()) {
-                 reply_not_found(res, "team");
-                 return;
-               }
-               np->publish("hi.agents.team.updated", result.dump());
-               reply_json(res, 200, {{"team", result}});
-             });
+  server.Put(R"(/v1/teams/([^/]+))", [sp, np, lp](const httplib::Request& req,
+                                                  httplib::Response& res) {
+    std::string id = req.matches[1];
+    json body;
+    if (!parse_body(req, res, body, lp->max_body_bytes)) return;
+    if (!require_string_if_present(res, body, "name")) return;
+    if (body.contains("name") &&
+        !require_nonempty_string(res, body["name"].get<std::string>(), "name"))
+      return;
+    if (body.contains("name") &&
+        !check_field_length(res, "name", body["name"].get<std::string>(), lp->max_name_len))
+      return;
+    if (body.contains("agentIds") && !require_string_array(res, body["agentIds"], "agentIds"))
+      return;
+    if (body.contains("agent_ids") && !require_string_array(res, body["agent_ids"], "agent_ids"))
+      return;
+    json result = sp->update_team(id, body);
+    if (result.is_null()) {
+      reply_not_found(res, "team");
+      return;
+    }
+    np->publish("hi.agents.team.updated", result.dump());
+    reply_json(res, 200, {{"team", result}});
+  });
 
   // DELETE /v1/teams/:id
   server.Delete(R"(/v1/teams/([^/]+))",
@@ -586,8 +599,8 @@ void register_routes(httplib::Server& server, Store& store, NatsPublisher& nats,
              });
 
   // POST /v1/teams/:team_id/tasks
-  server.Post(R"(/v1/teams/([^/]+)/tasks)",
-              [sp, np, lp](const httplib::Request& req, httplib::Response& res) {
+  server.Post(R"(/v1/teams/([^/]+)/tasks)", [sp, np, lp](const httplib::Request& req,
+                                                         httplib::Response& res) {
     std::string team_id = req.matches[1];
     json body;
     if (!parse_body(req, res, body, lp->max_body_bytes)) return;
@@ -597,7 +610,8 @@ void register_routes(httplib::Server& server, Store& store, NatsPublisher& nats,
         !require_nonempty_string(res, body["subject"].get<std::string>(), "subject"))
       return;
     if (body.contains("subject") &&
-        !check_field_length(res, "subject", body["subject"].get<std::string>(), lp->max_subject_len))
+        !check_field_length(res, "subject", body["subject"].get<std::string>(),
+                            lp->max_subject_len))
       return;
     if (body.contains("description") && !body["description"].is_string()) {
       reply_bad_request(res, "'description' must be a string");
@@ -663,7 +677,8 @@ void register_routes(httplib::Server& server, Store& store, NatsPublisher& nats,
       return;
     }
     if (body.contains("subject") &&
-        !check_field_length(res, "subject", body["subject"].get<std::string>(), lp->max_subject_len))
+        !check_field_length(res, "subject", body["subject"].get<std::string>(),
+                            lp->max_subject_len))
       return;
     if (body.contains("description") && !body["description"].is_string()) {
       reply_bad_request(res, "'description' must be a string");
@@ -818,17 +833,31 @@ void register_routes(httplib::Server& server, Store& store, NatsPublisher& nats,
   });
 
   // POST /v1/tasks/:task_id/complete — mark an HMAS task completed
-  server.Post(R"(/v1/tasks/([^/]+)/complete)",
-              [op, lp](const httplib::Request& req, httplib::Response& res) {
-                const std::string task_id = req.matches[1];
-                json body;
-                if (!parse_body(req, res, body, lp->max_body_bytes)) {
-                  return;
-                }
-                const json payload = {{"task_id", task_id}};
-                op->on_myrmidon_completion("v1.tasks." + task_id + ".complete", payload.dump());
-                reply_json(res, 200, {{"task_id", task_id}, {"completed", true}});
-              });
+  server.Post(R"(/v1/tasks/([^/]+)/complete)", [op, sp, lp](const httplib::Request& req,
+                                                            httplib::Response& res) {
+    const std::string task_id = req.matches[1];
+    json body;
+    if (!parse_body(req, res, body, lp->max_body_bytes)) {
+      return;
+    }
+    const auto before = sp->get_hmas_task(task_id);
+    if (before && !before->fleet_claim.is_null()) {
+      reply_json(res, 409, {{"error", "Fleet-owned task requires reviewed resolution"}});
+      return;
+    }
+    const json payload = {{"task_id", task_id}};
+    op->on_myrmidon_completion("v1.tasks." + task_id + ".complete", payload.dump());
+    const auto after = sp->get_hmas_task(task_id);
+    if (after && !after->fleet_claim.is_null()) {
+      reply_json(res, 409, {{"error", "Fleet ownership changed during completion"}});
+      return;
+    }
+    if (before && (!after || after->state != TaskState::Completed)) {
+      reply_json(res, 503, {{"error", "Canonical completion was not acknowledged"}});
+      return;
+    }
+    reply_json(res, 200, {{"task_id", task_id}, {"completed", true}});
+  });
 
   // GET /v1/tasks/:task_id/state — return current HMAS task state
   server.Get(R"(/v1/tasks/([^/]+)/state)",

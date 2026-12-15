@@ -63,10 +63,10 @@ class RouteTestFixture : public ::testing::Test {
       port_ = server_->bind_to_any_port("127.0.0.1");
       ASSERT_GT(port_, 0) << "bind_to_any_port failed";
       register_routes(*server_, *store_, *nats_, *rate_limiter_, *auth_, *metrics_, *orchestrator_,
-                      limits_);
+                      nullptr, nullptr, nullptr, limits_);
     } else {
       register_routes(*server_, *store_, *nats_, *rate_limiter_, *auth_, *metrics_, *orchestrator_,
-                      limits_);
+                      nullptr, nullptr, nullptr, limits_);
       port_ = server_->bind_to_any_port("127.0.0.1");
       ASSERT_GT(port_, 0) << "bind_to_any_port failed";
     }
