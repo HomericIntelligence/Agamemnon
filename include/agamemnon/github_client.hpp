@@ -47,18 +47,12 @@ class IGitHubClient {
   virtual json import_plan_comment(const std::string&, ImportContext&) {
     throw std::runtime_error("bounded GitHub import is unsupported");
   }
-  virtual std::vector<json> import_list_issues(ImportContext&) {
-    throw std::runtime_error("bounded GitHub import is unsupported");
-  }
   virtual std::optional<ImportFence> import_read_fence(const std::string&, const std::string&,
                                                        ImportContext&) {
     throw std::runtime_error("bounded GitHub import is unsupported");
   }
   virtual ImportFence import_write_fence(const std::string&, const std::string&, const json&,
                                          const std::optional<std::string>&, ImportContext&) {
-    throw std::runtime_error("bounded GitHub import is unsupported");
-  }
-  virtual std::string import_create_issue(std::string_view, std::string_view, ImportContext&) {
     throw std::runtime_error("bounded GitHub import is unsupported");
   }
   virtual std::optional<ImportFence> build_read_fence(const std::string&, ImportContext&) {
@@ -227,15 +221,12 @@ class CurlGitHubClient : public IGitHubClient {
   json import_work_issue(const std::string& owner, const std::string& name, int number,
                          ImportContext& context) override;
   json import_plan_comment(const std::string& id, ImportContext& context) override;
-  std::vector<json> import_list_issues(ImportContext& context) override;
   std::optional<ImportFence> import_read_fence(const std::string& branch, const std::string& key,
                                                ImportContext& context) override;
   ImportFence import_write_fence(const std::string& branch, const std::string& key,
                                  const json& document,
                                  const std::optional<std::string>& expected_sha,
                                  ImportContext& context) override;
-  std::string import_create_issue(std::string_view title, std::string_view body,
-                                  ImportContext& context) override;
   std::optional<ImportFence> build_read_fence(const std::string& branch,
                                               ImportContext& context) override;
   ImportFence build_write_fence(const std::string& branch, const json& document,

@@ -7,6 +7,7 @@
 #include "agamemnon/nats_client.hpp"
 #include "agamemnon/orchestrator.hpp"
 #include "agamemnon/peer_discovery.hpp"
+#include "agamemnon/pg_fleet_database.hpp"
 #include "agamemnon/port_parse.hpp"
 #include "agamemnon/projects.hpp"
 #include "agamemnon/rate_limiter.hpp"
@@ -92,9 +93,9 @@ int main() {
   agamemnon::BuildConfiguration build_config;
   nlohmann::json build_artifacts;
   try {
-    build_config = agamemnon::load_build_configuration(
-        optional_env("AGAMEMNON_FLEET_BUILD_CONFIG"), gh_token && *gh_token,
-        api_key_env && *api_key_env, optional_env("AGAMEMNON_FLEET_BUILD_STATE_BRANCH"));
+    build_config =
+        agamemnon::load_build_configuration(optional_env("AGAMEMNON_FLEET_BUILD_CONFIG"),
+                                            gh_token && *gh_token, api_key_env && *api_key_env);
     build_artifacts = agamemnon::load_build_artifact_configuration(
         optional_env("AGAMEMNON_FLEET_BUILD_ARTIFACTS"), gh_token && *gh_token,
         api_key_env && *api_key_env);
@@ -217,6 +218,26 @@ int main() {
   // ── HMAS Orchestrator ────────────────────────────────────────────────────
   agamemnon::Orchestrator orchestrator(store, nats);
   const char* resolution_key = std::getenv("AGAMEMNON_FLEET_RESOLUTION_KEY");
+  // ── Fleet database ────────────────────────────────────────────────────────
+  // Fleet control records persist in PostgreSQL (Refs #530). The durable
+  // record is the database; the NATS homeric-myrmidon stream remains only the
+  // durable notification and acknowledgement spine. Without
+  // AGAMEMNON_DATABASE_URL the Fleet routes report unavailability (503) just
+  // as they did when GitHub persistence was absent.
+  std::shared_ptr<agamemnon::FleetDatabase> fleet_database;
+  if (const char* database_url = std::getenv("AGAMEMNON_DATABASE_URL");
+      database_url && *database_url) {
+    try {
+      fleet_database = std::make_shared<agamemnon::PgFleetDatabase>(database_url);
+    } catch (const std::exception& error) {
+      std::cerr << "[agamemnon] FATAL: fleet database is unavailable: " << error.what() << "\n";
+      return 1;
+    }
+  }
+  // HMAS task packets are execution state: their durable record is this
+  // database and no GitHub issue is created to carry one.
+  store.set_fleet_database(fleet_database);
+
   // Explicit configuration enables only a derived ProjectV2 view. Failure here
   // is exposed through Fleet health and never substitutes for durable task state.
   nlohmann::json project_config = nullptr;
@@ -230,7 +251,8 @@ int main() {
       project_config = nlohmann::json::object();
     }
   }
-  auto projects = std::make_shared<agamemnon::ProjectProjection>(gh_client, project_config);
+  auto projects =
+      std::make_shared<agamemnon::ProjectProjection>(gh_client, project_config, fleet_database);
   std::jthread project_reconciler;
   if (projects->health()["state"] == "pending") {
     project_reconciler = std::jthread([projects](std::stop_token stop) {
@@ -243,7 +265,7 @@ int main() {
   }
   auto fleet = std::make_shared<agamemnon::FleetService>(
       store, nats, &orchestrator, resolution_key ? resolution_key : "", projects,
-      build_config.catalog, build_config.authorities, build_artifacts, build_config.state_branch);
+      build_config.catalog, build_config.authorities, build_artifacts, fleet_database);
   // GitHub-backed Fleet must not silently use Core epic delivery. Explicit
   // durable mode without GitHub is rejected before attaching a consumer.
   const char* durable_env = std::getenv("AGAMEMNON_DURABLE_EPICS");

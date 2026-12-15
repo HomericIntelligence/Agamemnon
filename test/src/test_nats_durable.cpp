@@ -1,3 +1,4 @@
+#include "agamemnon/fake_fleet_database.hpp"
 #include "agamemnon/fleet.hpp"
 #include "agamemnon/fleet_issue.hpp"
 #include "agamemnon/github_client.hpp"
@@ -296,9 +297,11 @@ TEST_F(PrivateJetStream, FleetControlAndFactsUseDurableMyrmidonStream) {
   ASSERT_TRUE(publisher.connect());
   publisher.ensure_streams(true);
   auto github = std::make_shared<MockGitHubClient>();
+  auto db = std::make_shared<FakeFleetDatabase>();
   Store store(github);
+  store.set_fleet_database(db);
   FleetService fleet(store, publisher, nullptr, "", nullptr, json::object(), json::object(),
-                     json::object(), "fleet-state");
+                     json::object(), db);
   fleet.create("pools", {{"id", "pool"}, {"capacity", 1}});
   fleet.create("workers", {{"id", "worker-1"}, {"poolId", "pool"}, {"capacity", 1}});
   fleet.create("sessions", {{"id", "interactive"},
@@ -374,10 +377,6 @@ class AuthorityFixture : public ConditionalAuthority {
                 {"title", "Controlled composite epic"},
                 {"body", "Explicit unreserved work namespace"}}}}}};
   }
-  std::vector<json> import_list_issues(ImportContext& context) override {
-    context.checkpoint();
-    return list_issues_including_closed("agamemnon-hmas-task");
-  }
   std::vector<json> list_issues_including_closed(std::string_view label) override {
     std::vector<json> result;
     for (auto& [id, issue] : created_issues)
@@ -399,6 +398,7 @@ TEST_F(PrivateJetStream, RealBrokerEpicReplayAndCanonicalParentWakeWithFixtureAu
       {"children", {43}}};
   ASSERT_TRUE(publisher.publish_durable(subject, envelope.dump(), "composite-1"));
   auto gh = std::make_shared<AuthorityFixture>();
+  auto packets = std::make_shared<FakeFleetDatabase>();
   auto configuration = std::make_shared<IssueImportConfiguration>();
   configuration->state_branch = "import-state";
   configuration->repositories = json::array({{{"key", "composite"},
@@ -408,6 +408,7 @@ TEST_F(PrivateJetStream, RealBrokerEpicReplayAndCanonicalParentWakeWithFixtureAu
   std::atomic<int> calls{0};
   {
     Store store(gh, configuration);
+    store.set_fleet_database(packets);
     NatsClient transport(url);
     Orchestrator orch(store, transport);
     ASSERT_TRUE(transport.connect());
@@ -430,8 +431,9 @@ TEST_F(PrivateJetStream, RealBrokerEpicReplayAndCanonicalParentWakeWithFixtureAu
     transport.close();
   }
   ASSERT_FALSE(brief_id.empty());
-  EXPECT_EQ(gh->created_issues.size(), 2u);
+  EXPECT_EQ(gh->created_issues.size(), 1u);  // the brief; the root packet is a database record
   Store restarted(gh, configuration);
+  restarted.set_fleet_database(packets);
   Orchestrator orch(restarted, publisher);
   auto parent = restarted.list_hmas_tasks_by_brief(brief_id).at(0);
   envelope["msg_id"] = "composite-2";
@@ -459,6 +461,7 @@ TEST_F(PrivateJetStream, RealBrokerEpicReplayAndCanonicalParentWakeWithFixtureAu
   EXPECT_EQ(wake["completed_child_id"], child.id);
   EXPECT_EQ(restarted.get_hmas_task(parent.id)->state, TaskState::Decomposing);
   Store final_store(gh, configuration);
+  final_store.set_fleet_database(packets);
   Orchestrator final_orch(final_store, publisher);
   EXPECT_NO_THROW(final_orch.reconcile_parent_wakeups());
 }

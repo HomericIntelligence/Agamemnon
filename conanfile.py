@@ -25,12 +25,21 @@ class AgamemnonConan(ConanFile):
         # ADR-015: lock-free MPMC queue backing the ported HMAS work-stealing
         # scheduler / agent inboxes (matches Keystone's concurrentqueue pin).
         self.requires("concurrentqueue/1.0.4")
+        # Fleet control records persist in PostgreSQL (Refs #530). libpq is
+        # linked statically (shared=False default) so the runtime image keeps
+        # its zero-extra-packages guarantee. The option override lives in
+        # configure(); Conan rejects option values defined in requirements().
+        self.requires("libpq/16.15")
 
     def configure(self):
         # Use core serializer only; HTTP serving is embedded in cpp-httplib (no pull server)
         self.options["prometheus-cpp"].with_pull = False
         self.options["prometheus-cpp"].with_push = False
         self.options["prometheus-cpp"].with_compression = False
+        # Fleet connects to PostgreSQL with AGAMEMNON_DATABASE_URL, which may
+        # carry sslmode=require, so libpq needs client-side TLS. It reuses the
+        # pinned openssl/3.6.2 package already built for libcurl (Refs #530).
+        self.options["libpq"].with_openssl = True
 
     def build_requirements(self):
         self.test_requires("gtest/1.14.0")

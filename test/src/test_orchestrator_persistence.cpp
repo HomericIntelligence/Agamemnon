@@ -1,3 +1,4 @@
+#include "agamemnon/fake_fleet_database.hpp"
 #include "agamemnon/fake_nats_publisher.hpp"
 #include "agamemnon/github_client.hpp"
 #include "agamemnon/orchestrator.hpp"
@@ -22,12 +23,14 @@ static void simulate_restart(MockGitHubClient& mock) {
 
 TEST(OrchestratorPersistence, GetPlanSurvivesRestart) {
   auto mock = std::make_shared<MockGitHubClient>();
+  auto packets = std::make_shared<FakeFleetDatabase>();
   FakeNatsPublisher nats;
 
   // Phase 1: submit a brief.
   std::string brief_id;
   {
     Store store(mock);
+    store.set_fleet_database(packets);
     Orchestrator orch(store, nats);
     TaskBrief b;
     b.title = "restart-test";
@@ -39,8 +42,9 @@ TEST(OrchestratorPersistence, GetPlanSurvivesRestart) {
   // Phase 2: simulate restart by giving the mock back its writes as seeds.
   simulate_restart(*mock);
 
-  // Phase 3: fresh Store + Orchestrator on the same mock.
+  // Phase 3: fresh Store + Orchestrator on the same mock and packet database.
   Store store2(mock);
+  store2.set_fleet_database(packets);
   Orchestrator orch2(store2, nats);
   json plan = orch2.get_plan(brief_id);
 

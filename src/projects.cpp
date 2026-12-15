@@ -1,5 +1,6 @@
 #include "agamemnon/projects.hpp"
 
+#include "agamemnon/fleet_database.hpp"
 #include "agamemnon/hmas_types.hpp"
 #include "agamemnon/store.hpp"
 
@@ -22,7 +23,7 @@ constexpr const char* kItems = R"(query FleetProjectItems($projectId:ID!,$after:
         pageInfo{hasNextPage endCursor}}}
     pageInfo{hasNextPage endCursor}}}}})";
 constexpr const char* kWork = R"(query FleetWorkIssue($owner:String!,$repo:String!,$number:Int!){
-  repository(owner:$owner,name:$repo){issue(number:$number){url
+  repository(owner:$owner,name:$repo){issue(number:$number){id url
     labels(first:100){nodes{name} pageInfo{hasNextPage endCursor}}
     closedByPullRequestsReferences(first:100,includeClosedPrs:true){
       nodes{url} pageInfo{hasNextPage endCursor}}}}})";
@@ -115,86 +116,72 @@ void validate_fields(const json& config, const json& fields) {
       throw std::invalid_argument("configured_links_field_unavailable");
   }
 }
-std::vector<std::pair<json, HmasTask>> sources(IGitHubClient& github) {
-  std::vector<std::pair<json, HmasTask>> result;
+std::vector<HmasTask> sources(FleetDatabase& database) {
+  std::vector<HmasTask> result;
   std::set<std::string> identities;
-  for (const auto& issue : github.list_issues_including_closed("agamemnon-hmas-task")) {
-    const auto body = issue.at("body").get<std::string>();
-    auto begin = body.find("```json\n");
-    if (begin == std::string::npos) throw std::runtime_error("invalid_canonical_record");
-    begin += 8;
-    const auto end = body.find("\n```", begin);
-    if (end == std::string::npos) throw std::runtime_error("invalid_canonical_record");
-    const auto document = json::parse(body.substr(begin, end - begin));
-    auto task = hmas_task_from_json(document);
-    if (task.id.empty() || !document.contains("state") || !identifier(issue.at("node_id")) ||
-        !identities.insert(task.id).second)
+  for (const auto& row : database.load_hmas_tasks()) {
+    const auto& document = row.document;
+    if (!document.is_object() || !document.contains("state"))
       throw std::runtime_error("invalid_canonical_record");
-    result.emplace_back(issue, std::move(task));
+    auto task = hmas_task_from_json(document);
+    if (task.id.empty() || !identities.insert(task.id).second)
+      throw std::runtime_error("invalid_canonical_record");
+    // The canonical work issue is the only GitHub artifact a packet may
+    // project; a packet without a referenced work issue has no row.
+    if (task.repo.empty() || task.issue <= 0) continue;
+    result.push_back(std::move(task));
   }
   return result;
 }
-void work_links(IGitHubClient& github, const HmasTask& task, const json& config, json& row,
-                std::map<std::string, json>& desired) {
+void work_projection(const json& work, const HmasTask& task, const json& config, json& row,
+                     std::map<std::string, json>& desired) {
+  row["workIssueUrl"] = work.at("url");
   row["stageProjection"] = "unavailable";
   row["stageReason"] =
       config.contains("stageFieldId") ? "work_issue_unavailable" : "not_configured";
   row["pullRequestUrls"] = json::array();
-  const auto slash = task.repo.find('/');
-  if (slash == std::string::npos || task.issue <= 0) return;
-  try {
-    const auto work = github
-                          .graphql(kWork, {{"owner", task.repo.substr(0, slash)},
-                                           {"repo", task.repo.substr(slash + 1)},
-                                           {"number", task.issue}})
-                          .at("repository")
-                          .at("issue");
-    row["workIssueUrl"] = work.at("url");
-    if (more(work.at("closedByPullRequestsReferences")))
-      throw std::runtime_error("incomplete_work_links");
-    std::set<std::string> links{work.at("url").get<std::string>()};
-    for (const auto& pr : nodes(work.at("closedByPullRequestsReferences"))) {
-      const auto url = pr.at("url").get<std::string>();
-      if (links.insert(url).second) row["pullRequestUrls"].push_back(url);
-    }
-    if (config.contains("workLinksFieldId")) {
-      std::string text;
-      for (const auto& link : links) text += (text.empty() ? "" : "\n") + link;
-      desired[config["workLinksFieldId"].get<std::string>()] = {{"text", text}};
-    }
-    row["workLinksProjection"] = "available";
-    if (!config.contains("stageFieldId")) return;
-    if (more(work.at("labels"))) throw std::runtime_error("incomplete_stage_labels");
-    desired[config["stageFieldId"].get<std::string>()] = nullptr;
-    std::set<std::string> stages;
-    for (const auto& label : nodes(work.at("labels"))) {
-      auto name = label.at("name").get<std::string>();
-      if (name.starts_with("state:")) stages.insert(name);
-    }
-    if (stages.size() != 1) {
-      row["stageReason"] = "missing_or_ambiguous_stage_label";
-      return;
-    }
-    const auto& stage = *stages.begin();
-    row["stageLabel"] = stage;
-    if (!config["stageOptions"].contains(stage)) {
-      row["stageReason"] = "unmapped_stage_label";
-      return;
-    }
-    desired[config["stageFieldId"].get<std::string>()] = {
-        {"singleSelectOptionId", config["stageOptions"][stage]}};
-    row["stageProjection"] = "available";
-    row.erase("stageReason");
-  } catch (const std::exception&) {
-    row["workLinksProjection"] = "unavailable";
-    row["stageReason"] = "work_issue_read_failed_or_incomplete";
-    row["retryable"] = true;
+  if (more(work.at("closedByPullRequestsReferences")))
+    throw std::runtime_error("incomplete_work_links");
+  std::set<std::string> links{work.at("url").get<std::string>()};
+  for (const auto& pr : nodes(work.at("closedByPullRequestsReferences"))) {
+    const auto url = pr.at("url").get<std::string>();
+    if (links.insert(url).second) row["pullRequestUrls"].push_back(url);
   }
+  if (config.contains("workLinksFieldId")) {
+    std::string text;
+    for (const auto& link : links) text += (text.empty() ? "" : "\n") + link;
+    desired[config["workLinksFieldId"].get<std::string>()] = {{"text", text}};
+  }
+  row["workLinksProjection"] = "available";
+  if (!config.contains("stageFieldId")) return;
+  if (more(work.at("labels"))) throw std::runtime_error("incomplete_stage_labels");
+  desired[config["stageFieldId"].get<std::string>()] = nullptr;
+  std::set<std::string> stages;
+  for (const auto& label : nodes(work.at("labels"))) {
+    auto name = label.at("name").get<std::string>();
+    if (name.starts_with("state:")) stages.insert(name);
+  }
+  if (stages.size() != 1) {
+    row["stageReason"] = "missing_or_ambiguous_stage_label";
+    return;
+  }
+  const auto& stage = *stages.begin();
+  row["stageLabel"] = stage;
+  if (!config["stageOptions"].contains(stage)) {
+    row["stageReason"] = "unmapped_stage_label";
+    return;
+  }
+  desired[config["stageFieldId"].get<std::string>()] = {
+      {"singleSelectOptionId", config["stageOptions"][stage]}};
+  row["stageProjection"] = "available";
+  row.erase("stageReason");
 }
 }  // namespace
 
-ProjectProjection::ProjectProjection(std::shared_ptr<IGitHubClient> github, json config)
+ProjectProjection::ProjectProjection(std::shared_ptr<IGitHubClient> github, json config,
+                                     std::shared_ptr<FleetDatabase> database)
     : github_(std::move(github)),
+      database_(std::move(database)),
       config_(std::move(config)),
       status_{{"schema", "hi/projects-projection/v1"}, {"state", "disabled"},
               {"authority", "github-issues"},          {"direction", "issues-to-project"},
@@ -203,8 +190,11 @@ ProjectProjection::ProjectProjection(std::shared_ptr<IGitHubClient> github, json
   try {
     validate_config(config_);
     status_["projectId"] = config_["projectId"];
-    status_["state"] = github_ ? "pending" : "unavailable";
-    if (!github_) status_["error"] = "github_persistence_required";
+    status_["state"] = github_ && database_ ? "pending" : "unavailable";
+    if (!github_)
+      status_["error"] = "github_persistence_required";
+    else if (!database_)
+      status_["error"] = "fleet_database_required";
   } catch (const std::exception&) {
     status_["state"] = "misconfigured";
     status_["error"] = "invalid_project_mapping";
@@ -220,7 +210,8 @@ json ProjectProjection::reconcile() {
   std::unique_lock run_lock(run_mutex_, std::try_to_lock);
   if (!run_lock.owns_lock()) return health();
   auto result = health();
-  if (config_.is_null() || !github_ || result.value("error", "") == "invalid_project_mapping")
+  if (config_.is_null() || !github_ || !database_ ||
+      result.value("error", "") == "invalid_project_mapping")
     return result;
   result["state"] = "running";
   result["lastAttemptAt"] = now_iso8601();
@@ -238,7 +229,7 @@ json ProjectProjection::reconcile() {
   try {
     const json variables{{"projectId", config_["projectId"]}};
     validate_fields(config_, enumerate(*github_, kFields, variables, "fields"));
-    const auto records = sources(*github_);  // Complete source validation before any mutation.
+    const auto records = sources(*database_);  // Complete source validation before any mutation.
     std::map<std::string, json> by_content;
     for (const auto& item : enumerate(*github_, kItems, variables, "items")) {
       if (!item.at("content").is_object() || !item["content"].contains("id")) continue;
@@ -246,20 +237,49 @@ json ProjectProjection::reconcile() {
       if (!by_content.emplace(content, item).second)
         throw std::runtime_error("duplicate_project_items");
     }
-    for (const auto& [issue, task] : records) {
+    for (const auto& task : records) {
       // Re-enumeration after a lost mutation response adopts the existing item;
-      // equal fields make confirmed projection retries a no-op.
+      // equal fields make confirmed projection retries a no-op. The projected
+      // item is the canonical work issue the packet references — never a
+      // GitHub issue carrying the packet itself.
       json row{{"taskId", task.id},
                {"orchestrationState", task_state_to_string(task.state)},
-               {"orchestrationIssueUrl", issue.value("html_url", "")},
                {"repo", task.repo},
                {"issue", task.issue}};
+      const auto slash = task.repo.find('/');
+      if (slash == std::string::npos) {
+        row["state"] = "failed";
+        row["error"] = "invalid_work_issue_reference";
+        result["failed"] = result["failed"].get<int>() + 1;
+        result["items"].push_back(row);
+        continue;
+      }
+      json work;
+      std::string content;
+      try {
+        work = github_
+                   ->graphql(kWork, {{"owner", task.repo.substr(0, slash)},
+                                     {"repo", task.repo.substr(slash + 1)},
+                                     {"number", task.issue}})
+                   .at("repository")
+                   .at("issue");
+        content = work.at("id").get<std::string>();
+        row["orchestrationIssueUrl"] = work.at("url");
+      } catch (const std::exception&) {
+        // Without the work issue there is no GitHub artifact to project.
+        row["state"] = "failed";
+        row["error"] = "work_issue_unavailable";
+        row["retryable"] = true;
+        result["failed"] = result["failed"].get<int>() + 1;
+        result["unavailable"] = result["unavailable"].get<int>() + 1;
+        result["items"].push_back(row);
+        continue;
+      }
       try {
         std::map<std::string, json> desired;
         desired[config_["stateFieldId"].get<std::string>()] = {
             {"singleSelectOptionId", config_["stateOptions"][task_state_to_string(task.state)]}};
-        work_links(*github_, task, config_, row, desired);
-        const auto content = issue.at("node_id").get<std::string>();
+        work_projection(work, task, config_, row, desired);
         auto found = by_content.find(content);
         json item;
         bool changed = false;

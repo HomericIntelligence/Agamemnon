@@ -11,6 +11,7 @@
 //      cross-collection vs intra-collection workloads so the "profiling
 //      confirms it's the bottleneck" precondition from #184 is measurable.
 //      Skipped under TSan where instrumentation distorts timings.
+#include "agamemnon/fake_fleet_database.hpp"
 #include "agamemnon/fleet_issue.hpp"
 #include "agamemnon/store.hpp"
 
@@ -125,7 +126,9 @@ TEST(StorePerCollection, PinnedTasksDoNotBlockHmasReads) {
 
 TEST(StorePerCollection, PinnedAgentsDoNotBlockDurableFleetClaim) {
   auto github = std::make_shared<MockGitHubClient>();
+  auto packets = std::make_shared<FakeFleetDatabase>();
   Store store(github);
+  store.set_fleet_database(packets);
   HmasTask task;
   task.id = "fleet-leaf";
   task.layer = HmasLayer::L3_TaskAgent;
@@ -150,8 +153,7 @@ TEST(StorePerCollection, PinnedAgentsDoNotBlockDurableFleetClaim) {
   ASSERT_TRUE(canonical.has_value());
   EXPECT_EQ(canonical->fleet_claim, claim);
   EXPECT_EQ(canonical->state, TaskState::Delegated);
-  ASSERT_EQ(github->updated_bodies.size(), 1u);
-  EXPECT_NE(github->updated_bodies.begin()->second.find("worker-agent"), std::string::npos);
+  EXPECT_EQ(packets->hmas_writes, 2);
 }
 
 TEST(StorePerCollection, PinnedTasksDoNotBlockDurableBriefRegistration) {

@@ -27,6 +27,7 @@ find_package(nlohmann_json REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(CURL REQUIRED)
 find_package(prometheus-cpp REQUIRED)
+find_package(PostgreSQL REQUIRED)
 # ADR-015: lock-free MPMC queue backing the ported HMAS agent runtime.
 find_package(concurrentqueue REQUIRED)
 find_package(Threads REQUIRED)
@@ -90,6 +91,7 @@ add_library(Agamemnon_core STATIC
   src/fleet_research.cpp
   src/fleet_issue.cpp
   src/fleet_issue_config.cpp
+  src/pg_fleet_database.cpp
   src/projects.cpp
   src/store.cpp
   src/nats_client.cpp
@@ -124,6 +126,7 @@ target_link_libraries(Agamemnon_core
     OpenSSL::SSL
     OpenSSL::Crypto
     CURL::libcurl
+    PostgreSQL::PostgreSQL
     prometheus-cpp::core
 )
 

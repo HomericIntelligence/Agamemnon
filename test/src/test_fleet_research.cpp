@@ -1,4 +1,5 @@
 #include "agamemnon/auth.hpp"
+#include "agamemnon/fake_fleet_database.hpp"
 #include "agamemnon/fake_nats_publisher.hpp"
 #include "agamemnon/fleet.hpp"
 #include "agamemnon/fleet_issue.hpp"
@@ -22,6 +23,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <set>
 #include <sstream>
 #include <string>
 #include <thread>
@@ -126,10 +128,6 @@ class RetainedResearchGitHub : public MockGitHubClient {
                 {"title", "Existing canonical research"},
                 {"body", "Research content"}}}}}};
   }
-  std::vector<json> import_list_issues(ImportContext& context) override {
-    context.checkpoint();
-    return list_issues_including_closed("agamemnon-hmas-task");
-  }
   std::optional<ImportFence> import_read_fence(const std::string& branch, const std::string& key,
                                                ImportContext& context) override {
     context.checkpoint();
@@ -156,17 +154,11 @@ class RetainedResearchGitHub : public MockGitHubClient {
     fences[key] = result;
     return result;
   }
-  std::string import_create_issue(std::string_view title, std::string_view body,
-                                  ImportContext& context) override {
-    context.checkpoint();
-    return create_issue(title, body, "agamemnon-hmas-task");
-  }
-
   std::vector<json> list_issues_including_closed(std::string_view label) override {
     std::lock_guard lock(mutex);
     ++scans;
     if (unavailable) throw std::runtime_error("PRIVATE-UPSTREAM-SECRET");
-    auto result = label == "agamemnon-hmas-task" ? retained : std::vector<json>{};
+    std::vector<json> result;
     for (const auto& [number, record] : created_issues) {
       if (record["label"] != label) continue;
       result.push_back({{"number", std::stoi(number)},
@@ -234,10 +226,91 @@ class DelayedResearchGitHub : public RetainedResearchGitHub {
     MockGitHubClient::create_issue(delayed_title, delayed_body, delayed_label);
   }
 };
+
+/// Presents the fixture's retained and created hmas-task issues as fleet
+/// database packet rows. The durable packet document is the raw task JSON the
+/// issue body carries, and the import packet creation lands in the same
+/// simulation, so the legacy issue-shape assertions keep exercising it.
+class ResearchPackets final : public FakeFleetDatabase {
+ public:
+  explicit ResearchPackets(RetainedResearchGitHub& source) : github(source) {}
+  std::function<void()> before_import_scan;
+
+  static std::string issue_body(const std::string& id, const json& document) {
+    return "## AgamemnonEntity: hmas-tasks/" + id + "\n\n```json\n" + document.dump() + "\n```\n";
+  }
+
+  std::vector<FleetRecordRow> load_hmas_tasks() override {
+    if (before_import_scan) before_import_scan();
+    std::lock_guard lock(github.mutex);
+    ++github.scans;
+    if (github.unavailable) throw std::runtime_error("PRIVATE-UPSTREAM-SECRET");
+    std::vector<FleetRecordRow> rows;
+    // An unreadable body becomes a null-document row so every reader classifies
+    // it as a malformed packet instead of silently skipping it.
+    const auto push = [&](const std::string& ref, const json& body_value) {
+      const auto& body = body_value.get_ref<const std::string&>();
+      const auto begin = body.find("```json\n");
+      const auto end =
+          begin == std::string::npos ? std::string::npos : body.find("\n```", begin + 8);
+      if (end == std::string::npos) {
+        rows.push_back(FleetRecordRow{ref, json(nullptr)});
+        return;
+      }
+      try {
+        // A packet reader must not silently default a duplicated member.
+        std::vector<std::set<std::string>> keys;
+        const auto document =
+            json::parse(body.substr(begin + 8, end - begin - 8),
+                        [&keys](int, json::parse_event_t event, json& value) {
+                          if (event == json::parse_event_t::object_start) keys.emplace_back();
+                          if (event == json::parse_event_t::key &&
+                              !keys.back().insert(value.get<std::string>()).second)
+                            throw std::invalid_argument("Duplicate packet member");
+                          if (event == json::parse_event_t::object_end) keys.pop_back();
+                          return true;
+                        });
+        rows.push_back(FleetRecordRow{ref, document});
+      } catch (const std::exception&) {
+        rows.push_back(FleetRecordRow{ref, json(nullptr)});
+      }
+    };
+    for (const auto& record : github.retained)
+      push(std::to_string(record.at("number").get<int>()), record.at("body"));
+    for (const auto& [number, record] : github.created_issues)
+      if (record.at("label") == "agamemnon-hmas-task") push(number, record.at("body"));
+    return rows;
+  }
+
+  std::string create_hmas_task(const std::string& record_id, const json& document) override {
+    ++hmas_create_attempts;
+    if (fail_hmas_create) throw std::runtime_error("fixture: hmas task create unavailable");
+    if (hmas_refs.contains(record_id))
+      throw std::runtime_error("fixture: duplicate hmas task id: " + record_id);
+    const auto ref = github.create_issue("hmas-task: " + record_id, issue_body(record_id, document),
+                                         "agamemnon-hmas-task");
+    // An unusable acknowledgment is uncertain, exactly like an empty one.
+    if (ref.empty() || ref == "not-an-issue") return "";
+    hmas_refs[record_id] = ref;
+    return ref;
+  }
+
+  void update_hmas_task(const std::string& record_ref, const json& document) override {
+    ++hmas_update_attempts;
+    if (fail_hmas_update > 0 && hmas_update_attempts == fail_hmas_update)
+      throw std::runtime_error("fixture: hmas task update unavailable");
+    github.update_issue_body(record_ref,
+                             issue_body(document.at("id").get<std::string>(), document));
+  }
+
+ private:
+  RetainedResearchGitHub& github;
+};
 }  // namespace
 
 TEST(FleetResearchDurableAttempt, EmptyScanAfterRestartCannotAuthorizeReplacementCreate) {
   auto github = std::make_shared<DelayedResearchGitHub>();
+  auto packets = std::make_shared<ResearchPackets>(*github);
   auto source = std::make_shared<ControlledNestor>();
   AuthMiddleware auth{"research-import-test-key"};
   const json request{{"schema", "hi/agamemnon/research-import/v1"},
@@ -245,11 +318,13 @@ TEST(FleetResearchDurableAttempt, EmptyScanAfterRestartCannotAuthorizeReplacemen
                      {"requestDigest", std::string(64, 'a')}};
   {
     Store initial(github, research_import_state());
+    initial.set_fleet_database(packets);
     FleetResearchService service(initial, source, "nestor-main", auth);
     EXPECT_EQ(service.import_request(request).status, 503);
     EXPECT_TRUE(github->created_issues.empty());
   }
   Store restarted(github, research_import_state());
+  restarted.set_fleet_database(packets);
   FleetResearchService retry(restarted, source, "nestor-main", auth);
   EXPECT_EQ(retry.import_request(request).status, 503);
   EXPECT_EQ(github->create_attempts, 1);
@@ -266,9 +341,11 @@ TEST(FleetResearchDurableAttempt, BothEntryOrdersPreserveOneCanonicalOwnerAndRet
   for (const bool direct_first : {true, false}) {
     SCOPED_TRACE(direct_first);
     auto github = std::make_shared<RetainedResearchGitHub>();
+    auto packets = std::make_shared<ResearchPackets>(*github);
     auto config = research_import_state();
     auto source = std::make_shared<ControlledNestor>();
     Store store{github, config};
+    store.set_fleet_database(packets);
     AuthMiddleware auth{"research-import-test-key"};
     FleetResearchService research{store, source, "nestor-main", auth};
     FleetIssueService direct{store, config, auth};
@@ -300,12 +377,13 @@ TEST(FleetResearchDurableAttempt, BothEntryOrdersPreserveOneCanonicalOwnerAndRet
                          {"repositoryId", inspection.body.at("repositoryId")},
                          {"issueId", inspection.body.at("issueId")},
                          {"issue", inspection.body.at("issue")},
-                         {"backingState", "open"}};
+                         {"backingState", "Pending"}};
     const auto before = github->created_issues;
     const auto reservations = github->fences.size();
     const auto fence_version = github->fence_version;
     const auto writes = github->calls.size();
     Store restarted{github, config};
+    restarted.set_fleet_database(packets);
     if (direct_first) {
       FleetResearchService other{restarted, source, "nestor-main", auth};
       const auto rejected = other.import_request(research_request);
@@ -336,9 +414,11 @@ TEST(FleetResearchDurableAttempt, DuplicateRawHmasMembersBlockBothImportsBeforeM
       SCOPED_TRACE(direct_entry);
       SCOPED_TRACE(variant);
       auto github = std::make_shared<RetainedResearchGitHub>();
+      auto packets = std::make_shared<ResearchPackets>(*github);
       auto config = research_import_state();
       auto source = std::make_shared<ControlledNestor>();
       Store store{github, config};
+      store.set_fleet_database(packets);
       AuthMiddleware auth{"research-import-test-key"};
       FleetIssueService direct{store, config, auth};
       FleetResearchService research{store, source, "nestor-main", auth};
@@ -388,9 +468,11 @@ TEST(FleetResearchDurableAttempt, DuplicateNestedNumericMembersCannotReplayTyped
   for (const bool direct_entry : {false, true}) {
     SCOPED_TRACE(direct_entry);
     auto github = std::make_shared<RetainedResearchGitHub>();
+    auto packets = std::make_shared<ResearchPackets>(*github);
     auto config = research_import_state();
     auto source = std::make_shared<ControlledNestor>();
     Store store{github, config};
+    store.set_fleet_database(packets);
     AuthMiddleware auth{"research-import-test-key"};
     FleetIssueService direct{store, config, auth};
     FleetResearchService research{store, source, "nestor-main", auth};
@@ -427,6 +509,7 @@ TEST(FleetResearchDurableAttempt, DuplicateNestedNumericMembersCannotReplayTyped
     const auto before = github->created_issues;
     const auto fence_version = github->fence_version;
     Store restarted{github, config};
+    restarted.set_fleet_database(packets);
     FleetIssueService retry_direct{restarted, config, auth};
     FleetResearchService retry_research{restarted, source, "nestor-main", auth};
     const int status = direct_entry ? retry_direct.import_request(direct_request).status
@@ -440,8 +523,10 @@ TEST(FleetResearchDurableAttempt, DuplicateNestedNumericMembersCannotReplayTyped
 
 TEST(FleetResearchDurableAttempt, DuplicateRawMembersBlockWarmGenericGuardAndColdHydration) {
   auto github = std::make_shared<RetainedResearchGitHub>();
+  auto packets = std::make_shared<ResearchPackets>(*github);
   auto config = research_import_state();
   Store store{github, config};
+  store.set_fleet_database(packets);
   HmasTask unrelated{};
   unrelated.id = "already-cached-unrelated";
   unrelated.layer = HmasLayer::L3_TaskAgent;
@@ -465,13 +550,16 @@ TEST(FleetResearchDurableAttempt, DuplicateRawMembersBlockWarmGenericGuardAndCol
   EXPECT_EQ(github->created_issues, before);
   EXPECT_TRUE(github->fences.empty());
   Store restarted{github, config};
+  restarted.set_fleet_database(packets);
   EXPECT_THROW(restarted.get_hmas_task(hidden.id), std::runtime_error);
   EXPECT_EQ(github->retained, std::vector<json>{record});
 }
 
 TEST(FleetResearchDurableAttempt, RealSplitRejectsDuplicateProposedWorkBeforeAnyWrite) {
   auto github = std::make_shared<RetainedResearchGitHub>();
+  auto packets = std::make_shared<ResearchPackets>(*github);
   Store store{github, research_import_state()};
+  store.set_fleet_database(packets);
   FakeNatsPublisher publisher;
   Orchestrator orchestrator{store, publisher};
   HmasTask parent{};
@@ -495,7 +583,9 @@ TEST(FleetResearchDurableAttempt, SplitBatchRejectsDuplicateIdsAndCanonicalRepos
   for (const bool duplicate_id : {true, false}) {
     SCOPED_TRACE(duplicate_id);
     auto github = std::make_shared<RetainedResearchGitHub>();
+    auto packets = std::make_shared<ResearchPackets>(*github);
     Store store{github, research_import_state()};
+    store.set_fleet_database(packets);
     HmasTask parent{};
     parent.id = "batch-parent";
     parent.layer = HmasLayer::L3_TaskAgent;
@@ -523,7 +613,9 @@ TEST(FleetResearchDurableAttempt, RealSplitPreservesDistinctWorkAndUnassignedLeg
   for (const bool configured : {true, false}) {
     SCOPED_TRACE(configured);
     auto github = std::make_shared<RetainedResearchGitHub>();
+    auto packets = std::make_shared<ResearchPackets>(*github);
     Store store{github, configured ? research_import_state() : nullptr};
+    store.set_fleet_database(packets);
     FakeNatsPublisher publisher;
     Orchestrator orchestrator{store, publisher};
     HmasTask parent{};
@@ -543,6 +635,7 @@ TEST(FleetResearchDurableAttempt, RealSplitPreservesDistinctWorkAndUnassignedLeg
     EXPECT_EQ(github->created_issues.size(), 3u);
     EXPECT_TRUE(github->fences.empty());
     Store restarted{github, configured ? research_import_state() : nullptr};
+    restarted.set_fleet_database(packets);
     EXPECT_EQ(restarted.get_hmas_task(ids[0])->issue, configured ? 42 : 0);
     EXPECT_EQ(restarted.get_hmas_task(ids[1])->issue, configured ? 43 : 0);
     EXPECT_EQ(restarted.get_hmas_task(ids[1])->blocked_by,
@@ -552,9 +645,11 @@ TEST(FleetResearchDurableAttempt, RealSplitPreservesDistinctWorkAndUnassignedLeg
 
 TEST(FleetResearchDurableAttempt, ConcurrentSourcesShareTheStoreMutexAndCreateOneOwner) {
   auto github = std::make_shared<RetainedResearchGitHub>();
+  auto packets = std::make_shared<ResearchPackets>(*github);
   auto config = research_import_state();
   auto source = std::make_shared<ControlledNestor>();
   Store store{github, config};
+  store.set_fleet_database(packets);
   AuthMiddleware auth{"research-import-test-key"};
   FleetResearchService research{store, source, "nestor-main", auth};
   FleetIssueService direct{store, config, auth};
@@ -589,9 +684,12 @@ TEST(FleetResearchDurableAttempt, ConcurrentSourcesShareTheStoreMutexAndCreateOn
 
 TEST(FleetResearchDurableAttempt, TwoConditionalIntentContendersCannotBothObtainAWriteGrant) {
   auto github = std::make_shared<RetainedResearchGitHub>();
+  auto packets = std::make_shared<ResearchPackets>(*github);
   auto config = research_import_state();
   auto source = std::make_shared<ControlledNestor>();
   Store first_store{github, config}, second_store{github, config};
+  first_store.set_fleet_database(packets);
+  second_store.set_fleet_database(packets);
   AuthMiddleware auth{"research-import-test-key"};
   FleetResearchService first_service{first_store, source, "nestor-main", auth};
   FleetResearchService second_service{second_store, source, "nestor-main", auth};
@@ -617,6 +715,7 @@ TEST(FleetResearchDurableAttempt, MalformedResearchIdentityCannotHydrateOrRewrit
   for (int mutation = 0; mutation != 6; ++mutation) {
     SCOPED_TRACE(mutation);
     auto github = std::make_shared<RetainedResearchGitHub>();
+    auto packets = std::make_shared<ResearchPackets>(*github);
     auto raw = hmas_task_to_json(imported_task());
     if (mutation == 0) raw["child_task_ids"] = false;
     if (mutation == 1) raw["issue"] = 42.5;
@@ -630,6 +729,7 @@ TEST(FleetResearchDurableAttempt, MalformedResearchIdentityCannotHydrateOrRewrit
                                       "\n\n```json\n" + raw.dump() + "\n```\n"}}};
     const auto before = github->retained;
     Store store{github, research_import_state()};
+    store.set_fleet_database(packets);
     EXPECT_THROW(store.get_hmas_task(research_task_id), std::exception);
     EXPECT_THROW(store.update_hmas_task_state(research_task_id, TaskState::Completed),
                  std::exception);
@@ -639,6 +739,7 @@ TEST(FleetResearchDurableAttempt, MalformedResearchIdentityCannotHydrateOrRewrit
 
 TEST(FleetResearchDurableAttempt, DisabledRolloutDoesNotReplaceAPreUpgradeCreateStillInFlight) {
   auto github = std::make_shared<DelayedResearchGitHub>();
+  auto packets = std::make_shared<ResearchPackets>(*github);
   const auto legacy = imported_task();
   // Controlled old-client boundary: the request reached create_issue without
   // the new fence protocol and its remote outcome is still pending.
@@ -663,6 +764,7 @@ TEST(FleetResearchDurableAttempt, DisabledRolloutDoesNotReplaceAPreUpgradeCreate
   EXPECT_EQ(github->create_attempts, 1);
   github->finish_original_create();
   Store reconciled{github, research_import_state()};
+  reconciled.set_fleet_database(packets);
   FleetResearchService resumed{reconciled, source, "nestor-main", auth};
   const auto replay = resumed.import_request(request);
   EXPECT_EQ(replay.status, 200);
@@ -735,15 +837,9 @@ bool completes_while_import_boundary_is_held(ImportBoundaryRendezvous& boundary,
 
 class PausedImportGitHub : public RetainedResearchGitHub {
  public:
-  std::function<void()> before_import_scan;
   std::function<void()> before_legacy_create;
   std::string legacy_label;
 
-  std::vector<json> import_list_issues(ImportContext& context) override {
-    context.checkpoint();
-    if (before_import_scan) before_import_scan();
-    return RetainedResearchGitHub::import_list_issues(context);
-  }
   std::string create_issue(std::string_view title, std::string_view body,
                            std::string_view label) override {
     // Pause before the fixture's mutex, so the fixture cannot fake Store contention.
@@ -755,6 +851,7 @@ class PausedImportGitHub : public RetainedResearchGitHub {
 class ImportIsolationScenario : public ::testing::Test {
  protected:
   std::shared_ptr<PausedImportGitHub> github = std::make_shared<PausedImportGitHub>();
+  std::shared_ptr<ResearchPackets> packets = std::make_shared<ResearchPackets>(*github);
   std::shared_ptr<IssueImportConfiguration> config = research_import_state();
   std::shared_ptr<ControlledNestor> source = std::make_shared<ControlledNestor>();
   Store store{github, config};
@@ -764,6 +861,7 @@ class ImportIsolationScenario : public ::testing::Test {
   json direct_request;
 
   void SetUp() override {
+    store.set_fleet_database(packets);
     const auto inspection = direct.inspect("research", 42, std::nullopt);
     ASSERT_EQ(inspection.status, 200) << inspection.body;
     direct_request = {{"schema", "hi/agamemnon/issue-import/v1"},
@@ -821,7 +919,7 @@ class ImportIsolationScenario : public ::testing::Test {
     EXPECT_EQ(fence.at("phase"), "linked");
     EXPECT_EQ(fence.at("taskId"), id);
     EXPECT_EQ(fence.at("kind"), direct_entry ? "issueIntake" : "researchIntake");
-    const auto backing = fence.at("backingIssue").get<std::string>();
+    const auto backing = fence.at("backingRef").get<std::string>();
     ASSERT_TRUE(github->created_issues.contains(backing));
     EXPECT_EQ(github->created_issues.at(backing).at("label"), "agamemnon-hmas-task");
     std::size_t owners = 0;
@@ -869,6 +967,9 @@ class FleetImportConflictHistory : public ImportIsolationScenario,
             {"issue", canonical_intake().at("issue")},
             {"backingState", state}};
   }
+  // The conflict reference reports the packet's task state; issues no longer
+  // carry packets, so there is no open/closed carrier state to report.
+  static std::string packet_state(const HmasTask& task) { return task_state_to_string(task.state); }
   std::string conflict_error(bool direct_entry) {
     return direct_entry ? "issue_import_conflict" : "research_import_conflict";
   }
@@ -900,38 +1001,36 @@ class FleetImportConflictHistory : public ImportIsolationScenario,
   }
 };
 
-TEST_P(FleetImportConflictHistory, UniqueLegacyOpenAndClosedReferencesPreserveOriginalIdentity) {
+TEST_P(FleetImportConflictHistory, UniqueLegacyReferencesPreserveOriginalIdentity) {
   const auto owner = legacy_owner();
-  auto unrelated = legacy_owner("unrelated-closed-owner");
+  auto unrelated = legacy_owner("unrelated-other-owner");
   unrelated.issue = 43;
   unrelated.state = TaskState::Completed;
   auto unrelated_record = backing_issue(unrelated, 8);
-  unrelated_record["state"] = "closed";
-  for (const auto& state : {"open", "closed"}) {
-    SCOPED_TRACE(state);
-    auto record = backing_issue(owner);
-    record["state"] = state;
-    github->retained = {unrelated_record, record};
-    expect_result(GetParam(), 409, "work_issue_already_imported", reference(owner.id, state));
-  }
+  github->retained = {unrelated_record, backing_issue(owner)};
+  expect_result(GetParam(), 409, "work_issue_already_imported",
+                reference(owner.id, packet_state(owner)));
 }
 
-TEST_P(FleetImportConflictHistory, UniqueClosedOtherIntakeIsReferencedWithoutReplacement) {
+TEST_P(FleetImportConflictHistory, UniqueOtherIntakeIsReferencedWithoutReplacement) {
   const auto initial = run_import(!GetParam());
   ASSERT_EQ(initial.first, 201) << initial.second;
   const auto id = initial.second.at("taskId").get<std::string>();
   ASSERT_EQ(github->created_issues.size(), 1u);
-  github->created_issues.begin()->second["state"] = "closed";
-  expect_result(GetParam(), 409, "work_issue_already_imported", reference(id, "closed"));
+  expect_result(GetParam(), 409, "work_issue_already_imported", reference(id, "Pending"));
 }
 
-TEST_P(FleetImportConflictHistory, ClosedExactReplayKeepsItsConflictCategoryAndReference) {
+TEST_P(FleetImportConflictHistory, ExactReplayStaysIdempotentWithoutCarrierState) {
   const auto initial = run_import(GetParam());
   ASSERT_EQ(initial.first, 201) << initial.second;
   const auto id = initial.second.at("taskId").get<std::string>();
   ASSERT_EQ(github->created_issues.size(), 1u);
-  github->created_issues.begin()->second["state"] = "closed";
-  expect_result(GetParam(), 409, conflict_error(GetParam()), reference(id, "closed"));
+  // A packet has no issue carrier to close; the exact replay stays idempotent.
+  const auto before = persistent_state();
+  const auto replayed = run_import(GetParam());
+  ASSERT_EQ(replayed.first, 200) << replayed.second;
+  EXPECT_EQ(replayed.second.at("taskId"), id);
+  EXPECT_EQ(persistent_state(), before);
 }
 
 TEST_P(FleetImportConflictHistory, AmbiguousOwnersAndDuplicateIdentitiesNeverSelectFirstRecord) {
@@ -942,7 +1041,6 @@ TEST_P(FleetImportConflictHistory, AmbiguousOwnersAndDuplicateIdentitiesNeverSel
     if (std::string(kind) == "duplicate-task") second.id = first.id;
     auto first_record = backing_issue(first, 7);
     auto second_record = backing_issue(second, std::string(kind) == "duplicate-backing" ? 7 : 8);
-    second_record["state"] = "closed";
     for (const bool reversed : {false, true}) {
       SCOPED_TRACE(reversed);
       github->retained = reversed ? std::vector<json>{second_record, first_record}
@@ -1016,8 +1114,7 @@ TEST_P(FleetImportConflictHistory, FenceWithoutVisibleTaskNeverSuppliesCanonical
     // historical phase and optional backlink in this controlled external fixture.
     auto historical = original;
     historical.document["phase"] = phase;
-    historical.document["backingIssue"] =
-        std::string(phase) == "linked" ? json("77") : json(nullptr);
+    historical.document["backingRef"] = std::string(phase) == "linked" ? json("77") : json(nullptr);
     github->fences.begin()->second = historical;
     expect_result(GetParam(), 503, uncertain_error(GetParam()));
     expect_result(!GetParam(), 409, "work_issue_already_imported");
@@ -1077,7 +1174,8 @@ TEST_P(FleetImportConflictHistory, LegacyNonLeafOwnerRetainsValidStructure) {
   owner.child_task_ids = {"legacy-child"};
   owner.blocked_by = {"legacy-prerequisite"};
   github->retained = {backing_issue(owner)};
-  expect_result(GetParam(), 409, "work_issue_already_imported", reference(owner.id, "open"));
+  expect_result(GetParam(), 409, "work_issue_already_imported",
+                reference(owner.id, packet_state(owner)));
 }
 
 TEST_P(FleetImportConflictHistory, RetainedDirectNativeIdsMustMatchResolvedWork) {
@@ -1117,12 +1215,12 @@ class FleetImportHeld : public ImportIsolationScenario,
 
 TEST_P(FleetImportHeld, UnrelatedCollectionsProceedDuringImportScan) {
   ImportBoundaryRendezvous boundary;
-  github->before_import_scan = [&] { boundary.pause(); };
+  packets->before_import_scan = [&] { boundary.pause(); };
   std::pair<int, json> imported;
   json counts;
   const bool progressed = completes_while_import_boundary_is_held(
       boundary, [&] { imported = run_import(GetParam()); }, [&] { counts = unrelated_counts(); });
-  github->before_import_scan = nullptr;
+  packets->before_import_scan = nullptr;
   EXPECT_TRUE(progressed) << "Unrelated collections waited for the held HMAS import";
   EXPECT_EQ(counts, empty_counts());
   verify_import(GetParam(), imported, 1);
@@ -1166,6 +1264,7 @@ INSTANTIATE_TEST_SUITE_P(IntakeAndCollection, FleetImportLegacyHeld,
 class FleetResearchImportRoutes : public ::testing::Test {
  protected:
   std::shared_ptr<RetainedResearchGitHub> github = std::make_shared<RetainedResearchGitHub>();
+  std::shared_ptr<ResearchPackets> packets = std::make_shared<ResearchPackets>(*github);
   FakeNatsPublisher publisher;
   Store store{github, research_import_state()};
   AuthMiddleware auth{"research-import-test-key"};
@@ -1180,6 +1279,7 @@ class FleetResearchImportRoutes : public ::testing::Test {
   virtual std::shared_ptr<FleetResearchService> research_service() { return nullptr; }
 
   void SetUp() override {
+    store.set_fleet_database(packets);
     register_routes(server, store, publisher, limiter, auth, metrics, orchestrator, nullptr,
                     research_service());
     port = server.bind_to_any_port("127.0.0.1");
@@ -1293,6 +1393,7 @@ TEST_F(FleetResearchConfigured, ReplayAcrossFreshStorePreservesCurrentStateAndCh
   ASSERT_TRUE(store.update_hmas_task(task));
   EXPECT_EQ(post(valid_request())->status, 200);
   Store restarted(github, research_import_state());
+  restarted.set_fleet_database(packets);
   FleetResearchService service(restarted, source, "nestor-main", auth);
   const auto result = service.import_request(json::parse(valid_request()));
   EXPECT_EQ(result.status, 200);
@@ -1315,9 +1416,17 @@ TEST_F(FleetResearchConfigured, ConcurrentImportsSerializeOneDurableIdentity) {
       peer.set_read_timeout(5);
       peer.set_default_headers({{"Authorization", "Bearer research-import-test-key"}});
       start.arrive_and_wait();
-      const auto response =
-          peer.Post("/v1/fleet/research-intakes", valid_request(), "application/json");
-      statuses[index] = response ? response->status : 0;
+      // A connect failure never reached the server, so retrying it cannot
+      // create a second import; real statuses are never retried.
+      for (int attempt = 0; attempt < 5; ++attempt) {
+        const auto response =
+            peer.Post("/v1/fleet/research-intakes", valid_request(), "application/json");
+        if (response) {
+          statuses[index] = response->status;
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::milliseconds(20));
+      }
     });
   }
   for (auto& thread : threads) thread.join();
@@ -1332,8 +1441,10 @@ TEST_F(FleetResearchConfigured, LostOrInvalidAcknowledgmentReconcilesBeforeAnoth
                              RetainedResearchGitHub::CreateOutcome::CommittedEmpty,
                              RetainedResearchGitHub::CreateOutcome::InvalidAck}) {
     auto external = std::make_shared<RetainedResearchGitHub>();
+    auto packets = std::make_shared<ResearchPackets>(*external);
     external->outcome = outcome;
     Store first(external, research_import_state());
+    first.set_fleet_database(packets);
     FleetResearchService initial(first, source, "nestor-main", auth);
     const auto request = json::parse(valid_request());
     const auto failed = initial.import_request(request);
@@ -1345,6 +1456,7 @@ TEST_F(FleetResearchConfigured, LostOrInvalidAcknowledgmentReconcilesBeforeAnoth
     EXPECT_EQ(external->created_issues.size(), 1u);
     external->unavailable = false;
     Store restarted(external, research_import_state());
+    restarted.set_fleet_database(packets);
     FleetResearchService after_restart(restarted, source, "nestor-main", auth);
     EXPECT_EQ(after_restart.import_request(request).status, 200);
     EXPECT_EQ(external->created_issues.size(), 1u);
@@ -1365,30 +1477,29 @@ TEST_F(FleetResearchConfigured, UnconfirmedWriteAndIncompleteEnumerationCannotRe
   EXPECT_TRUE(github->created_issues.empty());
 }
 
-TEST_F(FleetResearchConfigured, RetainedAmbiguousClosedOrChangedRecordsBlockImport) {
+TEST_F(FleetResearchConfigured, RetainedAmbiguousOrChangedRecordsBlockImport) {
   const auto valid = backing_issue(imported_task());
-  auto closed = valid;
-  closed["state"] = "closed";
   auto duplicate = valid;
   duplicate["number"] = 8;
   auto altered_task = imported_task();
   altered_task.delivery["researchIntake"]["bodyDigest"] = std::string(64, 'd');
   const std::vector<std::vector<json>> histories{
-      {closed},
       {valid, duplicate},
       {backing_issue(altered_task)},
       {{{"number", 9}, {"state", "open"}, {"body", "unparseable retained record"}}}};
   for (const auto& history : histories) {
     auto external = std::make_shared<RetainedResearchGitHub>();
+    auto packets = std::make_shared<ResearchPackets>(*external);
     external->retained = history;
     Store fresh(external, research_import_state());
+    fresh.set_fleet_database(packets);
     FleetResearchService importer(fresh, source, "nestor-main", auth);
     EXPECT_EQ(importer.import_request(json::parse(valid_request())).status, 409);
     EXPECT_TRUE(external->created_issues.empty());
   }
   ASSERT_EQ(post(valid_request())->status, 201);
-  github->created_issues.begin()->second["state"] = "closed";
-  EXPECT_EQ(post(valid_request())->status, 409);
+  // A packet has no issue carrier to close; the exact replay stays idempotent.
+  EXPECT_EQ(post(valid_request())->status, 200);
   EXPECT_EQ(github->created_issues.size(), 1u);
 }
 
@@ -1413,12 +1524,14 @@ TEST_F(FleetResearchConfigured, RetainedRawIdentityCannotNormalizeIntoAValidLeaf
   }
   auto replay = [&](const json& entity, int expected_status) {
     auto external = std::make_shared<RetainedResearchGitHub>();
+    auto packets = std::make_shared<ResearchPackets>(*external);
     auto issue = backing_issue(imported_task());
     issue["body"] = "## AgamemnonEntity: hmas-tasks/" + research_task_id + "\n\n```json\n" +
                     entity.dump() + "\n```\n";
     external->retained = {issue};
     const auto before = external->retained;
     Store fresh(external, research_import_state());
+    fresh.set_fleet_database(packets);
     FleetResearchService importer(fresh, source, "nestor-main", auth);
     EXPECT_EQ(importer.import_request(json::parse(valid_request())).status, expected_status);
     EXPECT_EQ(external->retained, before);
@@ -1500,8 +1613,10 @@ TEST(ResearchIntakeProvenance, LegacyWritesCannotReplaceImportedIdentity) {
   for (std::size_t index = 0; index < changes.size(); ++index) {
     SCOPED_TRACE(index);
     auto external = std::make_shared<RetainedResearchGitHub>();
+    auto packets = std::make_shared<ResearchPackets>(*external);
     external->retained = {backing_issue(imported_task())};
     Store store(external, research_import_state());
+    store.set_fleet_database(packets);
     auto altered = imported_task();
     changes[index](altered);
     EXPECT_THROW(store.update_hmas_task(altered), std::exception);
@@ -1513,8 +1628,10 @@ TEST(ResearchIntakeProvenance, LegacyWritesCannotReplaceImportedIdentity) {
 
 TEST(ResearchIntakeProvenance, DeliveryReplacementAndLegacyCreationCannotBypassOwnership) {
   auto external = std::make_shared<RetainedResearchGitHub>();
+  auto packets = std::make_shared<ResearchPackets>(*external);
   external->retained = {backing_issue(imported_task())};
   Store store(external, research_import_state());
+  store.set_fleet_database(packets);
   const auto task = imported_task();
   EXPECT_THROW(store.update_hmas_delivery(task.id, task.delivery, json::object()), std::exception);
   auto allowed = task.delivery;
@@ -1538,9 +1655,11 @@ TEST(ResearchIntakeProvenance, GenericUpdatesPreserveNumericTypesInImmutableProv
              {"/researchIntake/generation", 1.0}, {"/researchIntake/issue/number", 42.0}}) {
       SCOPED_TRACE(std::string(operation) + ":" + pointer);
       auto external = std::make_shared<RetainedResearchGitHub>();
+      auto packets = std::make_shared<ResearchPackets>(*external);
       external->retained = {backing_issue(imported_task())};
       const auto original = external->retained;
       Store store(external, research_import_state());
+      store.set_fleet_database(packets);
       auto task = imported_task();
       const auto original_delivery = task.delivery;
       task.delivery[json::json_pointer(pointer)] = value;
@@ -1557,8 +1676,10 @@ TEST(ResearchIntakeProvenance, GenericUpdatesPreserveNumericTypesInImmutableProv
     }
   }
   auto external = std::make_shared<RetainedResearchGitHub>();
+  auto packets = std::make_shared<ResearchPackets>(*external);
   external->retained = {backing_issue(imported_task())};
   Store store(external, research_import_state());
+  store.set_fleet_database(packets);
   auto task = imported_task();
   task.delivery["checkpoint"] = {{"attempt", 1}};
   EXPECT_TRUE(store.update_hmas_task(task));
@@ -1568,8 +1689,10 @@ TEST(ResearchIntakeProvenance, GenericUpdatesPreserveNumericTypesInImmutableProv
 
 TEST(ResearchIntakeConfiguration, ConstructorRequiresPersistenceAuthAndStableNamespace) {
   auto external = std::make_shared<RetainedResearchGitHub>();
+  auto packets = std::make_shared<ResearchPackets>(*external);
   auto source = std::make_shared<ControlledNestor>();
   Store durable(external, research_import_state());
+  durable.set_fleet_database(packets);
   Store memory;
   AuthMiddleware authenticated("test-key");
   AuthMiddleware permissive("");
@@ -1656,7 +1779,9 @@ TEST(ResearchIntakeTransport, RealLookupUsesOnlyConfiguredGetAndIgnoresAmbientPr
   ScopedResearchProxy environment(proxy.origin());
   auto source = std::make_shared<CurlNestorIntakeSource>(nestor.config());
   auto github = std::make_shared<RetainedResearchGitHub>();
+  auto packets = std::make_shared<ResearchPackets>(*github);
   Store store(github, research_import_state());
+  store.set_fleet_database(packets);
   AuthMiddleware auth("operator-key");
   FleetResearchService importer(store, source, "nestor-main", auth);
   const auto response = importer.import_request(import_request());
@@ -1678,7 +1803,9 @@ TEST(ResearchIntakeTransport, RedirectDoesNotForwardTheConfiguredCredential) {
   });
   auto source = std::make_shared<CurlNestorIntakeSource>(origin.config());
   auto github = std::make_shared<RetainedResearchGitHub>();
+  auto packets = std::make_shared<ResearchPackets>(*github);
   Store store(github, research_import_state());
+  store.set_fleet_database(packets);
   AuthMiddleware auth("operator-key");
   FleetResearchService importer(store, source, "nestor-main", auth);
   EXPECT_EQ(importer.import_request(import_request()).status, 503);
@@ -1709,7 +1836,9 @@ TEST(ResearchIntakeTransport, MalformedOversizeTruncatedAndSlowRepliesStayUnavai
     });
     auto source = std::make_shared<CurlNestorIntakeSource>(origin.config());
     auto github = std::make_shared<RetainedResearchGitHub>();
+    auto packets = std::make_shared<ResearchPackets>(*github);
     Store store(github, research_import_state());
+    store.set_fleet_database(packets);
     AuthMiddleware auth("operator-key");
     FleetResearchService importer(store, source, "nestor-main", auth);
     const auto started = std::chrono::steady_clock::now();
@@ -1769,7 +1898,9 @@ TEST(ResearchIntakeConfiguration, OnlyCompleteBoundedOperatorConfigurationEnable
 
 TEST(ResearchIntakeConfiguration, EnabledRouteRejectsPermissiveMiddleware) {
   auto github = std::make_shared<RetainedResearchGitHub>();
+  auto packets = std::make_shared<ResearchPackets>(*github);
   Store store(github, research_import_state());
+  store.set_fleet_database(packets);
   FakeNatsPublisher publisher;
   Orchestrator orchestrator(store, publisher);
   MetricsRegistry metrics;
@@ -1788,7 +1919,9 @@ TEST(ResearchIntakeConfiguration, EnabledRouteRejectsPermissiveMiddleware) {
 
 TEST_F(FleetResearchConfigured, ExistingFleetControlsKeepTheImportedTaskAndProvenance) {
   ASSERT_EQ(post(valid_request())->status, 201);
-  FleetService fleet(store, publisher, &orchestrator, "operator-resolution-key");
+  FleetService fleet(store, publisher, &orchestrator, "operator-resolution-key", nullptr,
+                     json::object(), json::object(), json::object(),
+                     std::make_shared<FakeFleetDatabase>());
   fleet.create("pools", {{"id", "pool"}, {"capacity", 1}});
   fleet.create("workers",
                {{"id", "worker"}, {"poolId", "pool"}, {"capacity", 1}, {"host", "laptop"}});
@@ -1835,6 +1968,7 @@ TEST_F(FleetResearchConfigured, ExistingFleetControlsKeepTheImportedTaskAndProve
   const json decision{{"outcome", "completed"}, {"decisionId", "resolved"}};
   ASSERT_TRUE(store.resolve_hmas_fleet_task(task.id, task.fleet_claim, decision));
   Store restarted(github, research_import_state());
+  restarted.set_fleet_database(packets);
   FleetResearchService importer(restarted, source, "nestor-main", auth);
   const auto replay = importer.import_request(import_request());
   EXPECT_EQ(replay.status, 200);
