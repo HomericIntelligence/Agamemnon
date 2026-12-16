@@ -1,4 +1,3 @@
-#include "agamemnon/fake_fleet_database.hpp"
 #include "agamemnon/fleet_issue.hpp"
 #include "agamemnon/github_client.hpp"
 #include "agamemnon/nats_client.hpp"
@@ -43,6 +42,10 @@ class Authority : public agamemnon::test::ConditionalAuthority {
                 {"state", "OPEN"},
                 {"title", "Controlled producer epic"},
                 {"body", "Explicit unreserved work namespace"}}}}}};
+  }
+  std::vector<json> import_list_issues(ImportContext& context) override {
+    context.checkpoint();
+    return list_issues_including_closed("agamemnon-hmas-task");
   }
   std::vector<json> list_issues_including_closed(std::string_view label) override {
     std::vector<json> result;
@@ -167,16 +170,12 @@ int main(int argc, char** argv) {
     configuration->repositories = json::array({{{"key", "producer"},
                                                 {"repository", "homeric/repo"},
                                                 {"repositoryId", "R_producer_fixture"}}});
-    // HMAS task packets are execution state in the fleet database; the brief
-    // issue stays the only GitHub artifact of the graph.
-    auto packets = std::make_shared<FakeFleetDatabase>();
     std::string brief;
     const std::string consumer = "producer-native-contract";
     std::atomic<int> deliveries{0};
     std::atomic<bool> failed_write_fenced{false};
     {
       Store store(github, configuration);
-      store.set_fleet_database(packets);
       Transport transport(url);
       Orchestrator orchestrator(store, transport);
       require(transport.connect(), "consumer connection failed");
@@ -206,7 +205,7 @@ int main(int argc, char** argv) {
       require(failed_write_fenced, "failed GitHub write escaped the publication/ACK gate");
       require(transport.publications == 1, "unexpected initial dispatch count");
     }
-    require(!brief.empty() && github->created_issues.size() == 1, "durable graph not unique");
+    require(!brief.empty() && github->created_issues.size() == 2, "durable graph not unique");
 
     Transport publisher(url);
     require(publisher.connect(), "replay publisher connection failed");
@@ -216,7 +215,6 @@ int main(int argc, char** argv) {
                                       envelope.at("msg_id").get<std::string>() + "-wire-replay"),
             "replay publication failed");
     Store restarted(github, configuration);
-    restarted.set_fleet_database(packets);
     Transport transport(url);
     Orchestrator orchestrator(restarted, transport);
     require(transport.connect(), "restarted consumer connection failed");
@@ -235,7 +233,7 @@ int main(int argc, char** argv) {
         wait_for([&] { return replayed == 1 && inspection.ack_floor(consumer) > source_sequence; }),
         "replay not durably acknowledged");
     transport.close();
-    require(transport.publications == 0 && github->created_issues.size() == 1,
+    require(transport.publications == 0 && github->created_issues.size() == 2,
             "replay duplicated graph or dispatch");
 
     const auto parent = restarted.list_hmas_tasks_by_brief(brief).at(0);

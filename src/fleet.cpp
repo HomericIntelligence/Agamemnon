@@ -22,10 +22,9 @@ namespace {
 const std::set<std::string> kinds{"pools", "workers", "sessions", "executions", "build-jobs"};
 const std::regex identifier("[a-zA-Z0-9][a-zA-Z0-9_-]{0,127}");
 
-// Durable fence keys in the fleet database. One row each: generic creation
-// and subordinate build admission fence their uncertain writes on these rows.
-constexpr const char* creation_fence_key = "fleet-creation";
-constexpr const char* build_fence_key = "fleet-build";
+std::string creation_key() {
+  return fleet_build::digest({{"schema", "hi/fleet/create-attempt-key/v1"}});
+}
 
 std::string creation_phase(const json& attempt) {
   if (!attempt.is_object()) throw FleetError(503, "Fleet creation requires reconciliation");
@@ -119,7 +118,7 @@ void reply(httplib::Response& response, int status, Function function) {
 FleetService::FleetService(Store& store, NatsPublisher& publisher, Orchestrator* orchestrator,
                            std::string resolution_key, std::shared_ptr<ProjectProjection> projects,
                            json build_catalog, json build_authorities, json build_artifacts,
-                           std::shared_ptr<FleetDatabase> database)
+                           std::string build_state_branch)
     : store_(store),
       publisher_(publisher),
       orchestrator_(orchestrator),
@@ -129,8 +128,11 @@ FleetService::FleetService(Store& store, NatsPublisher& publisher, Orchestrator*
       build_catalog_(std::move(build_catalog)),
       build_authorities_(std::move(build_authorities)),
       build_artifacts_(std::move(build_artifacts)),
-      database_(std::move(database)) {
+      build_state_branch_(std::move(build_state_branch)) {
   fleet_build::validate_log_configuration(build_artifacts_);
+  if (!build_state_branch_.empty()) validate_github_state_branch(build_state_branch_);
+  if (!build_catalog_.empty() && build_state_branch_.empty())
+    throw FleetError(503, "build admission requires its durable state branch");
 }
 
 json FleetService::projects_health() const { return projects_->health(); }
@@ -143,14 +145,18 @@ std::string FleetService::body_(const json& document) {
 }
 
 void FleetService::load_(bool allow_creation_recovery) {
-  if (!database_) throw FleetError(503, "Fleet requires database persistence");
+  if (!github_) throw FleetError(503, "Fleet requires GitHub-backed persistence");
   if (loaded_) return;
   std::map<std::string, Entry> hydrated;
   std::uint64_t sequence = 0;
   // Fetch completely before publishing a cache. Errors keep hydration retryable.
   try {
-    for (const auto& row : database_->load_records()) {
-      auto document = row.document;
+    for (const auto& issue : github_->list_issues_including_closed("agamemnon-fleet")) {
+      const auto body = issue.at("body").get<std::string>();
+      auto start = body.find("```json\n");
+      auto end = start == std::string::npos ? start : body.find("\n```", start + 8);
+      if (end == std::string::npos) throw FleetError(503, "malformed Fleet backing issue");
+      auto document = json::parse(body.substr(start + 8, end - start - 8));
       if (document.at("schema") != "hi/fleet/v1")
         throw FleetError(503, "unsupported Fleet record schema");
       auto kind = document.at("kind").get<std::string>();
@@ -176,17 +182,21 @@ void FleetService::load_(bool allow_creation_recovery) {
       document["record"]["observationState"] = "reconciliation_required";
       for (const auto& event : document.at("events"))
         sequence = std::max(sequence, event.at("seq").get<std::uint64_t>());
-      if (!hydrated.emplace(kind + "/" + id, Entry{row.record_ref, document}).second)
-        throw FleetError(503, "duplicate Fleet record; reconcile first");
+      if (!hydrated
+               .emplace(kind + "/" + id,
+                        Entry{std::to_string(issue.at("number").get<int>()), document})
+               .second)
+        throw FleetError(503, "duplicate Fleet backing record; reconcile first");
     }
   } catch (const json::exception&) {
-    throw FleetError(503, "malformed Fleet record; reconciliation required");
+    throw FleetError(503, "malformed Fleet backing issue; reconciliation required");
   }
   entries_ = std::move(hydrated);
   sequence_ = sequence;
   loaded_ = true;
   try {
-    if (const auto fence = read_creation_fence_())
+    ImportContext context;
+    if (const auto fence = read_creation_fence_(context, false))
       validate_creation_fence_(*fence, allow_creation_recovery);
   } catch (...) {
     loaded_ = false;
@@ -202,13 +212,14 @@ FleetService::Entry& FleetService::find_(const std::string& kind, const std::str
 }
 
 void FleetService::check_provider_isolation_(const json& worker) const {
-  if (const auto fence = read_build_fence_()) {
+  ImportContext context;
+  if (const auto fence = read_build_fence_(context)) {
     const auto& identity = fence->document.at("identity");
     const auto found = entries_.find("build-jobs/" + identity.at("buildId").get<std::string>());
     if (found != entries_.end() &&
         (fleet_build::admission_identity(found->second.document).dump() != identity.dump() ||
          (fence->document.at("phase") == "linked" &&
-          fence->document.at("backingIssue") != found->second.ref)))
+          fence->document.at("backingIssue") != found->second.issue)))
       throw FleetError(503, "build creation requires exact canonical reconciliation");
     const bool unresolved = fence->document.at("phase") == "creating" || found == entries_.end();
     if (unresolved && shares_build_capacity(worker, identity.at("allocation")))
@@ -252,16 +263,17 @@ void FleetService::persist_(Entry& entry, json document, const std::string& even
       event != "build.terminal")
     throw FleetError(507, "build history must retain its cancellation and cleanup reserve");
   try {
-    if (entry.ref.empty()) {
-      auto ref = database_->create_record(document["kind"].get<std::string>(),
-                                          record["id"].get<std::string>(), document);
-      if (ref.empty()) throw FleetError(503, "database did not acknowledge Fleet record");
-      entry.ref = ref;
+    if (entry.issue.empty()) {
+      auto issue = github_->create_issue(
+          "fleet: " + document["kind"].get<std::string>() + "/" + record["id"].get<std::string>(),
+          body, "agamemnon-fleet");
+      if (issue.empty()) throw FleetError(503, "GitHub did not acknowledge Fleet record");
+      entry.issue = issue;
     } else {
-      database_->update_record(document["kind"].get<std::string>(), entry.ref, document);
+      github_->update_issue_body(entry.issue, body);
     }
   } catch (...) {
-    // A response can be lost after the database commits. Reconcile before another
+    // A response can be lost after GitHub commits. Reconcile before another
     // admission can inspect ownership or reuse an apparently free slot.
     loaded_ = false;
     throw;
@@ -270,20 +282,34 @@ void FleetService::persist_(Entry& entry, json document, const std::string& even
   ++sequence_;
 }
 
-std::optional<FleetFence> FleetService::read_creation_fence_() const {
-  return database_->read_fence(creation_fence_key);
+std::string FleetService::creation_state_branch_(bool required) const {
+  if (!build_state_branch_.empty()) return build_state_branch_;
+  if (const auto configuration = store_.import_configuration();
+      configuration && !configuration->state_branch.empty())
+    return configuration->state_branch;
+  if (!required) return "";
+  throw FleetError(503, "Fleet creation requires its durable state branch");
 }
 
-FleetFence FleetService::write_creation_fence_(const json& document,
-                                               const std::optional<std::string>& expected_token) {
-  const auto confirmed = database_->write_fence(creation_fence_key, document, expected_token);
-  if (!std::regex_match(confirmed.token, std::regex("[a-f0-9]{40}")) ||
+std::optional<ImportFence> FleetService::read_creation_fence_(ImportContext& context,
+                                                              bool required) const {
+  const auto branch = creation_state_branch_(required);
+  if (branch.empty()) return std::nullopt;
+  return github_->import_read_fence(branch, creation_key(), context);
+}
+
+ImportFence FleetService::write_creation_fence_(const json& document,
+                                                const std::optional<std::string>& expected_sha,
+                                                ImportContext& context) {
+  const auto confirmed = github_->import_write_fence(creation_state_branch_(), creation_key(),
+                                                     document, expected_sha, context);
+  if (!std::regex_match(confirmed.sha, std::regex("[a-f0-9]{40}")) ||
       confirmed.document.dump() != document.dump())
     throw FleetError(503, "Fleet creation write is unconfirmed");
   return confirmed;
 }
 
-void FleetService::validate_creation_fence_(const FleetFence& fence, bool allow_recovery) {
+void FleetService::validate_creation_fence_(const ImportFence& fence, bool allow_recovery) {
   const auto& attempt = fence.document;
   const auto phase = creation_phase(attempt);
   if (phase == "creating" && allow_recovery) {
@@ -298,7 +324,7 @@ void FleetService::validate_creation_fence_(const FleetFence& fence, bool allow_
   if (found == entries_.end() || !found->second.document.contains("creationAttemptId") ||
       !found->second.document.at("creationAttemptId").is_string() ||
       found->second.document.at("creationAttemptId") != attempt.at("attemptId") ||
-      attempt.at("backingIssue") != found->second.ref)
+      attempt.at("backingIssue") != found->second.issue)
     throw FleetError(503, "Fleet creation requires exact canonical reconciliation");
 }
 
@@ -309,7 +335,8 @@ json FleetService::create(const std::string& kind, const json& body) {
   const auto id = string_field(body, "id");
   if (!std::regex_match(id, identifier)) throw FleetError(400, "invalid Fleet id");
   const auto key = kind + "/" + id;
-  auto fence = read_creation_fence_();
+  ImportContext context;
+  auto fence = read_creation_fence_(context);
   if (fence) {
     const auto& attempt = fence->document;
     const auto phase = creation_phase(attempt);
@@ -332,16 +359,16 @@ json FleetService::create(const std::string& kind, const json& body) {
       if (!found->second.document.contains("creationAttemptId") ||
           !found->second.document.at("creationAttemptId").is_string() ||
           found->second.document.at("creationAttemptId") != attempt.at("attemptId") ||
-          (phase == "linked" && attempt.at("backingIssue") != found->second.ref)) {
+          (phase == "linked" && attempt.at("backingIssue") != found->second.issue)) {
         loaded_ = false;
         throw FleetError(503, "Fleet creation requires exact canonical reconciliation");
       }
       if (phase == "creating") {
         auto linked = attempt;
         linked["phase"] = "linked";
-        linked["backingIssue"] = found->second.ref;
+        linked["backingIssue"] = found->second.issue;
         try {
-          fence = write_creation_fence_(linked, fence->token);
+          fence = write_creation_fence_(linked, fence->sha, context);
           loaded_ = true;
         } catch (...) {
           loaded_ = false;
@@ -369,15 +396,15 @@ json FleetService::create(const std::string& kind, const json& body) {
     // first conditional mutation, not only after the issue POST begins.
     loaded_ = false;
     const auto confirmed =
-        write_creation_fence_(creating, fence ? std::optional(fence->token) : std::nullopt);
+        write_creation_fence_(creating, fence ? std::optional(fence->sha) : std::nullopt, context);
     persist_(entry, std::move(document), "created");
-    const auto ref = entry.ref;
+    const auto issue = entry.issue;
     auto result = entry.document.at("record");
     entries_.emplace(key, std::move(entry));
     auto linked = creating;
     linked["phase"] = "linked";
-    linked["backingIssue"] = ref;
-    (void)write_creation_fence_(linked, confirmed.token);
+    linked["backingIssue"] = issue;
+    (void)write_creation_fence_(linked, confirmed.sha, context);
     loaded_ = true;
     return result;
   } catch (...) {
@@ -474,12 +501,13 @@ json FleetService::build_parent_(const json& requested_parent, const json& works
   return binding;
 }
 
-std::optional<FleetFence> FleetService::read_build_fence_() const {
-  if (!database_) return std::nullopt;
-  const auto fence = database_->read_fence(build_fence_key);
+std::optional<ImportFence> FleetService::read_build_fence_(ImportContext& context) const {
+  if (build_state_branch_.empty()) return std::nullopt;
+  if (!github_) throw FleetError(503, "build admission requires GitHub persistence");
+  const auto fence = github_->build_read_fence(build_state_branch_, context);
   if (fence) {
     try {
-      if (!std::regex_match(fence->token, std::regex("[a-f0-9]{40}")))
+      if (!std::regex_match(fence->sha, std::regex("[a-f0-9]{40}")))
         throw FleetError(503, "invalid build creation revision");
       fleet_build::validate_create_attempt(fence->document);
     } catch (const std::exception&) {
@@ -489,18 +517,20 @@ std::optional<FleetFence> FleetService::read_build_fence_() const {
   return fence;
 }
 
-FleetFence FleetService::write_build_fence_(const json& document,
-                                            const std::optional<std::string>& expected_token) {
+ImportFence FleetService::write_build_fence_(const json& document,
+                                             const std::optional<std::string>& expected_sha,
+                                             ImportContext& context) {
   fleet_build::validate_create_attempt(document);
-  const auto confirmed = database_->write_fence(build_fence_key, document, expected_token);
-  if (!std::regex_match(confirmed.token, std::regex("[a-f0-9]{40}")) ||
+  const auto confirmed =
+      github_->build_write_fence(build_state_branch_, document, expected_sha, context);
+  if (!std::regex_match(confirmed.sha, std::regex("[a-f0-9]{40}")) ||
       confirmed.document.dump() != document.dump())
     throw FleetError(503, "build creation write is unconfirmed");
   return confirmed;
 }
 
-std::optional<FleetFence> FleetService::reconcile_build_fence_() {
-  auto fence = read_build_fence_();
+std::optional<ImportFence> FleetService::reconcile_build_fence_(ImportContext& context) {
+  auto fence = read_build_fence_(context);
   if (!fence) return std::nullopt;
   const auto key = "build-jobs/" + fence->document.at("identity").at("buildId").get<std::string>();
   if (!entries_.contains(key)) {
@@ -517,7 +547,7 @@ std::optional<FleetFence> FleetService::reconcile_build_fence_() {
     if (fleet_build::admission_identity(entry.document).dump() !=
             fence->document.at("identity").dump() ||
         (fence->document.at("phase") == "linked" &&
-         fence->document.at("backingIssue") != entry.ref))
+         fence->document.at("backingIssue") != entry.issue))
       throw FleetError(503, "build creation identity changed");
   } catch (const std::exception&) {
     throw FleetError(503, "build creation requires exact canonical reconciliation");
@@ -525,8 +555,8 @@ std::optional<FleetFence> FleetService::reconcile_build_fence_() {
   if (fence->document.at("phase") == "creating") {
     auto linked = fence->document;
     linked["phase"] = "linked";
-    linked["backingIssue"] = entry.ref;
-    fence = write_build_fence_(linked, fence->token);
+    linked["backingIssue"] = entry.issue;
+    fence = write_build_fence_(linked, fence->sha, context);
   }
   return fence;
 }
@@ -538,19 +568,20 @@ json FleetService::submit_build(const json& request) {
   const auto id =
       "build-" + fleet_build::digest({{"workspaceId", request.at("workspaceId")},
                                       {"idempotencyKey", request.at("idempotencyKey")}});
+  ImportContext context;
   if (auto found = entries_.find("build-jobs/" + id); found != entries_.end()) {
     const auto& document = found->second.document;
     const auto& record = document.at("record");
     if (!fleet_build::typed(record) || record.at("build").at("request").dump() != request.dump())
       throw FleetError(409, "build identity reused with different intent");
-    if (const auto fence = read_build_fence_();
+    if (const auto fence = read_build_fence_(context);
         fence && fence->document.at("identity").at("buildId") == id)
-      (void)reconcile_build_fence_();
+      (void)reconcile_build_fence_(context);
     // A historical replay does not authorize delivery or a run.
     return {{"record", record}, {"command", document.at("commands").at(0).at("command")}};
   }
-  if (!database_) throw FleetError(503, "build creation state is not configured");
-  const auto prior = reconcile_build_fence_();
+  if (build_state_branch_.empty()) throw FleetError(503, "build creation state is not configured");
+  const auto prior = reconcile_build_fence_(context);
   // Reconciliation can discover the original record after an earlier empty scan.
   if (auto found = entries_.find("build-jobs/" + id); found != entries_.end()) {
     const auto& document = found->second.document;
@@ -627,17 +658,17 @@ json FleetService::submit_build(const json& request) {
                       {"phase", "creating"},
                       {"identity", fleet_build::admission_identity(document)},
                       {"backingIssue", nullptr}};
-  // Only this invocation's confirmed conditional write permits one record POST.
+  // Only this invocation's confirmed conditional write permits one issue POST.
   const auto fence =
-      write_build_fence_(creating, prior ? std::optional(prior->token) : std::nullopt);
+      write_build_fence_(creating, prior ? std::optional(prior->sha) : std::nullopt, context);
   Entry entry;
   persist_(entry, std::move(document), "build.admitted");
   const auto result = entry.document.at("record");
   auto linked = creating;
   linked["phase"] = "linked";
-  linked["backingIssue"] = entry.ref;
+  linked["backingIssue"] = entry.issue;
   entries_.emplace("build-jobs/" + id, std::move(entry));
-  (void)write_build_fence_(linked, fence.token);
+  (void)write_build_fence_(linked, fence.sha, context);
   if (!publisher_.publish_durable(
           "hi.fleet.control." + allocation.at("workerId").get<std::string>(), envelope.dump(),
           envelope.at("commandId").get<std::string>()))

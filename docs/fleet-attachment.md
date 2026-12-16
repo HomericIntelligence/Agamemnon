@@ -2,10 +2,7 @@
 
 `python -m agamemnon.fleetd` connects one already-provisioned Keystone binding to
 an existing Hephaestus worker. It does not create workers, claims, provider logins,
-issues, or follow-up tasks. Agamemnon remains the orchestration authority: the
-durable record for every control plane resource is the fleet database, while the
-`homeric-myrmidon` stream remains the durable notification and acknowledgement
-spine this bridge publishes and consumes.
+issues, or follow-up tasks. Agamemnon remains the orchestration authority.
 
 The package exposes the installed `agamemnon-fleetd` entry point. From this
 checkout, `just fleet-attachment-run --help` invokes the same implementation

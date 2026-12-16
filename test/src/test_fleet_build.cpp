@@ -1,5 +1,4 @@
 #include "agamemnon/auth.hpp"
-#include "agamemnon/fake_fleet_database.hpp"
 #include "agamemnon/fake_nats_publisher.hpp"
 #include "agamemnon/fleet.hpp"
 #include "agamemnon/github_client.hpp"
@@ -122,7 +121,6 @@ class BuildPublisher : public FakeNatsPublisher {
 
 class FleetBuildRoutes : public ::testing::Test {
  protected:
-  std::shared_ptr<FakeFleetDatabase> db = std::make_shared<FakeFleetDatabase>();
   std::shared_ptr<BuildBacking> github = std::make_shared<BuildBacking>();
   BuildPublisher publisher;
   Store store{github};
@@ -141,7 +139,7 @@ class FleetBuildRoutes : public ::testing::Test {
 
   std::shared_ptr<FleetService> configured_service(const json& catalog, const json& authorities) {
     return std::make_shared<FleetService>(store, publisher, &orchestrator, "", nullptr, catalog,
-                                          authorities, build_artifacts(), db);
+                                          authorities, build_artifacts(), "build-state");
   }
 
   void start_service(const json& catalog, const json& authorities) {
@@ -159,11 +157,7 @@ class FleetBuildRoutes : public ::testing::Test {
     client->set_default_headers({{"Authorization", "Bearer build-requester-fixture"}});
   }
 
-  void SetUp() override {
-    // HMAS task packets are execution state in the fleet database.
-    store.set_fleet_database(db);
-    start_service(build_catalog(), build_authorities());
-  }
+  void SetUp() override { start_service(build_catalog(), build_authorities()); }
 
   void TearDown() override {
     if (server) server->stop();
@@ -177,18 +171,6 @@ class FleetBuildRoutes : public ::testing::Test {
 
   httplib::Result post(const std::string& path, const json& body) {
     return client->Post("/v1/fleet/" + path, body.dump(), "application/json");
-  }
-
-  /// Durable-state snapshot: fleet records in the database, HMAS tasks on GitHub.
-  struct BackingSnapshot {
-    std::map<std::string, FakeFleetDatabase::Record> records;
-    std::unordered_map<std::string, json> issues;
-    bool operator==(const BackingSnapshot&) const = default;
-  };
-  BackingSnapshot backing() const { return {db->records, github->created_issues}; }
-  int build_create_attempts() const {
-    const auto found = db->attempts_by_kind.find("build-jobs");
-    return found == db->attempts_by_kind.end() ? 0 : found->second;
   }
 
   httplib::Result supervisor_post(const std::string& path, const json& body,
@@ -268,7 +250,7 @@ TEST_F(FleetBuildRoutes, MissingBuildPolicyPreservesTheRunningParentAndPublishes
   ASSERT_FALSE(HasFatalFailure());
   const auto task_before = hmas_task_to_json(*store.get_hmas_task("real-parent-task"));
   const auto parent_before = client->Get("/v1/fleet/sessions/parent-session")->body;
-  const auto backing_count = db->records.size() + github->created_issues.size();
+  const auto backing_count = github->created_issues.size();
   const auto publication_count = publisher.calls.size();
 
   auto response = post("build-jobs/submit", submission());
@@ -276,7 +258,7 @@ TEST_F(FleetBuildRoutes, MissingBuildPolicyPreservesTheRunningParentAndPublishes
   EXPECT_EQ(response->status, 503) << response->body;
   EXPECT_EQ(hmas_task_to_json(*store.get_hmas_task("real-parent-task")), task_before);
   EXPECT_EQ(client->Get("/v1/fleet/sessions/parent-session")->body, parent_before);
-  EXPECT_EQ(db->records.size() + github->created_issues.size(), backing_count);
+  EXPECT_EQ(github->created_issues.size(), backing_count);
   EXPECT_EQ(publisher.calls.size(), publication_count);
   EXPECT_EQ(json::parse(client->Get("/v1/fleet/build-jobs")->body)["items"].size(), 0u);
 }
@@ -291,7 +273,6 @@ TEST_F(FleetBuildRoutes, SubmissionUsesExistingAuthenticationAndRequestBounds) {
   auto oversized = submission();
   oversized["idempotencyKey"] = std::string(17000, 'x');
   EXPECT_EQ(post("build-jobs/submit", oversized)->status, 413);
-  EXPECT_TRUE(db->records.empty());
   EXPECT_TRUE(github->created_issues.empty());
   EXPECT_TRUE(publisher.calls.empty());
 }
@@ -391,7 +372,7 @@ TEST_F(FleetConfiguredBuildRoutes, AdmissionPreservesTheParentAndUsesSeparateToo
 TEST_F(FleetConfiguredBuildRoutes, ClosedInputsAndStaleParentFailBeforeAnyWriteOrPublication) {
   active_parent();
   ASSERT_FALSE(HasFatalFailure());
-  const auto backing_before = backing();
+  const auto backing_before = github->created_issues;
   const auto calls_before = publisher.calls.size();
   auto request = submission();
   request["parameters"] = {{"command", "arbitrary"}};
@@ -414,7 +395,7 @@ TEST_F(FleetConfiguredBuildRoutes, ClosedInputsAndStaleParentFailBeforeAnyWriteO
   request = submission();
   request["parent"]["executionId"] = "another-execution";
   EXPECT_EQ(post("build-jobs/submit", request)->status, 409);
-  EXPECT_EQ(backing(), backing_before);
+  EXPECT_EQ(github->created_issues, backing_before);
   EXPECT_EQ(publisher.calls.size(), calls_before);
 }
 
@@ -426,18 +407,18 @@ TEST_F(FleetConfiguredBuildRoutes, SameRequestReplaysOneIdentityAndChangedIntent
   ASSERT_TRUE(first);
   ASSERT_EQ(first->status, 202) << first->body;
   const auto first_result = json::parse(first->body);
-  const auto backing_before = backing();
+  const auto backing_before = github->created_issues;
   const auto calls_before = publisher.calls.size();
   const auto repeated = post("build-jobs/submit", request);
   ASSERT_TRUE(repeated);
   ASSERT_EQ(repeated->status, 202) << repeated->body;
   EXPECT_EQ(json::parse(repeated->body).at("record"), first_result.at("record"));
-  EXPECT_EQ(backing(), backing_before);
+  EXPECT_EQ(github->created_issues, backing_before);
   EXPECT_EQ(publisher.calls.size(), calls_before);
   auto changed = request;
   changed["snapshot"]["manifestDigest"] = std::string(64, '3');
   EXPECT_EQ(post("build-jobs/submit", changed)->status, 409);
-  EXPECT_EQ(backing(), backing_before);
+  EXPECT_EQ(github->created_issues, backing_before);
   EXPECT_EQ(publisher.calls.size(), calls_before);
   EXPECT_EQ(json::parse(client->Get("/v1/fleet/build-jobs")->body).at("total"), 1);
 }
@@ -456,12 +437,12 @@ TEST_F(FleetConfiguredBuildRoutes, LostCreateAcknowledgementRehydratesOneChildWi
   active_parent();
   ASSERT_FALSE(HasFatalFailure());
   const auto task_before = hmas_task_to_json(*store.get_hmas_task("real-parent-task"));
-  const auto writes_before = db->records.size();
+  const auto writes_before = github->created_issues.size();
   const auto publications_before = publisher.calls.size();
-  db->lose_create_response = true;
+  github->lose_create_response = true;
   EXPECT_EQ(post("build-jobs/submit", submission())->status, 503);
-  db->lose_create_response = false;
-  ASSERT_EQ(db->records.size(), writes_before + 1);
+  github->lose_create_response = false;
+  ASSERT_EQ(github->created_issues.size(), writes_before + 1);
   EXPECT_EQ(publisher.calls.size(), publications_before);
   restart_service(false);
   ASSERT_FALSE(HasFatalFailure());
@@ -469,7 +450,7 @@ TEST_F(FleetConfiguredBuildRoutes, LostCreateAcknowledgementRehydratesOneChildWi
   ASSERT_EQ(replay->status, 202) << replay->body;
   const auto record = json::parse(replay->body).at("record");
   EXPECT_EQ(record.at("build").at("reservation"), "reserved");
-  EXPECT_EQ(db->records.size(), writes_before + 1);
+  EXPECT_EQ(github->created_issues.size(), writes_before + 1);
   EXPECT_EQ(publisher.calls.size(), publications_before);
   EXPECT_EQ(hmas_task_to_json(*store.get_hmas_task("real-parent-task")), task_before);
   EXPECT_EQ(json::parse(client->Get("/v1/fleet/build-jobs")->body).at("total"), 1);
@@ -486,8 +467,8 @@ class FleetPendingBuildCreation : public FleetConfiguredBuildRoutes,
  protected:
   std::size_t build_record_count() const {
     std::size_t count = 0;
-    for (const auto& [ref, record] : db->records)
-      if (record.kind == "build-jobs") ++count;
+    for (const auto& [number, issue] : github->created_issues)
+      if (issue.at("title").get<std::string>().starts_with("fleet: build-jobs/")) ++count;
     return count;
   }
 };
@@ -498,13 +479,13 @@ TEST_P(FleetPendingBuildCreation, UncertainCreateKeepsOneAttemptAndReservationUn
   const auto task_before = hmas_task_to_json(*store.get_hmas_task("real-parent-task"));
   const auto publications_before = publisher.calls.size();
   const auto request = submission();
-  db->delay_next_create = true;
+  github->delay_next_build_create = true;
   const auto initial = post("build-jobs/submit", request);
   ASSERT_TRUE(initial);
   ASSERT_EQ(initial->status, 503) << initial->body;
-  ASSERT_TRUE(db->pending_create);
-  const auto original = *db->pending_create;
-  EXPECT_EQ(build_create_attempts(), 1);
+  ASSERT_TRUE(github->pending_build_create);
+  const auto original = *github->pending_build_create;
+  EXPECT_EQ(github->build_create_attempts, 1);
   EXPECT_EQ(build_record_count(), 0u);
   EXPECT_EQ(publisher.calls.size(), publications_before);
 
@@ -537,27 +518,31 @@ TEST_P(FleetPendingBuildCreation, UncertainCreateKeepsOneAttemptAndReservationUn
   const auto denied = post("build-jobs/submit", retry);
   ASSERT_TRUE(denied);
   EXPECT_TRUE(denied->status == 409 || denied->status == 503) << denied->body;
-  EXPECT_EQ(build_create_attempts(), 1);
+  EXPECT_EQ(github->build_create_attempts, 1);
   EXPECT_EQ(build_record_count(), 0u);
   EXPECT_EQ(publisher.calls.size(), publications_before);
   EXPECT_EQ(hmas_task_to_json(*store.get_hmas_task("real-parent-task")), task_before);
 
   // Expose the original controller-produced body only after the denied retry.
-  const auto original_number = db->complete_pending_create();
+  const auto original_number = github->finish_pending_build_create();
   restart_service();
   ASSERT_FALSE(HasFatalFailure());
   const auto recovered = post("build-jobs/submit", request);
   ASSERT_TRUE(recovered);
   ASSERT_EQ(recovered->status, 202) << recovered->body;
   const auto result = json::parse(recovered->body);
-  const auto& original_document = original.document;
+  const auto begin = original.arg2.find("```json\n");
+  ASSERT_NE(begin, std::string::npos);
+  const auto end = original.arg2.find("\n```", begin + 8);
+  ASSERT_NE(end, std::string::npos);
+  const auto original_document = json::parse(original.arg2.substr(begin + 8, end - begin - 8));
   EXPECT_EQ(result.at("record").at("id"), original_document.at("record").at("id"));
   EXPECT_EQ(result.at("record").at("build"), original_document.at("record").at("build"));
   EXPECT_EQ(result.at("record").at("parent"), original_document.at("record").at("parent"));
   EXPECT_EQ(result.at("command"), original_document.at("commands").at(0).at("command"));
   EXPECT_EQ(result.at("record").at("build").at("reservation"), "reserved");
-  EXPECT_EQ(db->records.at(original_number).document, original.document);
-  EXPECT_EQ(build_create_attempts(), 1);
+  EXPECT_EQ(github->created_issues.at(original_number).at("body"), original.arg2);
+  EXPECT_EQ(github->build_create_attempts, 1);
   EXPECT_EQ(build_record_count(), 1u);
   EXPECT_EQ(publisher.calls.size(), publications_before);
   EXPECT_EQ(hmas_task_to_json(*store.get_hmas_task("real-parent-task")), task_before);
@@ -573,7 +558,7 @@ INSTANTIATE_TEST_SUITE_P(
 
 struct BuildFenceFailureCase {
   const char* name;
-  bool FakeFleetDatabase::*flag;
+  bool BuildBacking::*flag;
   bool retained;
 };
 
@@ -583,43 +568,42 @@ class FleetBuildFenceFailure : public FleetConfiguredBuildRoutes,
 TEST_P(FleetBuildFenceFailure, UnconfirmedCreationGrantCannotSendAnIssuePost) {
   active_parent();
   ASSERT_FALSE(HasFatalFailure());
-  const auto backing_snapshot = backing();
+  const auto backing = github->created_issues;
   const auto publications = publisher.calls.size();
   const auto task = hmas_task_to_json(*store.get_hmas_task("real-parent-task"));
-  db.get()->*GetParam().flag = true;
+  github.get()->*GetParam().flag = true;
   const auto response = post("build-jobs/submit", submission());
   ASSERT_TRUE(response);
   EXPECT_EQ(response->status, 503) << response->body;
-  EXPECT_EQ(build_create_attempts(), 0);
-  EXPECT_EQ(backing(), backing_snapshot);
+  EXPECT_EQ(github->build_create_attempts, 0);
+  EXPECT_EQ(github->created_issues, backing);
   EXPECT_EQ(publisher.calls.size(), publications);
   EXPECT_EQ(hmas_task_to_json(*store.get_hmas_task("real-parent-task")), task);
-  db.get()->*GetParam().flag = false;
+  github.get()->*GetParam().flag = false;
   if (GetParam().retained) {
     restart_service();
     ASSERT_FALSE(HasFatalFailure());
     const auto retry = post("build-jobs/submit", submission());
     ASSERT_TRUE(retry);
     EXPECT_EQ(retry->status, 503) << retry->body;
-    EXPECT_EQ(build_create_attempts(), 0);
-    EXPECT_EQ(backing(), backing_snapshot);
+    EXPECT_EQ(github->build_create_attempts, 0);
+    EXPECT_EQ(github->created_issues, backing);
     EXPECT_EQ(publisher.calls.size(), publications);
   } else {
     const auto retry = post("build-jobs/submit", submission());
     ASSERT_TRUE(retry);
     EXPECT_EQ(retry->status, 202) << retry->body;
-    EXPECT_EQ(build_create_attempts(), 1);
+    EXPECT_EQ(github->build_create_attempts, 1);
   }
 }
 
 INSTANTIATE_TEST_SUITE_P(
     PersistenceBoundary, FleetBuildFenceFailure,
     ::testing::Values(
-        BuildFenceFailureCase{"ReadUnavailable", &FakeFleetDatabase::fail_fence_read, false},
-        BuildFenceFailureCase{"WriteRejected", &FakeFleetDatabase::reject_creating, false},
-        BuildFenceFailureCase{"LostResponse", &FakeFleetDatabase::lose_creating_response, true},
-        BuildFenceFailureCase{"InvalidAcknowledgment", &FakeFleetDatabase::corrupt_creating_ack,
-                              true}),
+        BuildFenceFailureCase{"ReadUnavailable", &BuildBacking::fail_fence_read, false},
+        BuildFenceFailureCase{"WriteRejected", &BuildBacking::reject_creating, false},
+        BuildFenceFailureCase{"LostResponse", &BuildBacking::lose_creating_response, true},
+        BuildFenceFailureCase{"InvalidAcknowledgment", &BuildBacking::corrupt_creating_ack, true}),
     [](const ::testing::TestParamInfo<BuildFenceFailureCase>& info) { return info.param.name; });
 
 TEST_F(FleetConfiguredBuildRoutes,
@@ -628,13 +612,13 @@ TEST_F(FleetConfiguredBuildRoutes,
   ASSERT_FALSE(HasFatalFailure());
   const auto task = hmas_task_to_json(*store.get_hmas_task("real-parent-task"));
   const auto publications = publisher.calls.size();
-  db->delay_next_create = true;
+  github->delay_next_build_create = true;
   ASSERT_EQ(post("build-jobs/submit", submission())->status, 503);
-  ASSERT_TRUE(db->pending_create);
+  ASSERT_TRUE(github->pending_build_create);
   restart_service(false);
   ASSERT_FALSE(HasFatalFailure());
   ASSERT_EQ(post("pools", {{"id", "other-pool"}, {"capacity", 2}})->status, 201);
-  const auto backing_snapshot = backing();
+  const auto backing = github->created_issues;
   for (const auto& worker : {json{{"id", "tool-worker-1"}, {"allocationId", "other-allocation"}},
                              json{{"id", "other-worker"}, {"allocationId", "tool-allocation-1"}}}) {
     auto request = worker;
@@ -643,15 +627,15 @@ TEST_F(FleetConfiguredBuildRoutes,
     ASSERT_TRUE(rejected);
     EXPECT_EQ(rejected->status, 409) << rejected->body;
   }
-  EXPECT_EQ(backing(), backing_snapshot);
-  EXPECT_EQ(build_create_attempts(), 1);
+  EXPECT_EQ(github->created_issues, backing);
+  EXPECT_EQ(github->build_create_attempts, 1);
   EXPECT_EQ(publisher.calls.size(), publications);
-  db->complete_pending_create();
+  github->finish_pending_build_create();
   const auto replay = post("build-jobs/submit", submission());
   ASSERT_TRUE(replay);
   ASSERT_EQ(replay->status, 202) << replay->body;
   EXPECT_EQ(json::parse(replay->body).at("record").at("build").at("reservation"), "reserved");
-  EXPECT_EQ(build_create_attempts(), 1);
+  EXPECT_EQ(github->build_create_attempts, 1);
   EXPECT_EQ(publisher.calls.size(), publications);
   EXPECT_EQ(hmas_task_to_json(*store.get_hmas_task("real-parent-task")), task);
 }
@@ -660,14 +644,14 @@ TEST_F(FleetConfiguredBuildRoutes, MalformedOrConflictingCreationStateCannotBeAd
   active_parent();
   ASSERT_FALSE(HasFatalFailure());
   ASSERT_EQ(post("build-jobs/submit", submission())->status, 202);
-  ASSERT_TRUE(db->fences.contains("fleet-build"));
-  const auto original = db->fences.at("fleet-build");
-  const auto backing_snapshot = backing();
+  ASSERT_TRUE(github->build_fence);
+  const auto original = *github->build_fence;
+  const auto backing = github->created_issues;
   const auto publications = publisher.calls.size();
   for (int mutation = 0; mutation != 7; ++mutation) {
     SCOPED_TRACE(mutation);
-    db->fences["fleet-build"] = original;
-    auto& retained = db->fences.at("fleet-build").document;
+    github->build_fence = original;
+    auto& retained = github->build_fence->document;
     if (mutation == 0) retained["phase"] = "reset";
     if (mutation == 1) retained["identity"]["allocation"]["generation"] = true;
     if (mutation == 2) retained["identity"]["allocation"]["generation"] = 1.0;
@@ -680,11 +664,11 @@ TEST_F(FleetConfiguredBuildRoutes, MalformedOrConflictingCreationStateCannotBeAd
     const auto replay = post("build-jobs/submit", submission());
     ASSERT_TRUE(replay);
     EXPECT_EQ(replay->status, 503) << replay->body;
-    EXPECT_EQ(build_create_attempts(), 1);
-    EXPECT_EQ(backing(), backing_snapshot);
+    EXPECT_EQ(github->build_create_attempts, 1);
+    EXPECT_EQ(github->created_issues, backing);
     EXPECT_EQ(publisher.calls.size(), publications);
   }
-  db->fences["fleet-build"] = original;
+  github->build_fence = original;
   EXPECT_EQ(post("build-jobs/submit", submission())->status, 202);
 }
 
@@ -692,11 +676,11 @@ TEST_F(FleetConfiguredBuildRoutes, MissingLinkedIssueCannotReleaseTheCreationBar
   active_parent();
   ASSERT_FALSE(HasFatalFailure());
   ASSERT_EQ(post("build-jobs/submit", submission())->status, 202);
-  ASSERT_TRUE(db->fences.contains("fleet-build"));
-  const auto number = db->fences.at("fleet-build").document.at("backingIssue").get<std::string>();
-  const auto original = db->records.at(number);
-  db->records.erase(number);
-  const auto fence = db->fences.at("fleet-build");
+  ASSERT_TRUE(github->build_fence);
+  const auto number = github->build_fence->document.at("backingIssue").get<std::string>();
+  const auto original = github->created_issues.at(number);
+  github->created_issues.erase(number);
+  const auto fence = *github->build_fence;
   const auto publications = publisher.calls.size();
   restart_service();
   ASSERT_FALSE(HasFatalFailure());
@@ -705,15 +689,15 @@ TEST_F(FleetConfiguredBuildRoutes, MissingLinkedIssueCannotReleaseTheCreationBar
   const auto rejected = post("build-jobs/submit", other);
   ASSERT_TRUE(rejected);
   EXPECT_EQ(rejected->status, 503) << rejected->body;
-  EXPECT_EQ(build_create_attempts(), 1);
-  EXPECT_EQ(db->fences.at("fleet-build").document, fence.document);
-  EXPECT_EQ(db->fences.at("fleet-build").token, fence.token);
+  EXPECT_EQ(github->build_create_attempts, 1);
+  EXPECT_EQ(github->build_fence->document, fence.document);
+  EXPECT_EQ(github->build_fence->sha, fence.sha);
   EXPECT_EQ(publisher.calls.size(), publications);
-  db->records[number] = original;
+  github->created_issues[number] = original;
   const auto replay = post("build-jobs/submit", submission());
   ASSERT_TRUE(replay);
   EXPECT_EQ(replay->status, 202) << replay->body;
-  EXPECT_EQ(build_create_attempts(), 1);
+  EXPECT_EQ(github->build_create_attempts, 1);
 }
 
 TEST_F(FleetConfiguredBuildRoutes, GrantRequiresDedicatedAuthorityAndAnExactImmutableClaim) {
@@ -725,22 +709,22 @@ TEST_F(FleetConfiguredBuildRoutes, GrantRequiresDedicatedAuthorityAndAnExactImmu
   const auto id = admitted.at("record").at("id").get<std::string>();
   const auto path = "build-jobs/" + id + "/claim-run";
   auto claim = run_claim(admitted);
-  const auto before = backing();
+  const auto before = github->created_issues;
   const auto calls_before = publisher.calls.size();
   EXPECT_EQ(post(path, claim)->status, 403);
   EXPECT_EQ(supervisor_post(path, claim, "build-requester-fixture")->status, 403);
   auto wrong = claim;
   wrong["allocationId"] = "other-allocation";
   EXPECT_EQ(supervisor_post(path, wrong)->status, 409);
-  EXPECT_EQ(backing(), before);
+  EXPECT_EQ(github->created_issues, before);
   const auto granted = supervisor_post(path, claim);
   ASSERT_EQ(granted->status, 200) << granted->body;
   const auto result = json::parse(granted->body);
   EXPECT_EQ(result.at("grant").at("claim"), claim);
   EXPECT_EQ(result.at("command"), admitted.at("command"));
-  const auto after = backing();
+  const auto after = github->created_issues;
   EXPECT_EQ(json::parse(supervisor_post(path, claim)->body), result);
-  EXPECT_EQ(backing(), after);
+  EXPECT_EQ(github->created_issues, after);
   claim["claimId"] = "another-claim";
   EXPECT_EQ(supervisor_post(path, claim)->status, 409);
   EXPECT_EQ(publisher.calls.size(), calls_before);
@@ -759,11 +743,11 @@ TEST_F(FleetConfiguredBuildRoutes, StopBeforeGrantDeniesButSubmissionReplayRemai
                                                     {"payload", json::object()}})
                 ->status,
             202);
-  const auto before = backing();
+  const auto before = github->created_issues;
   const auto calls_before = publisher.calls.size();
   EXPECT_EQ(supervisor_post("build-jobs/" + id + "/claim-run", run_claim(admitted))->status, 409);
   EXPECT_EQ(post("build-jobs/submit", submission())->status, 202);
-  EXPECT_EQ(backing(), before);
+  EXPECT_EQ(github->created_issues, before);
   EXPECT_EQ(publisher.calls.size(), calls_before);
 }
 
@@ -776,9 +760,9 @@ TEST_F(FleetConfiguredBuildRoutes, LostGrantResponseThenParentStopReplaysOnlyThe
   const auto id = admitted.at("record").at("id").get<std::string>();
   const auto path = "build-jobs/" + id + "/claim-run";
   const auto claim = run_claim(admitted);
-  db->lose_update_response = true;
+  github->lose_update_response = true;
   EXPECT_EQ(supervisor_post(path, claim)->status, 503);
-  db->lose_update_response = false;
+  github->lose_update_response = false;
   restart_service(false);
   ASSERT_FALSE(HasFatalFailure());
   ASSERT_EQ(post("sessions/parent-session/cancel", {{"commandId", "parent-stop"},
@@ -787,12 +771,12 @@ TEST_F(FleetConfiguredBuildRoutes, LostGrantResponseThenParentStopReplaysOnlyThe
                                                     {"payload", json::object()}})
                 ->status,
             202);
-  const auto before = backing();
+  const auto before = github->created_issues;
   const auto task_before = hmas_task_to_json(*store.get_hmas_task("real-parent-task"));
   const auto replay = supervisor_post(path, claim);
   ASSERT_EQ(replay->status, 200) << replay->body;
   EXPECT_EQ(json::parse(replay->body).at("grant").at("claim"), claim);
-  EXPECT_EQ(backing(), before);
+  EXPECT_EQ(github->created_issues, before);
   EXPECT_EQ(hmas_task_to_json(*store.get_hmas_task("real-parent-task")), task_before);
   auto changed = claim;
   changed["claimId"] = "replacement-claim";
@@ -808,15 +792,15 @@ TEST_F(FleetConfiguredBuildRoutes, FailedGrantWriteThenStopCannotBecomeHistorica
   const auto id = admitted.at("record").at("id").get<std::string>();
   const auto path = "build-jobs/" + id + "/claim-run";
   const auto claim = run_claim(admitted);
-  db->reject_update = true;
+  github->reject_update = true;
   EXPECT_EQ(supervisor_post(path, claim)->status, 503);
-  db->reject_update = false;
+  github->reject_update = false;
   restart_service();
   ASSERT_FALSE(HasFatalFailure());
-  const auto before = backing();
+  const auto before = github->created_issues;
   EXPECT_EQ(supervisor_post(path, claim)->status,
             409);  // Parent observation is unknown after hydration.
-  EXPECT_EQ(backing(), before);
+  EXPECT_EQ(github->created_issues, before);
   ASSERT_EQ(post("sessions/parent-session/cancel", {{"commandId", "parent-stop"},
                                                     {"idempotencyKey", "parent-stop"},
                                                     {"generation", 1},
@@ -866,19 +850,18 @@ TEST_F(FleetConfiguredBuildRoutes, UnlinkedCreationAdoptsTheOriginalAfterValidCa
   ASSERT_FALSE(HasFatalFailure());
   const auto task = hmas_task_to_json(*store.get_hmas_task("real-parent-task"));
   const auto publications = publisher.calls.size();
-  db->reject_linked = true;
+  github->reject_linked = true;
   ASSERT_EQ(post("build-jobs/submit", submission())->status, 503);
-  ASSERT_TRUE(db->fences.contains("fleet-build"));
-  ASSERT_EQ(build_create_attempts(), 1);
+  ASSERT_TRUE(github->build_fence);
+  ASSERT_EQ(github->build_create_attempts, 1);
   EXPECT_EQ(publisher.calls.size(), publications);
-  const auto id =
-      db->fences.at("fleet-build").document.at("identity").at("buildId").get<std::string>();
+  const auto id = github->build_fence->document.at("identity").at("buildId").get<std::string>();
   const auto stop = post("build-jobs/" + id + "/cancel", build_cancel());
   ASSERT_TRUE(stop);
   ASSERT_EQ(stop->status, 202) << stop->body;
-  const auto changed = backing();
+  const auto changed = github->created_issues;
   const auto after_stop = publisher.calls.size();
-  db->reject_linked = false;
+  github->reject_linked = false;
   restart_service(false);
   ASSERT_FALSE(HasFatalFailure());
   const auto replay = post("build-jobs/submit", submission());
@@ -888,8 +871,8 @@ TEST_F(FleetConfiguredBuildRoutes, UnlinkedCreationAdoptsTheOriginalAfterValidCa
   EXPECT_EQ(result.at("record").at("id"), id);
   EXPECT_EQ(result.at("record").at("status"), "cancelling");
   EXPECT_EQ(result.at("command").at("operation"), "start");
-  EXPECT_EQ(build_create_attempts(), 1);
-  EXPECT_EQ(backing(), changed);
+  EXPECT_EQ(github->build_create_attempts, 1);
+  EXPECT_EQ(github->created_issues, changed);
   EXPECT_EQ(publisher.calls.size(), after_stop);
   EXPECT_EQ(hmas_task_to_json(*store.get_hmas_task("real-parent-task")), task);
 }
@@ -905,7 +888,7 @@ TEST_F(FleetConfiguredBuildRoutes, ResolvedCreationBarrierPermitsTheNextConfirme
   auto next = submission();
   next["idempotencyKey"] = "next-build";
   EXPECT_EQ(post("build-jobs/submit", next)->status, 409);
-  EXPECT_EQ(build_create_attempts(), 1);
+  EXPECT_EQ(github->build_create_attempts, 1);
   ASSERT_EQ(post("build-jobs/" + id + "/cancel", build_cancel())->status, 202);
   ASSERT_EQ(supervisor_post("build-jobs/" + id + "/facts", terminal_fact(admitted, true))->status,
             200);
@@ -913,15 +896,15 @@ TEST_F(FleetConfiguredBuildRoutes, ResolvedCreationBarrierPermitsTheNextConfirme
   ASSERT_TRUE(second);
   ASSERT_EQ(second->status, 202) << second->body;
   EXPECT_NE(json::parse(second->body).at("record").at("id"), id);
-  EXPECT_EQ(build_create_attempts(), 2);
-  const auto latest_fence = db->fences.at("fleet-build").document;
+  EXPECT_EQ(github->build_create_attempts, 2);
+  const auto latest_fence = github->build_fence->document;
   const auto publications = publisher.calls.size();
   const auto replay = post("build-jobs/submit", submission());
   ASSERT_TRUE(replay);
   ASSERT_EQ(replay->status, 202) << replay->body;
   EXPECT_EQ(json::parse(replay->body).at("record").at("id"), id);
-  EXPECT_EQ(db->fences.at("fleet-build").document, latest_fence);
-  EXPECT_EQ(build_create_attempts(), 2);
+  EXPECT_EQ(github->build_fence->document, latest_fence);
+  EXPECT_EQ(github->build_create_attempts, 2);
   EXPECT_EQ(publisher.calls.size(), publications);
 }
 
@@ -948,14 +931,14 @@ TEST_F(FleetConfiguredBuildRoutes, CleanupCancellationUsesStoredIdentityWithAdmi
   EXPECT_EQ(json::parse(client->Get("/v1/fleet/" + path)->body).at("build").at("reservation"),
             "reserved");
   auto fact = terminal_fact(admitted, true);
-  const auto before = backing();
+  const auto before = github->created_issues;
   EXPECT_EQ(post(path + "/facts", fact)->status, 403);
   fact["startFenced"] = false;
   EXPECT_EQ(supervisor_post(path + "/facts", fact)->status, 409);
   fact["startFenced"] = true;
   fact["allocationId"] = "wrong-allocation";
   EXPECT_EQ(supervisor_post(path + "/facts", fact)->status, 409);
-  EXPECT_EQ(backing(), before);
+  EXPECT_EQ(github->created_issues, before);
   fact["allocationId"] = "tool-allocation-1";
   const auto cleanup = supervisor_post(path + "/facts", fact);
   ASSERT_EQ(cleanup->status, 200) << cleanup->body;
@@ -980,7 +963,7 @@ TEST_F(FleetConfiguredBuildRoutes, CleanupTerminalRequiresGrantAndBindingsWithou
   EXPECT_EQ(supervisor_post(path + "/facts", fact)->status, 409);
   ASSERT_EQ(supervisor_post(path + "/claim-run", run_claim(admitted))->status, 200);
   const auto task_before = hmas_task_to_json(*store.get_hmas_task("real-parent-task"));
-  const auto before = backing();
+  const auto before = github->created_issues;
   auto wrong = fact;
   wrong["snapshotDigest"] = std::string(64, '5');
   EXPECT_EQ(supervisor_post(path + "/facts", wrong)->status, 409);
@@ -1003,7 +986,7 @@ TEST_F(FleetConfiguredBuildRoutes, CleanupTerminalRequiresGrantAndBindingsWithou
                         {"status", "completed"}};
   EXPECT_GE(post(path + "/ack", generic)->status, 400);
   EXPECT_GE(post("events", generic)->status, 400);
-  EXPECT_EQ(backing(), before);
+  EXPECT_EQ(github->created_issues, before);
   const auto result = supervisor_post(path + "/facts", fact);
   ASSERT_EQ(result->status, 200) << result->body;
   EXPECT_EQ(json::parse(result->body).at("record").at("build").at("reservation"), "released");
@@ -1019,9 +1002,9 @@ TEST_F(FleetConfiguredBuildRoutes, CleanupLostStopAndTerminalResponsesKeepTheirE
   const auto admitted = json::parse(response->body);
   const auto path = "build-jobs/" + admitted.at("record").at("id").get<std::string>();
   const auto publications_before = publisher.calls.size();
-  db->lose_update_response = true;
+  github->lose_update_response = true;
   EXPECT_EQ(post(path + "/cancel", build_cancel())->status, 503);
-  db->lose_update_response = false;
+  github->lose_update_response = false;
   EXPECT_EQ(publisher.calls.size(), publications_before);
   restart_service(false);
   ASSERT_FALSE(HasFatalFailure());
@@ -1029,22 +1012,22 @@ TEST_F(FleetConfiguredBuildRoutes, CleanupLostStopAndTerminalResponsesKeepTheirE
   ASSERT_EQ(stop->status, 202) << stop->body;
   ASSERT_EQ(publisher.calls.size(), publications_before + 1);
   EXPECT_EQ(json::parse(publisher.calls.back().payload), json::parse(stop->body).at("command"));
-  const auto before = backing();
+  const auto before = github->created_issues;
   auto changed = build_cancel();
   changed["commandId"] = "different-stop";
   EXPECT_EQ(post(path + "/cancel", changed)->status, 409);
-  EXPECT_EQ(backing(), before);
+  EXPECT_EQ(github->created_issues, before);
   const auto fact = terminal_fact(admitted, true);
-  db->lose_update_response = true;
+  github->lose_update_response = true;
   EXPECT_EQ(supervisor_post(path + "/facts", fact)->status, 503);
-  db->lose_update_response = false;
+  github->lose_update_response = false;
   restart_service(false);
   ASSERT_FALSE(HasFatalFailure());
-  const auto terminal_before = backing();
+  const auto terminal_before = github->created_issues;
   const auto replay = supervisor_post(path + "/facts", fact);
   ASSERT_EQ(replay->status, 200) << replay->body;
   EXPECT_EQ(json::parse(replay->body).at("record").at("build").at("reservation"), "released");
-  EXPECT_EQ(backing(), terminal_before);
+  EXPECT_EQ(github->created_issues, terminal_before);
 }
 
 // Synthetic historical records below model allocations accepted by an older
@@ -1054,8 +1037,7 @@ class FleetBuildAllocationRoutes : public FleetConfiguredBuildRoutes {
   json admitted;
   std::string build_path;
   struct Snapshot {
-    std::map<std::string, FakeFleetDatabase::Record> records;
-    std::unordered_map<std::string, json> backing;
+    decltype(BuildBacking{}.created_issues) backing;
     std::size_t publications;
     std::size_t durable_writes;
     json parent_task;
@@ -1096,17 +1078,18 @@ class FleetBuildAllocationRoutes : public FleetConfiguredBuildRoutes {
     admitted = json::parse(response->body);
     build_path = "build-jobs/" + admitted.at("record").at("id").get<std::string>();
   }
-  std::size_t writes() const { return static_cast<std::size_t>(db->writes); }
+  std::size_t writes() const {
+    std::size_t count = 0;
+    for (const auto& call : github->calls)
+      if (call.method == "create_issue" || call.method == "update_issue_body") ++count;
+    return count;
+  }
   Snapshot checkpoint() {
-    return {db->records,
-            github->created_issues,
-            publisher.calls.size(),
-            writes(),
+    return {github->created_issues, publisher.calls.size(), writes(),
             hmas_task_to_json(*store.get_hmas_task("real-parent-task")),
             admitted.is_null() ? json() : record(build_path)};
   }
   void unchanged(const Snapshot& before) {
-    EXPECT_EQ(db->records, before.records);
     EXPECT_EQ(github->created_issues, before.backing);
     EXPECT_EQ(publisher.calls.size(), before.publications);
     EXPECT_EQ(writes(), before.durable_writes);
@@ -1135,8 +1118,12 @@ class FleetBuildAllocationRoutes : public FleetConfiguredBuildRoutes {
   void restart_with_historical_overlap(bool admission = true) {
     TearDown();
     bool found_worker = false;
-    for (auto& [ref, retained_record] : db->records) {
-      auto document = retained_record.document;
+    for (auto& [number, issue] : github->created_issues) {
+      if (issue.at("label") != "agamemnon-fleet") continue;
+      const auto body = issue.at("body").get<std::string>();
+      const auto begin = body.find("```json\n");
+      const auto end = body.find("\n```", begin + 8);
+      auto document = json::parse(body.substr(begin + 8, end - begin - 8));
       auto& retained = document.at("record");
       const bool worker =
           document.at("kind") == "workers" && retained.at("id") == "provider-worker";
@@ -1145,7 +1132,7 @@ class FleetBuildAllocationRoutes : public FleetConfiguredBuildRoutes {
       retained["allocationId"] = "tool-allocation-1";
       for (auto& event : document.at("events"))
         if (event.contains("record")) event["record"]["allocationId"] = "tool-allocation-1";
-      retained_record.document = document;
+      issue["body"] = "## AgamemnonEntity: fleet\n\n```json\n" + document.dump() + "\n```\n";
     }
     ASSERT_TRUE(found_worker);
     start_service(admission ? build_catalog() : json::object(), build_authorities());
@@ -1417,7 +1404,7 @@ TEST_F(FleetConfiguredBuildRoutes, FencingDeliveryRetryRequiresTheCurrentParentA
   const auto original = publisher.calls.back().payload;
   const auto command = json::parse(original);
   const auto path = "build-jobs/" + command.at("targetId").get<std::string>();
-  const auto before = backing();
+  const auto before = github->created_issues;
   const auto calls_before = publisher.calls.size();
   ASSERT_EQ(post("build-jobs/submit", submission())->status, 202);
   EXPECT_EQ(publisher.calls.size(), calls_before);
@@ -1429,7 +1416,7 @@ TEST_F(FleetConfiguredBuildRoutes, FencingDeliveryRetryRequiresTheCurrentParentA
   ASSERT_EQ(retried->status, 202) << retried->body;
   ASSERT_EQ(publisher.calls.size(), calls_before + 1);
   EXPECT_EQ(publisher.calls.back().payload, original);
-  EXPECT_EQ(backing(), before);
+  EXPECT_EQ(github->created_issues, before);
   auto wrong = delivery;
   wrong["commandId"] = "replacement-command";
   EXPECT_EQ(post(path + "/deliver", wrong)->status, 409);
@@ -1449,7 +1436,7 @@ TEST_F(FleetConfiguredBuildRoutes, FencingToolWorkerCannotBeRegisteredAsAnIssueA
   ASSERT_FALSE(HasFatalFailure());
   ASSERT_EQ(post("build-jobs/submit", submission())->status, 202);
   ASSERT_EQ(post("pools", {{"id", "another-pool"}, {"capacity", 1}})->status, 201);
-  const auto before = backing();
+  const auto before = github->created_issues;
   const auto task_before = hmas_task_to_json(*store.get_hmas_task("real-parent-task"));
   EXPECT_EQ(post("workers", {{"id", "tool-worker-1"},
                              {"poolId", "another-pool"},
@@ -1457,7 +1444,7 @@ TEST_F(FleetConfiguredBuildRoutes, FencingToolWorkerCannotBeRegisteredAsAnIssueA
                              {"host", "other-host"}})
                 ->status,
             409);
-  EXPECT_EQ(backing(), before);
+  EXPECT_EQ(github->created_issues, before);
   EXPECT_EQ(hmas_task_to_json(*store.get_hmas_task("real-parent-task")), task_before);
 }
 
@@ -1490,10 +1477,10 @@ TEST_F(FleetConfiguredBuildRoutes, FencingChangedActiveRecipeCannotBorrowANewAll
       200);
   auto request = submission();
   request["idempotencyKey"] = "second-identity";
-  const auto before = backing();
+  const auto before = github->created_issues;
   const auto calls_before = publisher.calls.size();
   EXPECT_EQ(post("build-jobs/submit", request)->status, 409);
-  EXPECT_EQ(backing(), before);
+  EXPECT_EQ(github->created_issues, before);
   EXPECT_EQ(publisher.calls.size(), calls_before);
 }
 
@@ -1503,12 +1490,12 @@ TEST_F(FleetConfiguredBuildRoutes, ReviewExistingGenericCommandIdentityPreventsB
       "build-311e9723b2a693dbc7a1875a3514896242c6a7bc34716c8d9cccf420772c4189-start";
   active_parent(command);
   ASSERT_FALSE(HasFatalFailure());
-  const auto before = backing();
+  const auto before = github->created_issues;
   const auto calls_before = publisher.calls.size();
   const auto command_before = client->Get("/v1/fleet/commands/" + command)->body;
   ASSERT_EQ(json::parse(command_before).at("record").at("id"), "parent-session");
   EXPECT_EQ(post("build-jobs/submit", submission())->status, 409);
-  EXPECT_EQ(backing(), before);
+  EXPECT_EQ(github->created_issues, before);
   EXPECT_EQ(publisher.calls.size(), calls_before);
   EXPECT_EQ(client->Get("/v1/fleet/commands/" + command)->body, command_before);
 }
@@ -1529,15 +1516,15 @@ TEST_F(FleetConfiguredBuildRoutes, ReviewRecoveryAuthorityRejectsFloatingGenerat
   TearDown();
   start_service(json::object(), malformed);
   ASSERT_FALSE(HasFatalFailure());
-  const auto before = backing();
+  const auto before = github->created_issues;
   EXPECT_EQ(supervisor_post(path, claim)->status, 403);
-  EXPECT_EQ(backing(), before);
+  EXPECT_EQ(github->created_issues, before);
   restart_service(false);
   ASSERT_FALSE(HasFatalFailure());
   const auto recovered = supervisor_post(path, claim);
   ASSERT_EQ(recovered->status, 200) << recovered->body;
   EXPECT_EQ(json::parse(recovered->body), json::parse(original->body));
-  EXPECT_EQ(backing(), before);
+  EXPECT_EQ(github->created_issues, before);
 }
 
 TEST_F(FleetConfiguredBuildRoutes, HydrationRejectsCorruptedTypedAuthorityBeforeReplaying) {
@@ -1551,14 +1538,18 @@ TEST_F(FleetConfiguredBuildRoutes, HydrationRejectsCorruptedTypedAuthorityBefore
   const auto claim = run_claim(admitted);
   const auto granted = supervisor_post(path + "/claim-run", claim);
   ASSERT_EQ(granted->status, 200) << granted->body;
-  const auto original_backing = backing();
+  const auto original_backing = github->created_issues;
   const auto task_before = hmas_task_to_json(*store.get_hmas_task("real-parent-task"));
   std::string issue_number;
   json original;
-  for (const auto& [ref, record] : original_backing.records) {
-    const auto& document = record.document;
-    if (record.kind == "build-jobs" && document.at("record").at("id") == id) {
-      issue_number = ref;
+  for (const auto& [number, issue] : original_backing) {
+    if (issue.at("label") != "agamemnon-fleet") continue;
+    const auto body = issue.at("body").get<std::string>();
+    const auto begin = body.find("```json\n");
+    const auto end = body.find("\n```", begin + 8);
+    const auto document = json::parse(body.substr(begin + 8, end - begin - 8));
+    if (document.at("kind") == "build-jobs" && document.at("record").at("id") == id) {
+      issue_number = number;
       original = document;
     }
   }
@@ -1601,10 +1592,10 @@ TEST_F(FleetConfiguredBuildRoutes, HydrationRejectsCorruptedTypedAuthorityBefore
     // build metadata and adding a generic worker field.
     if (pointer == "/record/workerId") document["record"].erase("build");
     TearDown();
-    db->records = original_backing.records;
-    github->created_issues = original_backing.issues;
-    db->records.at(issue_number).document = document;
-    const auto corrupted_backing = backing();
+    github->created_issues = original_backing;
+    github->created_issues.at(issue_number)["body"] =
+        "## AgamemnonEntity: fleet\n\n```json\n" + document.dump() + "\n```\n";
+    const auto corrupted_backing = github->created_issues;
     const auto calls_before = publisher.calls.size();
     start_service(json::object(), build_authorities());
     ASSERT_FALSE(HasFatalFailure());
@@ -1614,19 +1605,18 @@ TEST_F(FleetConfiguredBuildRoutes, HydrationRejectsCorruptedTypedAuthorityBefore
     const auto replay = supervisor_post(path + "/claim-run", claim);
     ASSERT_TRUE(replay);
     EXPECT_EQ(replay->status, 503) << replay->body;
-    EXPECT_EQ(backing(), corrupted_backing);
+    EXPECT_EQ(github->created_issues, corrupted_backing);
     EXPECT_EQ(publisher.calls.size(), calls_before);
     EXPECT_EQ(hmas_task_to_json(*store.get_hmas_task("real-parent-task")), task_before);
   }
   TearDown();
-  db->records = original_backing.records;
-  github->created_issues = original_backing.issues;
+  github->created_issues = original_backing;
   start_service(json::object(), build_authorities());
   ASSERT_FALSE(HasFatalFailure());
   const auto valid = supervisor_post(path + "/claim-run", claim);
   ASSERT_EQ(valid->status, 200) << valid->body;
   EXPECT_EQ(json::parse(valid->body), json::parse(granted->body));
-  EXPECT_EQ(backing(), original_backing);
+  EXPECT_EQ(github->created_issues, original_backing);
 }
 
 TEST_F(FleetConfiguredBuildRoutes, ConcurrentParentStopAndGrantHaveOneDurableOrder) {
@@ -1679,7 +1669,7 @@ TEST_F(FleetConfiguredBuildRoutes, ConcurrentParentStopAndGrantHaveOneDurableOrd
   ASSERT_TRUE(statuses[0] == 200 || statuses[0] == 409) << bodies[0];
   std::cout << "Concurrent grant HTTP status: " << statuses[0] << '\n';
   const auto record = json::parse(client->Get("/v1/fleet/build-jobs/" + id)->body);
-  const auto before_replay = backing();
+  const auto before_replay = github->created_issues;
   const auto replay = supervisor_post("build-jobs/" + id + "/claim-run", claim);
   ASSERT_TRUE(replay);
   EXPECT_EQ(replay->status, statuses[0]);
@@ -1689,7 +1679,7 @@ TEST_F(FleetConfiguredBuildRoutes, ConcurrentParentStopAndGrantHaveOneDurableOrd
   } else {
     EXPECT_FALSE(record.at("build").contains("grant"));
   }
-  EXPECT_EQ(backing(), before_replay);
+  EXPECT_EQ(github->created_issues, before_replay);
   EXPECT_EQ(publisher.calls.size(), calls_before + 1);
   EXPECT_EQ(record.at("build").at("reservation"), "reserved");
   EXPECT_EQ(store.get_hmas_task("real-parent-task")->fleet_claim, parent_claim);
@@ -1702,7 +1692,7 @@ TEST_F(FleetConfiguredBuildRoutes, LogPollingRequiresExplicitBackendWithoutDurab
   ASSERT_EQ(response->status, 202) << response->body;
   const auto id = json::parse(response->body).at("record").at("id").get<std::string>();
   const auto path = "/v1/fleet/build-jobs/" + id + "/logs";
-  const auto before = backing();
+  const auto before = github->created_issues;
   const auto calls_before = publisher.calls.size();
   EXPECT_EQ(client->Get(path)->status, 503);
   EXPECT_EQ(client->Get(path + "?stream=stderr&after=0&limit=1024")->status, 503);
@@ -1712,7 +1702,7 @@ TEST_F(FleetConfiguredBuildRoutes, LogPollingRequiresExplicitBackendWithoutDurab
     EXPECT_EQ(client->Get(path + "?" + query)->status, 400);
   }
   EXPECT_EQ(client->Get("/v1/fleet/build-jobs/missing/logs")->status, 404);
-  EXPECT_EQ(backing(), before);
+  EXPECT_EQ(github->created_issues, before);
   EXPECT_EQ(publisher.calls.size(), calls_before);
 }
 
@@ -1729,9 +1719,9 @@ class FleetLargeBuildRoutes : public FleetConfiguredBuildRoutes {
   }
 
   std::size_t build_body_size() {
-    for (const auto& [ref, record] : db->records)
-      if (record.kind == "build-jobs")
-        return record.document.dump().size() + 40;  // body_ framing around the document
+    for (const auto& [number, issue] : github->created_issues)
+      if (issue.at("title").get<std::string>().starts_with("fleet: build-jobs/"))
+        return issue.at("body").get<std::string>().size();
     return 0;
   }
 };
@@ -1751,7 +1741,7 @@ TEST_F(FleetAdmissionLimitBuildRoutes, ExpandedIntentRefusesAdmissionBeforeWrite
   auto request = submission();
   request["idempotencyKey"] = std::string(128, 'i');
   request["snapshot"]["reference"] = std::string(128, 's');
-  const auto before = backing();
+  const auto before = github->created_issues;
   const auto calls_before = publisher.calls.size();
   const auto task_before = hmas_task_to_json(*store.get_hmas_task("real-parent-task"));
   const auto parent_before = client->Get("/v1/fleet/sessions/parent-session")->body;
@@ -1759,7 +1749,7 @@ TEST_F(FleetAdmissionLimitBuildRoutes, ExpandedIntentRefusesAdmissionBeforeWrite
     const auto response = post("build-jobs/submit", request);
     ASSERT_TRUE(response);
     EXPECT_EQ(response->status, 507) << response->body;
-    EXPECT_EQ(backing(), before);
+    EXPECT_EQ(github->created_issues, before);
     EXPECT_EQ(publisher.calls.size(), calls_before);
     EXPECT_EQ(hmas_task_to_json(*store.get_hmas_task("real-parent-task")), task_before);
     EXPECT_EQ(client->Get("/v1/fleet/sessions/parent-session")->body, parent_before);
@@ -1787,13 +1777,13 @@ TEST_F(FleetLargeBuildRoutes, SerializedAdmissionRetainsCancelAndCleanupAfterEvi
   EXPECT_LT(initial_bytes, 30500);
   const auto claim = run_claim(admitted);
   ASSERT_EQ(supervisor_post(path + "/claim-run", claim)->status, 200);
-  const auto before = backing();
+  const auto before = github->created_issues;
   auto oversized = terminal_fact(admitted);
   oversized["receipt"]["reference"] = std::string(20000, 'r');
   EXPECT_EQ(supervisor_post(path + "/facts", oversized)->status, 413);
   oversized["receipt"]["reference"] = std::string(129, 'r');
   EXPECT_EQ(supervisor_post(path + "/facts", oversized)->status, 400);
-  EXPECT_EQ(backing(), before);
+  EXPECT_EQ(github->created_issues, before);
   const auto claim_before = store.get_hmas_task("real-parent-task")->fleet_claim;
   ASSERT_EQ(post(path + "/cancel", build_cancel())->status, 202);
   const auto stopped = supervisor_post(path + "/facts", terminal_fact(admitted, true));
@@ -1807,11 +1797,11 @@ TEST_F(FleetLargeBuildRoutes, SerializedAdmissionRetainsCancelAndCleanupAfterEvi
   const auto terminal_bytes = build_body_size();
   std::cout << "Large terminal body bytes: " << terminal_bytes << '\n';
   EXPECT_LT(terminal_bytes, 60000);
-  const auto terminal_backing = backing();
+  const auto terminal_backing = github->created_issues;
   restart_service(false);
   ASSERT_FALSE(HasFatalFailure());
   EXPECT_EQ(supervisor_post(path + "/facts", terminal_fact(admitted, true))->status, 200);
-  EXPECT_EQ(backing(), terminal_backing);
+  EXPECT_EQ(github->created_issues, terminal_backing);
 }
 
 class FleetLoggedBuildRoutes : public FleetConfiguredBuildRoutes {
@@ -1955,7 +1945,7 @@ TEST_F(FleetLoggedBuildRoutes, PrivatePagesRetainByteIdentityAndNeverWriteContro
   expected["chunkDigest"] = "230b790e2bdfd65752368313bd7506888227bfb76068f8cc30d0db1f0b9b4093";
   respond_with(expected);
   const auto path = "/v1/fleet/build-jobs/" + expected.at("buildId").get<std::string>() + "/logs";
-  const auto before = backing();
+  const auto before = github->created_issues;
   const auto calls_before = publisher.calls.size();
   const auto response = client->Get(path);
   ASSERT_TRUE(response);
@@ -1963,7 +1953,7 @@ TEST_F(FleetLoggedBuildRoutes, PrivatePagesRetainByteIdentityAndNeverWriteContro
   if (response->status == 200) EXPECT_EQ(json::parse(response->body), expected);
   ASSERT_EQ(request_count(), 1);
   EXPECT_EQ(backend->handshakes(), 1);
-  EXPECT_EQ(backing(), before);
+  EXPECT_EQ(github->created_issues, before);
   EXPECT_EQ(publisher.calls.size(), calls_before);
   {
     std::lock_guard lock(backend_mutex);
@@ -1984,7 +1974,7 @@ TEST_F(FleetLoggedBuildRoutes, PrivatePagesRetainByteIdentityAndNeverWriteContro
   const json manifest = {{"reference", "private-logs-1"}, {"digest", std::string(64, '8')}};
   fact["logs"] = manifest;
   ASSERT_EQ(supervisor_post("build-jobs/" + id + "/facts", fact)->status, 200);
-  const auto terminal_before = backing();
+  const auto terminal_before = github->created_issues;
   const auto terminal_calls = publisher.calls.size();
   expected = log_page(admitted);
   expected["after"] = 12;
@@ -1999,7 +1989,7 @@ TEST_F(FleetLoggedBuildRoutes, PrivatePagesRetainByteIdentityAndNeverWriteContro
   const auto complete = client->Get(path + "?stream=stderr&after=12&limit=1");
   ASSERT_EQ(complete->status, 200) << complete->body;
   EXPECT_EQ(json::parse(complete->body), expected);
-  EXPECT_EQ(backing(), terminal_before);
+  EXPECT_EQ(github->created_issues, terminal_before);
   EXPECT_EQ(publisher.calls.size(), terminal_calls);
   expected["manifest"]["digest"] = std::string(64, '9');
   respond_with(expected);
@@ -2013,7 +2003,7 @@ TEST_F(FleetLoggedBuildRoutes, WrongOrOversizedPrivatePagesAreRejectedAfterRealH
   ASSERT_FALSE(HasFatalFailure());
   const auto valid = log_page(admitted);
   const auto path = "/v1/fleet/build-jobs/" + valid.at("buildId").get<std::string>() + "/logs";
-  const auto before = backing();
+  const auto before = github->created_issues;
   const auto calls_before = publisher.calls.size();
   const std::vector<std::pair<std::string, json>> mutations = {
       {"/schema", "other"},
@@ -2049,7 +2039,7 @@ TEST_F(FleetLoggedBuildRoutes, WrongOrOversizedPrivatePagesAreRejectedAfterRealH
     EXPECT_EQ(client->Get(path)->status, 503);
     EXPECT_EQ(request_count(), count + 1);
   }
-  EXPECT_EQ(backing(), before);
+  EXPECT_EQ(github->created_issues, before);
   EXPECT_EQ(publisher.calls.size(), calls_before);
 }
 
@@ -2058,7 +2048,7 @@ TEST_F(FleetLoggedBuildRoutes, BackendStatusRedirectAndDeadlineKeepReadOnlyFailu
   ASSERT_FALSE(HasFatalFailure());
   const auto valid = log_page(admitted);
   const auto path = "/v1/fleet/build-jobs/" + valid.at("buildId").get<std::string>() + "/logs";
-  const auto before = backing();
+  const auto before = github->created_issues;
   const auto calls_before = publisher.calls.size();
   for (const auto& [status, expected] :
        std::vector<std::pair<int, int>>{{409, 409}, {302, 503}, {401, 503}, {500, 503}}) {
@@ -2071,7 +2061,7 @@ TEST_F(FleetLoggedBuildRoutes, BackendStatusRedirectAndDeadlineKeepReadOnlyFailu
   const auto start = std::chrono::steady_clock::now();
   EXPECT_EQ(client->Get(path)->status, 503);
   EXPECT_LT(std::chrono::steady_clock::now() - start, std::chrono::seconds(2));
-  EXPECT_EQ(backing(), before);
+  EXPECT_EQ(github->created_issues, before);
   EXPECT_EQ(publisher.calls.size(), calls_before);
 }
 
@@ -2100,7 +2090,7 @@ TEST_F(FleetLoggedBuildRoutes, ProxyEnvironmentCannotReceivePrivateArtifactReque
   const auto expected = log_page(admitted);
   respond_with(expected);
   const auto path = "/v1/fleet/build-jobs/" + expected.at("buildId").get<std::string>() + "/logs";
-  const auto before = backing();
+  const auto before = github->created_issues;
   const auto calls_before = publisher.calls.size();
   const auto response = client->Get(path);
   ASSERT_TRUE(response);
@@ -2110,7 +2100,7 @@ TEST_F(FleetLoggedBuildRoutes, ProxyEnvironmentCannotReceivePrivateArtifactReque
   proxy.stop();
   EXPECT_EQ(proxy.connections(), 0);
   EXPECT_TRUE(proxy.error().empty()) << proxy.error();
-  EXPECT_EQ(backing(), before);
+  EXPECT_EQ(github->created_issues, before);
   EXPECT_EQ(publisher.calls.size(), calls_before);
 }
 
@@ -2127,9 +2117,9 @@ TEST_P(FleetArtifactTlsRoutes, TrustAndIdentityGateAuthorizationWithoutControlWr
   const auto expected = log_page(admitted);
   respond_with(expected);
   const auto path = "/v1/fleet/build-jobs/" + expected.at("buildId").get<std::string>() + "/logs";
-  const auto before = backing();
+  const auto before = github->created_issues;
   const auto calls_before = publisher.calls.size();
-  const auto fences_before = db->fence_writes;
+  const auto fences_before = github->fence_writes;
   const auto response = client->Get(path);
   ASSERT_TRUE(response);
   ASSERT_GE(backend->connections(), 1);  // Rejection must reach the actual transport.
@@ -2144,8 +2134,8 @@ TEST_P(FleetArtifactTlsRoutes, TrustAndIdentityGateAuthorizationWithoutControlWr
     EXPECT_EQ(requests.front().get_header_value("Authorization"),
               "Bearer private-artifact-fixture");
   }
-  EXPECT_EQ(backing(), before);
-  EXPECT_EQ(db->fence_writes, fences_before);
+  EXPECT_EQ(github->created_issues, before);
+  EXPECT_EQ(github->fence_writes, fences_before);
   EXPECT_EQ(publisher.calls.size(), calls_before);
 }
 
@@ -2229,9 +2219,15 @@ TEST_F(FleetBuildExportRoutes, ExportBuildContract) {
   ASSERT_EQ(claimed->status, 200) << claimed->body;
   const auto granted = json::parse(claimed->body);
   json persisted_grant;
-  for (const auto& [ref, retained_record] : db->records) {
-    const auto& document = retained_record.document;
-    if (retained_record.kind == "build-jobs" && document.at("record").at("id") == id) {
+  for (const auto& [number, issue] : github->created_issues) {
+    if (issue.at("label") != "agamemnon-fleet") continue;
+    const auto body = issue.at("body").get<std::string>();
+    const auto begin = body.find("```json\n");
+    ASSERT_NE(begin, std::string::npos);
+    const auto end = body.find("\n```", begin + 8);
+    ASSERT_NE(end, std::string::npos);
+    const auto document = json::parse(body.substr(begin + 8, end - begin - 8));
+    if (document.at("kind") == "build-jobs" && document.at("record").at("id") == id) {
       ASSERT_TRUE(persisted_grant.is_null());
       persisted_grant = document;
     }
