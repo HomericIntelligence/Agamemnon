@@ -11,6 +11,7 @@
 #include "agamemnon/port_parse.hpp"
 #include "agamemnon/projects.hpp"
 #include "agamemnon/rate_limiter.hpp"
+#include "agamemnon/route_limits.hpp"
 #include "agamemnon/routes.hpp"
 #include "agamemnon/store.hpp"
 #include "agamemnon/version.hpp"
@@ -135,7 +136,6 @@ int main() {
   const int server_threads = env_int("SERVER_THREAD_COUNT", 8);
   const int read_timeout = env_int("SERVER_READ_TIMEOUT_SEC", 10);
   const int write_timeout = env_int("SERVER_WRITE_TIMEOUT_SEC", 10);
-  const int request_limit_mb = env_int("SERVER_REQUEST_SIZE_LIMIT_MB", 4);
 
   // ── Metrics registry ─────────────────────────────────────────────────────
   agamemnon::MetricsRegistry metrics;
@@ -352,10 +352,20 @@ int main() {
   server->new_task_queue = [server_threads]() { return new httplib::ThreadPool(server_threads); };
   server->set_read_timeout(read_timeout);
   server->set_write_timeout(write_timeout);
-  server->set_payload_max_length(static_cast<size_t>(request_limit_mb) * 1024UL * 1024UL);
+
+  // ── Input length limits (#275) ─────────────────────────────────────────────
+  // Built from AGAMEMNON_* env vars (with SERVER_REQUEST_SIZE_LIMIT_MB
+  // back-compat for the body cap). Applied inside register_routes — both the
+  // transport-layer payload cap and the per-field length checks read it, so
+  // there is a single source of truth.
+  const agamemnon::RouteLimits limits = agamemnon::RouteLimits::from_env();
+  std::cout << "[agamemnon] input limits: name=" << limits.max_name_len
+            << " label=" << limits.max_label_len << " description=" << limits.max_description_len
+            << " subject=" << limits.max_subject_len << " program=" << limits.max_program_len
+            << " body_bytes=" << limits.max_body_bytes << "\n";
 
   agamemnon::register_routes(*server, store, nats, rate_limiter, auth, metrics, orchestrator, fleet,
-                             research, issue);
+                             research, issue, limits);
 
   // ── Signal handling ───────────────────────────────────────────────────────
   // Heap-allocated so the signal trampoline's g_shutdown_flag pointer never
