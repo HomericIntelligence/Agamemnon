@@ -84,6 +84,7 @@ target_compile_options(agamemnon_peer_discovery PRIVATE
 # Excludes server_main.cpp so gtest_main does not conflict with main().
 add_library(Agamemnon_core STATIC
   src/routes.cpp
+  src/route_limits.cpp
   src/fleet.cpp
   src/fleet_build.cpp
   src/fleet_build_logs.cpp
