@@ -361,13 +361,17 @@ file (mode `0600` or `0400`, no symlinks, at most 64 KiB):
 ```
 
 The image placeholder is illustrative; use an actual build-observed digest.
-Mutable tags, non-`linux/amd64` platforms, non-Pyxis backends, nonzero GPU
-requests, overlapping gateway budgets, duplicate container destinations, and
-inline secret values in argv are rejected. `environmentFile` is an optional
-private path on the compute host sourced by the batch script; keep credential
-values out of the descriptor, argv, logs, and evidence. The batch script is
-sent to remote `sbatch` on standard input with `--export=NONE`; its body uses
-`exec srun --container-image=<digest>` and never passes `--overlap`.
+A registry reference must include `@sha256:`. For temporary local Pyxis
+staging, `containerImage` may instead be an absolute `.sqsh` path on the
+cluster and must then include the separate 64-hex `containerImageSha256` file
+digest. Supplying that digest for a registry reference is rejected. Mutable
+tags, non-`linux/amd64` platforms, non-Pyxis backends, nonzero GPU requests,
+overlapping gateway budgets, duplicate container destinations, and inline
+secret values in argv are rejected. `environmentFile` is an optional private
+path on the compute host sourced by the batch script; keep credential values
+out of the descriptor, argv, logs, and evidence. The batch script is sent to
+remote `sbatch` on standard input with `--export=NONE`; its body uses
+`exec srun --container-image=<image>` and never passes `--overlap`.
 
 1. Submit the allocation and retain the returned numeric job ID:
 

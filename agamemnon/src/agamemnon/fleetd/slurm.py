@@ -23,6 +23,8 @@ IDENTIFIER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}\Z")
 PARTITION = re.compile(r"[a-z0-9][a-z0-9_.-]{0,63}\Z")
 JOB_ID = re.compile(r"[1-9][0-9]{0,19}\Z")
 IMAGE = re.compile(r"[^\s@]+@sha256:[0-9a-f]{64}\Z")
+STAGED_IMAGE = re.compile(r"/[^\s,@\x00-\x1f\x7f]{1,1023}\Z")
+IMAGE_SHA256 = re.compile(r"[0-9a-f]{64}\Z")
 MOUNT = re.compile(r"(/[^\s,:]+):(/[^\s,:]+)(?::(?:ro|rw))?\Z")
 ABSOLUTE_PATH = re.compile(r"/[^\s,\x00-\x1f\x7f]{0,1023}\Z")
 SAFE_ARGUMENT = re.compile(r"[^\x00\r\n]{1,1024}\Z")
@@ -93,6 +95,7 @@ class SlurmAllocationSpec:
     platform: str = "linux/amd64"
     transport: str = "ssh-attach"
     container_plugin: str = "pyxis"
+    container_image_sha256: str | None = None
     container_mounts: tuple[str, ...] = ()
     container_workdir: str | None = None
     environment_file: str | None = None
@@ -121,6 +124,7 @@ class SlurmAllocationSpec:
             "gatewayCpus",
             "gatewayMemoryMib",
             "containerImage",
+            "containerImageSha256",
             "containerMounts",
             "containerWorkdir",
             "workerArgv",
@@ -163,7 +167,19 @@ class SlurmAllocationSpec:
         gateway_memory_mib = _integer(document.get("gatewayMemoryMib", 1024), 1, 1024 * 1024)
         require(gateway_cpus < cpus and gateway_memory_mib < memory_mib, "invalid_slurm_budget")
         image = _text(document["containerImage"], 256)
-        require(IMAGE.fullmatch(image) is not None, "invalid_slurm_image")
+        container_image_sha256 = None
+        if IMAGE.fullmatch(image) is not None:
+            require("containerImageSha256" not in document, "invalid_slurm_image")
+        elif STAGED_IMAGE.fullmatch(image) is not None:
+            staged_sha256 = document.get("containerImageSha256")
+            require(
+                isinstance(staged_sha256, str)
+                and IMAGE_SHA256.fullmatch(staged_sha256) is not None,
+                "invalid_slurm_image",
+            )
+            container_image_sha256 = staged_sha256
+        else:
+            raise BridgeError("invalid_slurm_image")
         platform = document.get("platform", "linux/amd64")
         require(platform == "linux/amd64", "invalid_slurm_platform")
         require(document.get("transport", "ssh-attach") == "ssh-attach", "invalid_slurm_transport")
@@ -208,6 +224,7 @@ class SlurmAllocationSpec:
             memory_mib=memory_mib,
             wall_minutes=wall_minutes,
             container_image=image,
+            container_image_sha256=container_image_sha256,
             worker_argv=worker_argv,
             gateway_argv=gateway_argv,
             log_path=log_path,

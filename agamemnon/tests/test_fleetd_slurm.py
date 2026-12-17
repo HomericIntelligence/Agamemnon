@@ -15,6 +15,8 @@ from agamemnon.fleetd import slurm
 from agamemnon.fleetd.common import BridgeError
 
 IMAGE = "ghcr.io/homericintelligence/fleet-worker@sha256:" + "a" * 64
+STAGED_IMAGE = "/lustrefs/users/micah.villmow/containers/fleet-worker-amd64-92152c164.sqsh"
+STAGED_SHA256 = "b" * 64
 
 
 def spec_document(**changes: Any) -> dict[str, Any]:
@@ -120,6 +122,20 @@ def test_spec_projects_and_renders_bounded_sbatch_and_pyxis_launch() -> None:
     assert "secret" not in script.lower()
 
 
+def test_spec_accepts_staged_local_image_with_file_sha256() -> None:
+    spec = slurm.SlurmAllocationSpec.from_document(
+        spec_document(containerImage=STAGED_IMAGE, containerImageSha256=STAGED_SHA256)
+    )
+    assert spec.container_image == STAGED_IMAGE
+    assert spec.container_image_sha256 == STAGED_SHA256
+    script = spec.worker_script()
+    assert f"--container-image={STAGED_IMAGE}" in script
+    assert "--overlap" not in script
+    argv = slurm.SlurmLauncher(spec).gateway_argv("12345")
+    assert f"--container-image={STAGED_IMAGE}" in argv
+    assert "--overlap" not in argv
+
+
 def test_spec_quotes_worker_arguments_without_shell_expansion() -> None:
     spec = slurm.SlurmAllocationSpec.from_document(
         spec_document(workerArgv=["worker", "--label", "a b; $(touch /tmp/nope)"])
@@ -142,6 +158,20 @@ def test_spec_quotes_worker_arguments_without_shell_expansion() -> None:
         ({"partition": "Main"}, "invalid_slurm_partition"),
         ({"containerImage": "ghcr.io/example/worker:latest"}, "invalid_slurm_image"),
         ({"containerImage": "ghcr.io/example/worker@sha256:short"}, "invalid_slurm_image"),
+        ({"containerImage": STAGED_IMAGE}, "invalid_slurm_image"),
+        (
+            {"containerImage": STAGED_IMAGE, "containerImageSha256": "short"},
+            "invalid_slurm_image",
+        ),
+        (
+            {"containerImage": STAGED_IMAGE, "containerImageSha256": STAGED_SHA256.upper()},
+            "invalid_slurm_image",
+        ),
+        (
+            {"containerImage": "relative/worker.sqsh", "containerImageSha256": STAGED_SHA256},
+            "invalid_slurm_image",
+        ),
+        ({"containerImageSha256": STAGED_SHA256}, "invalid_slurm_image"),
         ({"platform": "darwin/arm64"}, "invalid_slurm_platform"),
         ({"transport": "nats"}, "invalid_slurm_transport"),
         ({"containerPlugin": "none"}, "invalid_slurm_container_plugin"),
