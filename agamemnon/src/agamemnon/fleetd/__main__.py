@@ -17,6 +17,21 @@ from . import (
     UnixWorker,
 )
 from .observations import ObservationSink
+from .slurm import SlurmLauncher, load_spec
+
+
+def resolve_gateway_argv(args: argparse.Namespace) -> list[str]:
+    """Select either trusted explicit gateway argv or an SSH+srun Slurm attachment."""
+    explicit = args.gateway[1:] if args.gateway[:1] == ["--"] else args.gateway
+    if args.slurm_spec is not None:
+        if explicit:
+            raise BridgeError("gateway_argv_conflict")
+        if not args.slurm_job_id:
+            raise BridgeError("slurm_job_required")
+        return SlurmLauncher(load_spec(args.slurm_spec)).gateway_argv(args.slurm_job_id)
+    if args.slurm_job_id is not None:
+        raise BridgeError("slurm_spec_required")
+    return list(explicit)
 
 
 def main() -> int:
@@ -44,6 +59,15 @@ def main() -> int:
         type=int,
         help="Dedicated inherited private pipe write FD; observation output defaults off",
     )
+    parser.add_argument(
+        "--slurm-spec",
+        type=Path,
+        help="Private Slurm/Pyxis allocation descriptor for SSH+srun gateway attachment",
+    )
+    parser.add_argument(
+        "--slurm-job-id",
+        help="Existing Slurm allocation job ID used with --slurm-spec",
+    )
     parser.add_argument("gateway", nargs=argparse.REMAINDER, help="Trusted gateway argv after --")
     args = parser.parse_args()
     gateway = None
@@ -56,7 +80,7 @@ def main() -> int:
             observations = ObservationSink(args.observations_fd)
             # The CLI takes ownership; the library sink itself only owns its duplicate.
             os.close(args.observations_fd)
-        argv = args.gateway[1:] if args.gateway[:1] == ["--"] else args.gateway
+        argv = resolve_gateway_argv(args)
         authority = DurableClient(args.agamemnon_url, token=os.environ.get("AGAMEMNON_API_KEY"))
         spool = PrivateSpool(args.spool_dir)
         journal = DeliveryJournal(args.journal_dir)
