@@ -14,7 +14,12 @@ The service reads `GITHUB_TOKEN`, `GITHUB_REPO` (default
 `HomericIntelligence/Agamemnon`), `AGAMEMNON_API_KEY`, `NATS_URL`, and `PORT`.
 Clients use `Authorization: Bearer <key>` or `X-API-Key`.
 `AGAMEMNON_BIND_ADDRESS` optionally selects the listen address; use `127.0.0.1`
-for private local canaries. Its deployment default remains `0.0.0.0`.
+for private local canaries. For TLS brokers, set `NATS_URL=tls://host:port` and
+provide `AGAMEMNON_NATS_TLS_CA_PATH`, `AGAMEMNON_NATS_TLS_CERT_PATH`,
+`AGAMEMNON_NATS_TLS_KEY_PATH` for mutual TLS, or `AGAMEMNON_NATS_CREDS_FILE`
+(alias `AGAMEMNON_NATS_CREDS`) for a NATS credentials file. Certificate and key
+files must both be supplied together; configuration errors fail the connection
+before any reconnect attempt. Its deployment default remains `0.0.0.0`.
 An explicit `NATS_URL` is the sole connection endpoint; the NATS client never
 tries a default broker before that configured endpoint.
 

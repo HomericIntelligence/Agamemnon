@@ -201,9 +201,11 @@ fixtures do not qualify remote transport or production scheduling.
 
 Run the bridge where its private spool and worker socket are accessible. Remote
 SSH/Slurm staging, credential provisioning, and compute-node reachability remain
-deployment responsibilities. The bridge does not submit a Slurm job or open a
-worker listener. Its gateway argv comes from the trusted operator, never from a
-work item.
+deployment responsibilities. The bridge delivery loop does not submit a Slurm
+job or open a worker listener. Its gateway argv comes from the trusted operator,
+never from a work item. The companion `agamemnon.fleetd.slurm` helper constructs
+an operator-configured sbatch submission and an explicit SSH+srun gateway
+attachment for an existing allocation.
 
 ```sh
 python -m agamemnon.fleetd \
@@ -321,6 +323,117 @@ sequence can produce a visible gap; a lost final tail may have no later sequence
 to expose it. `historyComplete` therefore always remains false. Shutdown can
 leave a truncated final JSON line, which the reader must mark uncertain rather
 than combine with a future attachment's output.
+
+## Slurm/Pyxis launch and gateway attachment
+
+`agamemnon.fleetd.slurm` is an operator tool for one fixed allocation. It does
+not discover pools, choose tasks, resolve credentials, or imply admission. Put
+the closed `hi/fleet/slurm-allocation/v1` descriptor in an owner-only regular
+file (mode `0600` or `0400`, no symlinks, at most 64 KiB):
+
+```json
+{
+  "schema": "hi/fleet/slurm-allocation/v1",
+  "sshHost": "m1-1",
+  "partition": "main",
+  "jobName": "fleet-m1-agents-01",
+  "workerId": "m1-agents-01",
+  "poolId": "m1-agents",
+  "generation": 1,
+  "platform": "linux/amd64",
+  "transport": "ssh-attach",
+  "containerPlugin": "pyxis",
+  "cpus": 72,
+  "memoryMib": 294912,
+  "wallMinutes": 480,
+  "gatewayCpus": 1,
+  "gatewayMemoryMib": 1024,
+  "containerImage": "ghcr.io/homericintelligence/fleet-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "containerMounts": ["/shared/fleet:/fleet:ro", "/shared/work:/fleet/work:rw"],
+  "containerWorkdir": "/fleet/workspaces/agent-1",
+  "workerArgv": ["/opt/fleet/bin/hephaestus-fleet-worker", "serve"],
+  "gatewayArgv": ["keystone-fleet-gateway", "--worker-id", "m1-agents-01"],
+  "environmentFile": "/fleet/private/worker.env",
+  "logPath": "/shared/fleet/logs/m1-agents-01-%j.log",
+  "account": "llm360",
+  "qos": "cpuonly",
+  "clearSlurmConf": true,
+  "connectTimeout": 15
+}
+```
+
+The image placeholder is illustrative; use an actual build-observed digest.
+A registry reference must include `@sha256:`. For temporary local Pyxis
+staging, `containerImage` may instead be an absolute `.sqsh` path on the
+cluster and must then include the separate 64-hex `containerImageSha256` file
+digest. Supplying that digest for a registry reference is rejected. Mutable
+tags, non-`linux/amd64` platforms, non-Pyxis backends, nonzero GPU requests,
+overlapping gateway budgets, duplicate container destinations, and inline
+secret values in argv are rejected. `environmentFile` is an optional private
+path on the compute host sourced by the batch script; keep credential values
+out of the descriptor, argv, logs, and evidence. Optional `qos` adds
+`--qos=<value>` to `sbatch` for clusters that require an explicit QoS. Optional
+`clearSlurmConf` (boolean, default false) adds `unset SLURM_CONF` before `srun`
+in the batch body for clusters whose cached Slurm configuration omits the Pyxis
+plugstack. The batch script is sent to remote `sbatch` on standard input with
+`--export=NONE`; its body uses `exec srun --container-image=<image>` and never
+passes `--overlap`.
+
+1. Submit the allocation and retain the returned numeric job ID:
+
+   ```sh
+   PYTHONPATH=agamemnon/src python -m agamemnon.fleetd.slurm \
+     --spec /private/fleet/m1-agents-01.json submit
+   ```
+
+2. Inspect the scheduler state and wait for the allocation to reach `RUNNING`.
+   Worker/socket readiness is a separate check; controller registration must
+   retain the non-empty job ID returned by the scheduler:
+
+   ```sh
+   PYTHONPATH=agamemnon/src python -m agamemnon.fleetd.slurm \
+     --spec /private/fleet/m1-agents-01.json inspect --job-id 12345
+   ```
+
+3. Attach the existing bridge through a resource-accounted gateway step. Pass
+   `--slurm-spec` and `--slurm-job-id` instead of a local `-- gateway argv`:
+
+   ```sh
+   python -m agamemnon.fleetd \
+     --worker-id m1-agents-01 --generation 1 \
+     --spool-dir /private/fleet/spool \
+     --journal-dir /private/fleet/attachment \
+     --worker-state-dir /private/fleet/worker \
+     --agamemnon-url https://agamemnon.example \
+     --slurm-spec /private/fleet/m1-agents-01.json \
+     --slurm-job-id 12345
+   ```
+
+   The attachment argv is `ssh -T ... <host> srun --jobid=12345 ...` with
+   explicit `--cpus-per-task` and `--mem` from `gatewayCpus`/`gatewayMemoryMib`,
+   the same pinned Pyxis image and mounts, and `--quiet` so the gateway JSONL
+   stream is the stdio protocol. It does not use `--overlap`. Reject a
+   conflicting explicit gateway argv or a missing/extra job ID.
+
+4. Cancel only the named allocation, then inspect until a terminal state is
+   reported:
+
+   ```sh
+   PYTHONPATH=agamemnon/src python -m agamemnon.fleetd.slurm \
+     --spec /private/fleet/m1-agents-01.json cancel --job-id 12345
+   ```
+
+   Cancellation is a request. Retain worker journals, receipts, and any
+   uncertain execution facts for reconciliation; this helper does not perform
+   Slurm requeue recovery, generation replacement, or allocation lifecycle
+   reconciliation.
+
+Unit tests cover closed descriptor validation, owner-only file handling, shell
+quoting, fixed error codes, sbatch script rendering, job parsing, cancellation,
+and SSH+srun argument construction. They do not establish login-node or
+compute-node reachability, Pyxis/Enroot enforcement, cgroup limits, credentials,
+NATS connectivity, or a live worker canary on M1/M2. Those remain separate
+deployment qualification gates.
 
 ## Verification and limits
 
