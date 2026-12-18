@@ -87,7 +87,7 @@ MetricsRegistry::MetricsRegistry()
   process_start_time_seconds_.Add({}).Set(ts);
 
   // Build info gauge — labels carry the metadata, value is always 1.
-  build_info_.Add({{"service", "agamemnon"}, {"version", "0.1.0"}}).Set(1.0);
+  build_info_.Add({{"service", "agamemnon"}, {"version", "0.2.0"}}).Set(1.0);
 
   // Pre-create the NATS connectivity gauge at 0 (disconnected until connect() is called).
   nats_connected_.Add({}).Set(0.0);
