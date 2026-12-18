@@ -281,7 +281,7 @@ wheels = [
 
 [[package]]
 name = "homericintelligence-agamemnon"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "." }
 dependencies = [
     { name = "anyio" },
@@ -363,7 +363,7 @@ lint = [
 
 [[package]]
 name = "homericintelligence-agamemnon-orchestration"
-version = "0.1.0"
+version = "0.2.0"
 source = { editable = "../../agamemnon" }
 dependencies = [
     { name = "nats-py" },
