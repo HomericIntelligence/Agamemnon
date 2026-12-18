@@ -2,7 +2,7 @@ openapi: "3.1.0"
 
 info:
   title: Agamemnon API
-  version: "0.1.0"
+  version: "0.2.0"
   description: |
     REST API for Agamemnon — the planning, coordination, and agentic orchestration
     service for the HomericIntelligence distributed agent mesh.
