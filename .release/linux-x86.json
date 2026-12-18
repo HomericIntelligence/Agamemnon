@@ -1,0 +1,70 @@
+{
+  "schema_version": 1,
+  "repository": "HomericIntelligence/Agamemnon",
+  "description": "Agamemnon Python client/orchestration distributions and linux/amd64 service image",
+  "version": {
+    "tag_pattern": "^v[0-9]+\\.[0-9]+\\.[0-9]+$",
+    "sources": [
+      {
+        "type": "regex",
+        "path": "CMakeLists.txt",
+        "pattern": "(?s)project\\(\\s*Agamemnon\\s+VERSION\\s+([0-9]+\\.[0-9]+\\.[0-9]+)"
+      },
+      {
+        "type": "toml",
+        "path": "clients/python/pyproject.toml",
+        "key": "project.version"
+      },
+      {
+        "type": "toml",
+        "path": "agamemnon/pyproject.toml",
+        "key": "project.version"
+      }
+    ]
+  },
+  "notes": {
+    "mode": "changelog",
+    "path": "CHANGELOG.md"
+  },
+  "components": [
+    {
+      "name": "python-packages",
+      "profile": "python",
+      "runner": "ubuntu-24.04",
+      "timeout_minutes": 25,
+      "python_version": "3.13",
+      "tools": [
+        "uv"
+      ],
+      "build": "mkdir -p dist && (cd clients/python && uv build --out-dir \"$GITHUB_WORKSPACE/dist\") && (cd agamemnon && uv build --out-dir \"$GITHUB_WORKSPACE/dist\")",
+      "smoke": "set -euo pipefail; python3 -m venv /tmp/agamemnon-release-smoke; /tmp/agamemnon-release-smoke/bin/pip install --quiet --upgrade pip; /tmp/agamemnon-release-smoke/bin/pip install --quiet dist/*.whl; /tmp/agamemnon-release-smoke/bin/python -c \"import agamemnon_client, agamemnon, agamemnon.fleetd; print('Agamemnon Python packages import OK')\"; /tmp/agamemnon-release-smoke/bin/agamemnon-fleetd --help >/dev/null",
+      "artifacts": [
+        "dist/*.whl",
+        "dist/*.tar.gz"
+      ],
+      "sbom": true,
+      "sbom_path": "agamemnon",
+      "publish": [
+        "github",
+        "pypi"
+      ]
+    },
+    {
+      "name": "container-image",
+      "profile": "oci",
+      "runner": "ubuntu-24.04",
+      "timeout_minutes": 60,
+      "image": "ghcr.io/homericintelligence/agamemnon",
+      "dockerfile": "Dockerfile",
+      "context": ".",
+      "smoke": "set -euo pipefail; test \"$(docker image inspect --format '{{.Os}}/{{.Architecture}}' \"$RELEASE_IMAGE\")\" = linux/amd64; docker run --rm --entrypoint /bin/sh \"$RELEASE_IMAGE\" -c 'test -x /usr/local/bin/Agamemnon_server && test -x /usr/local/bin/Agamemnon_healthcheck'",
+      "sbom": true,
+      "moving_tags": [
+        "latest"
+      ],
+      "publish": [
+        "github"
+      ]
+    }
+  ]
+}
