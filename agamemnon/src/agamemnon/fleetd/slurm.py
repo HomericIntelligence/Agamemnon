@@ -13,7 +13,7 @@ import subprocess
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 from .common import BridgeError, Json, decode, require
 
@@ -39,17 +39,17 @@ def _text(value: Any, limit: int = 1024) -> str:
         isinstance(value, str) and 0 < len(value) <= limit and "\x00" not in value,
         "invalid_slurm_spec",
     )
-    return value
+    return cast(str, value)
 
 
 def _identifier(value: Any, code: str = "invalid_slurm_spec") -> str:
     require(isinstance(value, str) and IDENTIFIER.fullmatch(value) is not None, code)
-    return value
+    return cast(str, value)
 
 
 def _absolute(value: Any, code: str = "invalid_slurm_path") -> str:
     require(isinstance(value, str) and ABSOLUTE_PATH.fullmatch(value) is not None, code)
-    return value
+    return cast(str, value)
 
 
 def _argv(value: Any) -> tuple[str, ...]:
@@ -67,12 +67,12 @@ def _integer(value: Any, minimum: int, maximum: int) -> int:
         isinstance(value, int) and not isinstance(value, bool) and minimum <= value <= maximum,
         "invalid_slurm_spec",
     )
-    return value
+    return cast(int, value)
 
 
 def _job_id(value: Any) -> str:
     require(isinstance(value, str) and JOB_ID.fullmatch(value) is not None, "invalid_slurm_job_id")
-    return value
+    return cast(str, value)
 
 
 @dataclass(frozen=True)

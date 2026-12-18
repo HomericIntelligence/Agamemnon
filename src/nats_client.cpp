@@ -64,8 +64,8 @@ static natsStatus configure_transport(natsOptions* options, const std::string& u
   const std::string key = env_text("AGAMEMNON_NATS_TLS_KEY_PATH");
   std::string creds = env_text("AGAMEMNON_NATS_CREDS_FILE");
   if (creds.empty()) creds = env_text("AGAMEMNON_NATS_CREDS");
-  const bool secure = url.starts_with("tls://") || !ca.empty() || !cert.empty() || !key.empty() ||
-                      !creds.empty();
+  const bool secure =
+      url.starts_with("tls://") || !ca.empty() || !cert.empty() || !key.empty() || !creds.empty();
   if ((!cert.empty() && key.empty()) || (cert.empty() && !key.empty())) {
     return NATS_INVALID_ARG;
   }
