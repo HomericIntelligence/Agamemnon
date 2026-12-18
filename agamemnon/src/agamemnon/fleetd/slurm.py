@@ -102,6 +102,8 @@ class SlurmAllocationSpec:
     gateway_cpus: int = 1
     gateway_memory_mib: int = 1024
     account: str | None = None
+    qos: str | None = None
+    clear_slurm_conf: bool = False
     connect_timeout: int = 15
 
     @classmethod
@@ -132,6 +134,8 @@ class SlurmAllocationSpec:
             "environmentFile",
             "logPath",
             "account",
+            "qos",
+            "clearSlurmConf",
             "connectTimeout",
         }
         require(set(document) <= allowed, "invalid_slurm_spec")
@@ -212,6 +216,12 @@ class SlurmAllocationSpec:
         if "account" in document:
             account = _text(document["account"], 64)
             require(IDENTIFIER.fullmatch(account) is not None, "invalid_slurm_account")
+        qos = None
+        if "qos" in document:
+            qos = _text(document["qos"], 64)
+            require(IDENTIFIER.fullmatch(qos) is not None, "invalid_slurm_qos")
+        clear_slurm_conf = document.get("clearSlurmConf", False)
+        require(type(clear_slurm_conf) is bool, "invalid_slurm_spec")
         connect_timeout = _integer(document.get("connectTimeout", 15), 1, 120)
         return cls(
             ssh_host=ssh_host,
@@ -235,6 +245,8 @@ class SlurmAllocationSpec:
             gateway_cpus=gateway_cpus,
             gateway_memory_mib=gateway_memory_mib,
             account=account,
+            qos=qos,
+            clear_slurm_conf=clear_slurm_conf,
             connect_timeout=connect_timeout,
         )
 
@@ -276,6 +288,8 @@ class SlurmAllocationSpec:
         ]
         if self.account is not None:
             command.append(f"--account={self.account}")
+        if self.qos is not None:
+            command.append(f"--qos={self.qos}")
         return command
 
     def worker_script(self) -> str:
@@ -293,6 +307,8 @@ class SlurmAllocationSpec:
                     "set +a",
                 ]
             )
+        if self.clear_slurm_conf:
+            lines.append("unset SLURM_CONF")
         srun = [
             "srun",
             "--nodes=1",

@@ -65,6 +65,8 @@ def spec_document(**changes: Any) -> dict[str, Any]:
         "environmentFile": "/fleet/private/worker.env",
         "logPath": "/shared/fleet/logs/m1-agents-01-%j.log",
         "account": "llm360",
+        "qos": "cpuonly",
+        "clearSlurmConf": True,
         "connectTimeout": 20,
     }
     document.update(changes)
@@ -106,10 +108,12 @@ def test_spec_projects_and_renders_bounded_sbatch_and_pyxis_launch() -> None:
     assert "--mem=294912M" in command
     assert "--time=480" in command
     assert "--account=llm360" in command
+    assert "--qos=cpuonly" in command
     assert "--output=/shared/fleet/logs/m1-agents-01-%j.log" in command
     script = spec.worker_script()
     assert script.startswith("#!/bin/bash\nset -euo pipefail\numask 077\n")
     assert "source /fleet/private/worker.env" in script
+    assert "\nunset SLURM_CONF\n" in script
     assert (
         "exec srun --nodes=1 --ntasks=1 --cpus-per-task=72 --mem=294912M --gres=gpu:0 "
         f"--container-image={IMAGE} "
@@ -191,6 +195,9 @@ def test_spec_quotes_worker_arguments_without_shell_expansion() -> None:
         ({"workerArgv": ["worker\nsecond"]}, "invalid_slurm_argv"),
         ({"gatewayArgv": ["gateway", None]}, "invalid_slurm_argv"),
         ({"account": "bad account"}, "invalid_slurm_account"),
+        ({"qos": "bad qos"}, "invalid_slurm_qos"),
+        ({"qos": ""}, "invalid_slurm_spec"),
+        ({"clearSlurmConf": "yes"}, "invalid_slurm_spec"),
     ],
 )
 def test_spec_rejects_unsafe_or_mutable_configuration(changes: dict[str, Any], code: str) -> None:

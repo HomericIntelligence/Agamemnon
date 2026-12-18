@@ -356,6 +356,8 @@ file (mode `0600` or `0400`, no symlinks, at most 64 KiB):
   "environmentFile": "/fleet/private/worker.env",
   "logPath": "/shared/fleet/logs/m1-agents-01-%j.log",
   "account": "llm360",
+  "qos": "cpuonly",
+  "clearSlurmConf": true,
   "connectTimeout": 15
 }
 ```
@@ -369,9 +371,13 @@ tags, non-`linux/amd64` platforms, non-Pyxis backends, nonzero GPU requests,
 overlapping gateway budgets, duplicate container destinations, and inline
 secret values in argv are rejected. `environmentFile` is an optional private
 path on the compute host sourced by the batch script; keep credential values
-out of the descriptor, argv, logs, and evidence. The batch script is sent to
-remote `sbatch` on standard input with `--export=NONE`; its body uses
-`exec srun --container-image=<image>` and never passes `--overlap`.
+out of the descriptor, argv, logs, and evidence. Optional `qos` adds
+`--qos=<value>` to `sbatch` for clusters that require an explicit QoS. Optional
+`clearSlurmConf` (boolean, default false) adds `unset SLURM_CONF` before `srun`
+in the batch body for clusters whose cached Slurm configuration omits the Pyxis
+plugstack. The batch script is sent to remote `sbatch` on standard input with
+`--export=NONE`; its body uses `exec srun --container-image=<image>` and never
+passes `--overlap`.
 
 1. Submit the allocation and retain the returned numeric job ID:
 
