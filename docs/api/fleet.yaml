@@ -1,7 +1,7 @@
 openapi: 3.1.0
 info:
   title: Agamemnon Fleet control API
-  version: 0.1.0
+  version: 0.2.0
   description: >-
     Shared Fleet schemas referenced by openapi.yaml. Command receipt completion
     is distinct from observed activity and canonical issue completion.

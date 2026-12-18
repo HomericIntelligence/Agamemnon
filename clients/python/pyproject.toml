@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "HomericIntelligence-Agamemnon"
-version = "0.1.0"
+version = "0.2.0"
 description = "Async Python client for the Agamemnon REST API"
 readme = "README.md"
 license = { text = "MIT" }

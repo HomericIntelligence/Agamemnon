@@ -4,7 +4,7 @@ from conan.tools.cmake import CMakeToolchain, CMakeDeps
 
 class AgamemnonConan(ConanFile):
     name = "agamemnon"
-    version = "0.1.0"
+    version = "0.2.0"
     settings = "os", "compiler", "build_type", "arch"
 
     def requirements(self):
