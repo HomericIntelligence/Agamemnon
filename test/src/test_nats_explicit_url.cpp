@@ -75,4 +75,33 @@ TEST_F(NatsExplicitUrlTest, InvalidExplicitEndpointConfigurationCannotAttemptCon
   EXPECT_EQ(trace.calls, (std::vector<std::string>{"configure"}));
   EXPECT_EQ(trace.connected_options, nullptr);
 }
+
+TEST_F(NatsExplicitUrlTest, IncompleteTlsEnvironmentFailsBeforeConnect) {
+  ASSERT_EQ(setenv("AGAMEMNON_NATS_TLS_CERT_PATH", "/tmp/client.pem", 1), 0);
+  unsetenv("AGAMEMNON_NATS_TLS_KEY_PATH");
+  NatsClient client("tls://127.0.0.1:55433");
+  EXPECT_FALSE(client.connect());
+  EXPECT_EQ(trace.calls, (std::vector<std::string>{"configure"}));
+  unsetenv("AGAMEMNON_NATS_TLS_CERT_PATH");
+}
+
+TEST_F(NatsExplicitUrlTest, TlsUrlConfiguresSecureTransportWithoutRequiringFiles) {
+  unsetenv("AGAMEMNON_NATS_TLS_CA_PATH");
+  unsetenv("AGAMEMNON_NATS_TLS_CERT_PATH");
+  unsetenv("AGAMEMNON_NATS_TLS_KEY_PATH");
+  unsetenv("AGAMEMNON_NATS_CREDS_FILE");
+  unsetenv("AGAMEMNON_NATS_CREDS");
+  NatsClient client("tls://127.0.0.1:55433");
+  EXPECT_FALSE(client.connect());
+  EXPECT_EQ(trace.calls, (std::vector<std::string>{"configure", "connect"}));
+  EXPECT_EQ(trace.servers_at_connect, (std::vector<std::string>{"tls://127.0.0.1:55433"}));
+}
+
+TEST_F(NatsExplicitUrlTest, MissingTlsCaFileFailsBeforeConnect) {
+  ASSERT_EQ(setenv("AGAMEMNON_NATS_TLS_CA_PATH", "/nonexistent/fleet-ca.pem", 1), 0);
+  NatsClient client("tls://127.0.0.1:55433");
+  EXPECT_FALSE(client.connect());
+  EXPECT_EQ(trace.calls, (std::vector<std::string>{"configure"}));
+  unsetenv("AGAMEMNON_NATS_TLS_CA_PATH");
+}
 }  // namespace agamemnon::test

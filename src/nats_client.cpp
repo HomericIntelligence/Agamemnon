@@ -53,6 +53,36 @@ bool duplicate_matches_original(jsCtx* js, const std::string& stream, uint64_t s
   return matches;
 }
 
+static std::string env_text(const char* name) {
+  const char* value = std::getenv(name);
+  return value == nullptr ? std::string{} : std::string{value};
+}
+
+static natsStatus configure_transport(natsOptions* options, const std::string& url) {
+  const std::string ca = env_text("AGAMEMNON_NATS_TLS_CA_PATH");
+  const std::string cert = env_text("AGAMEMNON_NATS_TLS_CERT_PATH");
+  const std::string key = env_text("AGAMEMNON_NATS_TLS_KEY_PATH");
+  std::string creds = env_text("AGAMEMNON_NATS_CREDS_FILE");
+  if (creds.empty()) creds = env_text("AGAMEMNON_NATS_CREDS");
+  const bool secure = url.starts_with("tls://") || !ca.empty() || !cert.empty() || !key.empty() ||
+                      !creds.empty();
+  if ((!cert.empty() && key.empty()) || (cert.empty() && !key.empty())) {
+    return NATS_INVALID_ARG;
+  }
+  natsStatus status = NATS_OK;
+  if (secure) status = natsOptions_SetSecure(options, true);
+  if (status == NATS_OK && !ca.empty()) {
+    status = natsOptions_LoadCATrustedCertificates(options, ca.c_str());
+  }
+  if (status == NATS_OK && !creds.empty()) {
+    status = natsOptions_SetUserCredentialsFromFiles(options, creds.c_str(), nullptr);
+  }
+  if (status == NATS_OK && !cert.empty()) {
+    status = natsOptions_LoadCertificatesChain(options, cert.c_str(), key.c_str());
+  }
+  return status;
+}
+
 // Infra-class errors that warrant a retry (transient broker unavailability).
 // Protocol rejections (e.g. NATS_NOT_PERMITTED) should not be retried.
 static bool is_infra_error(natsStatus s) noexcept {
@@ -99,6 +129,7 @@ bool NatsClient::connect() {
   natsStatus s = natsOptions_Create(&opts);
   const char* endpoint = url_.c_str();
   if (s == NATS_OK) s = natsOptions_SetServers(opts, &endpoint, 1);
+  if (s == NATS_OK) s = configure_transport(opts, url_);
   // Allow nats.c internal reconnect attempts before we declare failure.
   if (s == NATS_OK) s = natsOptions_SetMaxReconnect(opts, 5);
   if (s == NATS_OK) s = natsOptions_SetReconnectWait(opts, 500);
