@@ -2,7 +2,7 @@ openapi: "3.1.0"
 
 info:
   title: Agamemnon API
-  version: "0.1.0"
+  version: "0.2.0"
   description: |
     REST API for Agamemnon — the planning, coordination, and agentic orchestration
     service for the HomericIntelligence distributed agent mesh.
@@ -945,7 +945,7 @@ paths:
               schema:
                 $ref: "#/components/schemas/Version"
               example:
-                version: "0.1.0"
+                version: "0.2.0"
                 name: Agamemnon
 
   # ── Agents ────────────────────────────────────────────────────────────────────
@@ -1850,7 +1850,7 @@ components:
       properties:
         version:
           type: string
-          example: "0.1.0"
+          example: "0.2.0"
         name:
           type: string
           example: Agamemnon

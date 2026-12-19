@@ -30,7 +30,7 @@ TEST_F(RoutesHappyPathTest, Version) {
   ASSERT_TRUE(res);
   EXPECT_EQ(res->status, 200);
   auto body = json::parse(res->body);
-  EXPECT_EQ(body["version"], "0.1.0");
+  EXPECT_EQ(body["version"], "0.2.0");
   EXPECT_EQ(body["name"], "Agamemnon");
 }
 
