@@ -119,11 +119,32 @@ def test_spec_projects_and_renders_bounded_sbatch_and_pyxis_launch() -> None:
         f"--container-image={IMAGE} "
         "--container-mounts=/shared/fleet:/fleet:ro,/shared/work:/fleet/work:rw "
         "--container-workdir=/fleet/workspaces/agent-1 "
+        "unshare --pid --fork --mount-proc "
         "/opt/fleet/bin/hephaestus-fleet-worker serve --state-dir /fleet/state "
         "--worker-id m1-agents-01"
     ) in script
     assert "--overlap" not in script
     assert "secret" not in script.lower()
+
+
+def test_worker_script_fails_closed_without_node_pyxis_and_uses_private_pid_namespace() -> None:
+    script = slurm.SlurmAllocationSpec.from_document(spec_document()).worker_script()
+    check = "srun --help 2>&1 | grep -Fq -- '--container-image'"
+    assert check in script
+    assert script.index("unset SLURM_CONF") < script.index(check) < script.index("exec srun ")
+    assert "Pyxis container plugin unavailable on this node" in script
+    assert "\nfi\n" in script
+    assert "unshare --pid --fork --mount-proc" in script
+
+
+def test_spec_accepts_bounded_node_list_and_rejects_invalid_entries() -> None:
+    spec = slurm.SlurmAllocationSpec.from_document(
+        spec_document(nodeList=["fs-mbz-cpu-001", "fs-mbz-cpu-003"])
+    )
+    assert "--nodelist=fs-mbz-cpu-001,fs-mbz-cpu-003" in spec.sbatch_command()
+    for value in ("fs-mbz-cpu-001", ["bad node"], ["node1", "node1"], ["node1"] * 65, [1]):
+        with pytest.raises(BridgeError, match="invalid_slurm_node"):
+            slurm.SlurmAllocationSpec.from_document(spec_document(nodeList=value))
 
 
 def test_spec_accepts_staged_local_image_with_file_sha256() -> None:

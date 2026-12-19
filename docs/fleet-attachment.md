@@ -375,7 +375,14 @@ out of the descriptor, argv, logs, and evidence. Optional `qos` adds
 `--qos=<value>` to `sbatch` for clusters that require an explicit QoS. Optional
 `clearSlurmConf` (boolean, default false) adds `unset SLURM_CONF` before `srun`
 in the batch body for clusters whose cached Slurm configuration omits the Pyxis
-plugstack. The batch script is sent to remote `sbatch` on standard input with
+plugstack. Optional `nodeList` (up to 64 exact node names) adds `--nodelist=` to
+`sbatch` when a heterogeneous partition contains nodes without the required
+Pyxis plugin. Before starting the step, the batch body checks the selected node's
+`srun --help` for `--container-image` and exits nonzero when Pyxis is unavailable,
+so a Pyxis-less node cannot silently execute the worker command on the host. The
+worker command runs under `unshare --pid --fork --mount-proc` inside the container
+so the nested containment supervisor observes a bounded private PID namespace.
+The batch script is sent to remote `sbatch` on standard input with
 `--export=NONE`; its body uses `exec srun --container-image=<image>` and never
 passes `--overlap`.
 

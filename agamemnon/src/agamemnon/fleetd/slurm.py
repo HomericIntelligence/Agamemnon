@@ -104,6 +104,7 @@ class SlurmAllocationSpec:
     account: str | None = None
     qos: str | None = None
     clear_slurm_conf: bool = False
+    node_list: tuple[str, ...] = ()
     connect_timeout: int = 15
 
     @classmethod
@@ -136,6 +137,7 @@ class SlurmAllocationSpec:
             "account",
             "qos",
             "clearSlurmConf",
+            "nodeList",
             "connectTimeout",
         }
         require(set(document) <= allowed, "invalid_slurm_spec")
@@ -222,6 +224,16 @@ class SlurmAllocationSpec:
             require(IDENTIFIER.fullmatch(qos) is not None, "invalid_slurm_qos")
         clear_slurm_conf = document.get("clearSlurmConf", False)
         require(type(clear_slurm_conf) is bool, "invalid_slurm_spec")
+        node_list_raw = document.get("nodeList", [])
+        require(isinstance(node_list_raw, list) and len(node_list_raw) <= 64, "invalid_slurm_node")
+        node_list: list[str] = []
+        for node in node_list_raw:
+            require(
+                isinstance(node, str) and IDENTIFIER.fullmatch(node) is not None,
+                "invalid_slurm_node",
+            )
+            require(node not in node_list, "invalid_slurm_node")
+            node_list.append(node)
         connect_timeout = _integer(document.get("connectTimeout", 15), 1, 120)
         return cls(
             ssh_host=ssh_host,
@@ -247,6 +259,7 @@ class SlurmAllocationSpec:
             account=account,
             qos=qos,
             clear_slurm_conf=clear_slurm_conf,
+            node_list=tuple(node_list),
             connect_timeout=connect_timeout,
         )
 
@@ -290,6 +303,8 @@ class SlurmAllocationSpec:
             command.append(f"--account={self.account}")
         if self.qos is not None:
             command.append(f"--qos={self.qos}")
+        if self.node_list:
+            command.append(f"--nodelist={','.join(self.node_list)}")
         return command
 
     def worker_script(self) -> str:
@@ -309,6 +324,14 @@ class SlurmAllocationSpec:
             )
         if self.clear_slurm_conf:
             lines.append("unset SLURM_CONF")
+        lines.extend(
+            [
+                "if ! srun --help 2>&1 | grep -Fq -- '--container-image'; then",
+                "  echo 'Pyxis container plugin unavailable on this node' >&2",
+                "  exit 1",
+                "fi",
+            ]
+        )
         srun = [
             "srun",
             "--nodes=1",
@@ -322,7 +345,8 @@ class SlurmAllocationSpec:
             srun.append(f"--container-mounts={','.join(self.container_mounts)}")
         if self.container_workdir is not None:
             srun.append(f"--container-workdir={self.container_workdir}")
-        lines.append(f"exec {shlex.join([*srun, *self.worker_argv])}")
+        command = [*srun, "unshare", "--pid", "--fork", "--mount-proc", *self.worker_argv]
+        lines.append(f"exec {shlex.join(command)}")
         return "\n".join(lines) + "\n"
 
     def gateway_argv_for(self, job_id: str) -> list[str]:
