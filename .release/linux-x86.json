@@ -54,7 +54,7 @@
       "profile": "oci",
       "runner": "ubuntu-24.04",
       "timeout_minutes": 60,
-      "image": "ghcr.io/homericintelligence/agamemnon",
+      "image": "ghcr.io/homericintelligence/agamemnon-server",
       "dockerfile": "Dockerfile",
       "context": ".",
       "smoke": "set -euo pipefail; test \"$(docker image inspect --format '{{.Os}}/{{.Architecture}}' \"$RELEASE_IMAGE\")\" = linux/amd64; docker run --rm --entrypoint /bin/sh \"$RELEASE_IMAGE\" -c 'test -x /usr/local/bin/Agamemnon_server && test -x /usr/local/bin/Agamemnon_healthcheck'",
