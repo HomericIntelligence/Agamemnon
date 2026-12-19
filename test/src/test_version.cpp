@@ -22,12 +22,12 @@ TEST(VersionTest, VersionIsSet) { EXPECT_FALSE(kVersion.empty()); }
 TEST(VersionTest, VersionMatchesCMake) {
   // kVersion must stay in sync with the VERSION field in CMakeLists.txt.
   // If this fails, update version.hpp to match CMakeLists.txt.
-  EXPECT_EQ(kVersion, "0.1.0");
+  EXPECT_EQ(kVersion, "0.2.0");
 }
 
 TEST(VersionTest, MajorMinorPatchConsistent) {
   EXPECT_EQ(kVersionMajor, 0);
-  EXPECT_EQ(kVersionMinor, 1);
+  EXPECT_EQ(kVersionMinor, 2);
   EXPECT_EQ(kVersionPatch, 0);
 }
 
