@@ -1265,6 +1265,7 @@ TEST_F(FleetRoutes, RunStageAdmissionIsReferenceOnlyImmutableAndReturnsStageResu
                       {"pullRequest", nullptr},
                       {"testsCommand", "pytest tests"},
                       {"targetId", "session-1"}};
+  // Admission stores the reference-only intent and publishes the raw stage command.
   auto admitted = post("workers/worker-1/run-stage", request);
   ASSERT_EQ(admitted->status, 202) << admitted->body;
   EXPECT_EQ(json::parse(admitted->body)["status"], "pending");
@@ -1272,6 +1273,7 @@ TEST_F(FleetRoutes, RunStageAdmissionIsReferenceOnlyImmutableAndReturnsStageResu
   EXPECT_EQ(publisher.calls.back().subject, "hi.fleet.control.worker-1");
   EXPECT_EQ(json::parse(publisher.calls.back().payload), stage);
 
+  // The inspection view carries the immutable envelope and current worker record.
   auto fetched = json::parse(client->Get("/v1/fleet/commands/stage-1")->body);
   EXPECT_EQ(fetched["command"], stage);
   EXPECT_EQ(fetched["status"], "pending");
@@ -1280,6 +1282,7 @@ TEST_F(FleetRoutes, RunStageAdmissionIsReferenceOnlyImmutableAndReturnsStageResu
   EXPECT_EQ(fetched["stageRequest"]["targetId"], "session-1");
   EXPECT_EQ(fetched["record"]["workerId"], "worker-1");
 
+  // Identical retries are idempotent; changed intent, bodies, and references fail.
   EXPECT_EQ(post("workers/worker-1/run-stage", request)->status, 202);
   auto changed = request;
   changed["testsCommand"] = "pytest other";
@@ -1322,6 +1325,7 @@ TEST_F(FleetRoutes, RunStageAdmissionIsReferenceOnlyImmutableAndReturnsStageResu
               {"reasonCode", nullptr},
               {"message", nullptr},
               {"resultRef", std::string(32, 'e')}};
+  // A terminal result is digest-bound to the command and confirmed idempotently.
   result["sha256"] = fleet_build::digest(result);
   json fact{{"schema", "hi/fleet/v1"},
             {"eventId", "worker-1:1:stage-1:stage-result"},
@@ -1335,6 +1339,7 @@ TEST_F(FleetRoutes, RunStageAdmissionIsReferenceOnlyImmutableAndReturnsStageResu
             {"resultDigest", result["sha256"]},
             {"resultRef", result["resultRef"]},
             {"stageResult", result}};
+  // The first confirmation records the terminal result; exact replay is idempotent.
   auto accepted = post("events", fact);
   ASSERT_EQ(accepted->status, 200) << accepted->body;
   EXPECT_EQ(json::parse(accepted->body)["acknowledged"], true);
@@ -1343,6 +1348,7 @@ TEST_F(FleetRoutes, RunStageAdmissionIsReferenceOnlyImmutableAndReturnsStageResu
   EXPECT_EQ(json::parse(client->Get("/v1/fleet/commands/stage-1")->body)["stageResult"], result);
   ASSERT_EQ(post("events", fact)->status, 200);
 
+  // A changed digest or extra field cannot replace the retained result.
   auto tampered = fact;
   tampered["resultDigest"] = std::string(64, 'f');
   EXPECT_EQ(post("events", tampered)->status, 409);
