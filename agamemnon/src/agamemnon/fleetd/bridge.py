@@ -142,8 +142,9 @@ def _stage_path(value: object) -> bool:
     )
 
 
-def _stage_command(value: object) -> Json:
-    require(isinstance(value, dict), "stage_invalid_field")
+def _stage_command(value: Json) -> Json:
+    if not isinstance(value, dict):
+        raise BridgeError("stage_invalid_field")
     for key in value:
         if key in {"prompt", "promptBody", "payload"}:
             raise BridgeError("stage_prompt_body_forbidden")
@@ -215,8 +216,9 @@ def _stage_command(value: object) -> Json:
     return value
 
 
-def _stage_request(value: object) -> Json:
-    require(isinstance(value, dict), "stage_request_invalid")
+def _stage_request(value: Json) -> Json:
+    if not isinstance(value, dict):
+        raise BridgeError("stage_request_invalid")
     for key in value:
         if key in {"prompt", "promptBody", "payload"}:
             raise BridgeError("stage_prompt_body_forbidden")
@@ -254,8 +256,9 @@ def _stage_request(value: object) -> Json:
     return dict(value)
 
 
-def _stage_result(command: Json, value: object, status: str) -> Json:
-    require(isinstance(value, dict), "stage_invalid_field")
+def _stage_result(command: Json, value: Json, status: str) -> Json:
+    if not isinstance(value, dict):
+        raise BridgeError("stage_invalid_field")
     for key in value:
         if key in {"prompt", "promptBody", "payload", "resultBody"}:
             raise BridgeError("stage_prompt_body_forbidden")
@@ -540,7 +543,10 @@ class AttachmentBridge:
         )
         if not replay:
             require(status == "pending", "durable_command_requires_reconcile")
-        stage_request = _stage_request(state.get("stageRequest"))
+        raw_stage_request = state.get("stageRequest")
+        if not isinstance(raw_stage_request, dict):
+            raise BridgeError("stage_request_invalid")
+        stage_request = _stage_request(raw_stage_request)
         recorded_intent = state.get("intentDigest")
         if recorded_intent is not None:
             require(_stage_hex(recorded_intent, 64), "durable_intent_mismatch")
@@ -565,9 +571,11 @@ class AttachmentBridge:
         return message
 
     def _stage_receipt(self, command: Json, result: Json) -> Json:
-        require(isinstance(result, dict), "stage_invalid_field")
+        if not isinstance(result, dict):
+            raise BridgeError("stage_invalid_field")
         outcome = result.get("outcome")
-        require(outcome in _STAGE_OUTCOMES, "stage_invalid_field")
+        if not isinstance(outcome, str) or outcome not in _STAGE_OUTCOMES:
+            raise BridgeError("stage_invalid_field")
         validated = _stage_result(command, result, outcome)
         fact: Json = {
             "schema": "hi/fleet/v1",
@@ -618,7 +626,7 @@ class AttachmentBridge:
         self._record_owner(confirmed["record"], fact["targetKind"], fact["targetId"])
 
     def _run_stage_once(
-        self, delivery: Json, delivery_id: str, raw_command: object, deadline: Deadline
+        self, delivery: Json, delivery_id: str, raw_command: Json, deadline: Deadline
     ) -> Json:
         command = _stage_command(raw_command)
         command_id, command_digest = command["commandId"], digest(command)

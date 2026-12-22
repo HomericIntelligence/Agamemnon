@@ -147,12 +147,11 @@ class PrivateSpool:
         event, or controller confirmation.
         """
         reference = command.get("promptRef")
-        require(
-            isinstance(reference, str) and REFERENCE.fullmatch(reference) is not None,
-            "invalid_private_reference",
-        )
+        if not isinstance(reference, str) or REFERENCE.fullmatch(reference) is None:
+            raise BridgeError("invalid_private_reference")
         assignment = command.get("assignment")
-        require(isinstance(assignment, dict), "private_input_scope_mismatch")
+        if not isinstance(assignment, dict):
+            raise BridgeError("private_input_scope_mismatch")
         body = self._read(reference)
         scope = {
             "schema": "hi/fleet/private-input/v1",
@@ -168,10 +167,12 @@ class PrivateSpool:
         )
         require(set(body) == set(scope) | {"text"}, "private_input_fields")
         text = body.get("text")
-        require(isinstance(text, str) and bool(text), "private_text_invalid")
+        if not isinstance(text, str) or not text:
+            raise BridgeError("private_text_invalid")
         expected = command.get("promptSha256")
         actual = hashlib.sha256(text.encode()).hexdigest()
-        require(isinstance(expected, str) and actual == expected, "private_prompt_digest_mismatch")
+        if not isinstance(expected, str) or actual != expected:
+            raise BridgeError("private_prompt_digest_mismatch")
         return text
 
     def _check_workspace(self, value: object) -> None:
