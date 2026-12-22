@@ -71,6 +71,42 @@ new input while their result remains uncertain.
 An interrupt or cancel supersedes older pending controls. Its correlated stop
 fact completes the stop command so a later explicit resume can renew admission.
 
+### Reference-only stage commands
+
+`POST /v1/fleet/workers/{id}/run-stage` admits one closed
+`hi/fleet/stage/v1` command with its Fleet-management envelope. The body is a
+`StageRequest` with `operation: "run-stage"`, the 15-field `command`, and the
+optional `intentDigest`, `reservationPaths`, `pullRequest`, `testsCommand`, and
+`targetId`. An admitted session target accepts the same request on
+`POST /v1/fleet/sessions/{id}/run-stage`, and also accepts the flat 15-field
+`hi/fleet/stage/v1` command body. The controller validates the command against
+the canonical Hephaestus stage contract: exact field set, repository and issue,
+stage values, nullable planning fields, revision and reference formats, budgets,
+and assignment owner, pool, host, allocation, and generation. Unknown fields,
+prompt body fields (`prompt`, `promptBody`, `payload`), and non-reference prompt
+values return a stable error code and persist nothing.
+
+The controller stores the raw stage command and envelope references. It never
+stores a prompt body. It publishes the canonical command to
+`hi.fleet.control.{workerId}` with `commandId` as the durable message ID. The
+stage command remains immutable for its command identifier and idempotency key.
+A repeated identical request returns the recorded status and republishes only a
+pending intent after uncertain delivery. A changed request returns 409.
+
+`GET /v1/fleet/commands/{commandId}` returns the usual `{command, status,
+record}` fields. For a stage command it adds `stageRequest`, `intentDigest`, and,
+after a terminal result, `stageResult`. The worker returns one
+`hi/fleet/stage-result/v1` document as the run-stage reply. The bridge confirms
+the result through `POST /v1/fleet/events` with a `hi/fleet/v1` fact whose
+`kind` is `stage-result`, carrying `commandId`, `generation`, `status`,
+`resultDigest`, optional `resultRef`, and the bound `stageResult`. The controller
+validates the result binding and canonical SHA-256 digest, fences the owner and
+generation, and idempotently records the terminal status (`completed`, `failed`,
+or `blocked`).
+
+Worker records set `workerId` equal to the record ID by default. Stage admission
+does not complete an issue or release a canonical task claim.
+
 ## Import a Nestor research intake
 
 The [system architecture](https://github.com/HomericIntelligence/Odysseus/blob/main/docs/architecture.md)

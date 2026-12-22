@@ -9,11 +9,14 @@
 #include "agamemnon/version.hpp"
 
 #include <algorithm>
+#include <array>
 #include <charconv>
+#include <cstdint>
 #include <limits>
 #include <openssl/crypto.h>
 #include <regex>
 #include <set>
+#include <string_view>
 
 #include "httplib.h"
 
@@ -82,6 +85,322 @@ json request_body(const httplib::Request& request) {
   auto body = json::parse(request.body, nullptr, false);
   if (!body.is_object()) throw FleetError(400, "request must be a JSON object");
   return body;
+}
+
+bool stage_contains(std::string_view value, std::string_view needle) {
+  for (std::size_t offset = 0; offset + needle.size() <= value.size(); ++offset)
+    if (value.substr(offset, needle.size()) == needle) return true;
+  return false;
+}
+
+bool stage_hex(std::string_view value, std::size_t length) {
+  return value.size() == length && std::ranges::all_of(value, [](unsigned char c) {
+           return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+         });
+}
+
+bool stage_printable(std::string_view value, std::size_t maximum) {
+  return !value.empty() && value.size() <= maximum &&
+         std::ranges::all_of(value, [](unsigned char c) { return c >= 0x20 && c != 0x7f; });
+}
+
+bool stage_branch(std::string_view value) {
+  if (value.empty() || value.size() > 200 || value == "HEAD" || value.front() == '/' ||
+      value.front() == '-' || value.front() == '.' || value.back() == '-' || value.back() == '.' ||
+      value.back() == '/' || stage_contains(value, "..") || stage_contains(value, "@{") ||
+      stage_contains(value, "\\"))
+    return false;
+  if (!std::ranges::all_of(value, [](unsigned char c) {
+        return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+               c == '_' || c == '.' || c == '-' || c == '/';
+      }))
+    return false;
+  std::size_t start = 0;
+  for (;;) {
+    const auto end = value.find('/', start);
+    const auto part =
+        value.substr(start, end == std::string_view::npos ? std::string_view::npos : end - start);
+    if (part.empty() || part.front() == '.' || part.ends_with(".lock")) return false;
+    if (end == std::string_view::npos) return true;
+    start = end + 1;
+  }
+}
+
+bool stage_counter(const json& value, std::uint64_t minimum, std::uint64_t maximum,
+                   std::uint64_t* output = nullptr) {
+  if (!value.is_number_integer() || value.is_boolean()) return false;
+  std::uint64_t number = 0;
+  if (value.is_number_unsigned()) {
+    number = value.get<std::uint64_t>();
+  } else {
+    const auto signed_number = value.get<std::int64_t>();
+    if (signed_number < 0) return false;
+    number = static_cast<std::uint64_t>(signed_number);
+  }
+  if (number < minimum || number > maximum) return false;
+  if (output != nullptr) *output = number;
+  return true;
+}
+
+void stage_fields(const json& object, std::initializer_list<const char*> names) {
+  for (const auto& [key, value] : object.items()) {
+    static_cast<void>(value);
+    if (key == "prompt" || key == "promptBody" || key == "payload")
+      throw FleetError(400, "stage_prompt_body_forbidden");
+    const bool known = std::ranges::any_of(names, [&](const char* name) { return key == name; });
+    if (!known) throw FleetError(400, "stage_unknown_field");
+  }
+  for (const auto* name : names)
+    if (!object.contains(name)) throw FleetError(400, "stage_missing_field");
+}
+
+std::string stage_text(const json& object, const char* key) {
+  if (!object.contains(key) || !object.at(key).is_string())
+    throw FleetError(400, "stage_invalid_field");
+  return object.at(key).get<std::string>();
+}
+
+void stage_repository_path(const json& value) {
+  if (!value.is_string()) throw FleetError(400, "stage_invalid_field");
+  const auto path = value.get<std::string>();
+  if (path.empty() || path.size() > 4096 || path.front() == '/' || stage_contains(path, "\\") ||
+      stage_contains(path, std::string(1, '\0')))
+    throw FleetError(400, "stage_invalid_field");
+  std::size_t start = 0;
+  for (;;) {
+    const auto end = path.find('/', start);
+    const auto part =
+        path.substr(start, end == std::string::npos ? std::string::npos : end - start);
+    if (part.empty() || part == "." || part == "..") throw FleetError(400, "stage_invalid_field");
+    if (end == std::string::npos) break;
+    start = end + 1;
+  }
+}
+
+void stage_pull_request(const json& value) {
+  if (value.is_null()) return;
+  stage_fields(value, {"number", "headRefName", "headRefOid"});
+  if (!stage_counter(value.at("number"), 1, 1000000000ULL) ||
+      !stage_branch(stage_text(value, "headRefName")) ||
+      !stage_hex(stage_text(value, "headRefOid"), 40))
+    throw FleetError(400, "stage_invalid_field");
+}
+
+json validate_stage_command(const json& command, const std::string& worker_id, const json& worker) {
+  if (!command.is_object()) throw FleetError(400, "stage_invalid_field");
+  stage_fields(command, {"schema", "commandId", "idempotencyKey", "generation", "repository",
+                         "issue", "stage", "planSha256", "baseRevision", "branch", "workspaceKey",
+                         "promptRef", "promptSha256", "budgets", "assignment"});
+  if (stage_text(command, "schema") != "hi/fleet/stage/v1")
+    throw FleetError(400, "stage_invalid_field");
+  const auto command_id = stage_text(command, "commandId");
+  const auto idempotency_key = stage_text(command, "idempotencyKey");
+  const auto repository = stage_text(command, "repository");
+  const auto workspace_key = stage_text(command, "workspaceKey");
+  const auto stage = stage_text(command, "stage");
+  const auto base_revision = stage_text(command, "baseRevision");
+  if (!std::regex_match(command_id, identifier) || !std::regex_match(idempotency_key, identifier) ||
+      !std::regex_match(workspace_key, std::regex("[a-z0-9][a-z0-9-]{0,127}")) ||
+      !std::regex_match(
+          repository,
+          std::regex("[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}")) ||
+      !stage_hex(base_revision, 40) ||
+      (stage != "planning" && stage != "implementation" && stage != "pr_review"))
+    throw FleetError(400, "stage_invalid_field");
+  std::uint64_t generation = 0;
+  if (!stage_counter(command.at("issue"), 1, std::numeric_limits<std::int64_t>::max()) ||
+      !stage_counter(command.at("generation"), 1, std::numeric_limits<std::int64_t>::max(),
+                     &generation))
+    throw FleetError(400, "stage_invalid_field");
+  const auto& plan = command.at("planSha256");
+  if (!plan.is_null() && (!plan.is_string() || !stage_hex(plan.get<std::string>(), 64)))
+    throw FleetError(400, "stage_invalid_reference");
+  const auto& branch = command.at("branch");
+  if (!branch.is_null() && (!branch.is_string() || !stage_branch(branch.get<std::string>())))
+    throw FleetError(400, "stage_invalid_field");
+  if (stage == "implementation" && branch.is_null()) throw FleetError(400, "stage_invalid_field");
+  if (!stage_hex(stage_text(command, "promptRef"), 32) ||
+      !stage_hex(stage_text(command, "promptSha256"), 64))
+    throw FleetError(400, "stage_invalid_reference");
+  const auto& budgets = command.at("budgets");
+  if (!budgets.is_object()) throw FleetError(400, "stage_invalid_field");
+  stage_fields(budgets, {"deadlineSeconds", "testTimeoutSeconds", "maxTurns"});
+  if (!stage_counter(budgets.at("deadlineSeconds"), 1, 86400) ||
+      !stage_counter(budgets.at("testTimeoutSeconds"), 1, 86400) ||
+      !stage_counter(budgets.at("maxTurns"), 1, 1024))
+    throw FleetError(400, "stage_invalid_field");
+  const auto& assignment = command.at("assignment");
+  if (!assignment.is_object()) throw FleetError(400, "stage_invalid_field");
+  stage_fields(assignment, {"workerId", "poolId", "host", "allocationId", "generation"});
+  const auto assigned_worker = stage_text(assignment, "workerId");
+  const auto assigned_pool = stage_text(assignment, "poolId");
+  const auto assigned_host = stage_text(assignment, "host");
+  if (!std::regex_match(assigned_worker, identifier) ||
+      !std::regex_match(assigned_pool, identifier) || !stage_printable(assigned_host, 1024))
+    throw FleetError(400, "stage_invalid_field");
+  const auto& allocation = assignment.at("allocationId");
+  if (!allocation.is_null() &&
+      (!allocation.is_string() || !std::regex_match(allocation.get<std::string>(), identifier)))
+    throw FleetError(400, "stage_invalid_field");
+  std::uint64_t assigned_generation = 0;
+  if (!stage_counter(assignment.at("generation"), 1, std::numeric_limits<std::int64_t>::max(),
+                     &assigned_generation) ||
+      assigned_generation != generation)
+    throw FleetError(400, "stage_generation_mismatch");
+  if (assigned_worker != worker_id) throw FleetError(409, "stage_assignment_mismatch");
+  if (!worker.contains("generation") || worker.at("generation") != command.at("generation"))
+    throw FleetError(409, "stage_generation_mismatch");
+  const auto record_allocation =
+      worker.contains("allocationId") ? worker.at("allocationId") : json(nullptr);
+  if (!worker.contains("poolId") || worker.at("poolId") != assignment.at("poolId") ||
+      !worker.contains("host") || worker.at("host") != assignment.at("host") ||
+      record_allocation != assignment.at("allocationId"))
+    throw FleetError(409, "stage_assignment_mismatch");
+  return command;
+}
+
+json validate_stage_request(const json& body, const std::string& kind, const std::string& id) {
+  const bool flat = !body.contains("command") && body.contains("schema") &&
+                    body.at("schema").is_string() &&
+                    body.at("schema").get<std::string>() == "hi/fleet/stage/v1";
+  if (flat) {
+    return {{"command", body},
+            {"stageRequest",
+             {{"operation", "run-stage"},
+              {"intentDigest", nullptr},
+              {"reservationPaths", json::array()},
+              {"pullRequest", nullptr},
+              {"targetId", kind == "sessions" ? json(id) : json(nullptr)}}}};
+  }
+  for (const auto& [key, value] : body.items()) {
+    static_cast<void>(value);
+    if (key == "prompt" || key == "promptBody" || key == "payload")
+      throw FleetError(400, "stage_prompt_body_forbidden");
+    static const std::set<std::string> allowed{"operation",        "command",     "intentDigest",
+                                               "reservationPaths", "pullRequest", "testsCommand",
+                                               "targetId"};
+    if (!allowed.contains(key)) throw FleetError(400, "stage_unknown_field");
+  }
+  if (!body.contains("command") || !body.at("command").is_object())
+    throw FleetError(400, "stage_missing_field");
+  if (body.contains("operation") &&
+      (!body.at("operation").is_string() || body.at("operation") != "run-stage"))
+    throw FleetError(400, "stage_invalid_field");
+  json request = {{"operation", "run-stage"},
+                  {"intentDigest", nullptr},
+                  {"reservationPaths", json::array()},
+                  {"pullRequest", nullptr},
+                  {"targetId", kind == "sessions" ? json(id) : json(nullptr)}};
+  if (body.contains("intentDigest") && !body.at("intentDigest").is_null()) {
+    if (!body.at("intentDigest").is_string() ||
+        !stage_hex(body.at("intentDigest").get<std::string>(), 64))
+      throw FleetError(400, "stage_invalid_reference");
+    request["intentDigest"] = body.at("intentDigest");
+  }
+  if (body.contains("reservationPaths")) {
+    const auto& paths = body.at("reservationPaths");
+    if (!paths.is_array() || paths.size() > 4096) throw FleetError(400, "stage_invalid_field");
+    for (const auto& path : paths) stage_repository_path(path);
+    request["reservationPaths"] = paths;
+  }
+  if (body.contains("pullRequest")) {
+    stage_pull_request(body.at("pullRequest"));
+    request["pullRequest"] = body.at("pullRequest");
+  }
+  if (body.contains("testsCommand")) {
+    const auto& tests = body.at("testsCommand");
+    if (!tests.is_string() || tests.get<std::string>().empty() ||
+        tests.get<std::string>().size() > 8192 ||
+        tests.get<std::string>().find('\0') != std::string::npos)
+      throw FleetError(400, "stage_invalid_field");
+    request["testsCommand"] = tests;
+  }
+  if (body.contains("targetId") && !body.at("targetId").is_null()) {
+    if (!body.at("targetId").is_string() ||
+        !std::regex_match(body.at("targetId").get<std::string>(), identifier))
+      throw FleetError(400, "stage_invalid_field");
+    request["targetId"] = body.at("targetId");
+  }
+  return {{"command", body.at("command")}, {"stageRequest", std::move(request)}};
+}
+
+json stage_command_view(const json& intent) {
+  json view = {{"command", intent.at("command")}, {"status", intent.at("status")}};
+  if (intent.contains("stageRequest")) view["stageRequest"] = intent.at("stageRequest");
+  if (intent.contains("stageResult")) view["stageResult"] = intent.at("stageResult");
+  if (intent.contains("intentDigest") && !intent.at("intentDigest").is_null())
+    view["intentDigest"] = intent.at("intentDigest");
+  return view;
+}
+
+json stage_result_body(const json& command, const json& result, const std::string& status) {
+  if (!result.is_object()) throw FleetError(400, "stage_invalid_field");
+  stage_fields(result, {"schema", "commandId", "generation", "outcome", "stage", "workspaceKey",
+                        "baseRevision", "headRevision", "branch", "pullRequest", "changedPaths",
+                        "tests", "reasonCode", "message", "resultRef", "sha256"});
+  if (stage_text(result, "schema") != "hi/fleet/stage-result/v1")
+    throw FleetError(400, "stage_invalid_field");
+  if (stage_text(result, "commandId") != stage_text(command, "commandId") ||
+      result.at("generation") != command.at("generation") ||
+      stage_text(result, "stage") != stage_text(command, "stage") ||
+      stage_text(result, "workspaceKey") != stage_text(command, "workspaceKey") ||
+      stage_text(result, "baseRevision") != stage_text(command, "baseRevision"))
+    throw FleetError(409, "stage_assignment_mismatch");
+  const auto outcome = stage_text(result, "outcome");
+  if (outcome != status || (outcome != "completed" && outcome != "failed" && outcome != "blocked"))
+    throw FleetError(400, "stage_invalid_field");
+  const auto& head = result.at("headRevision");
+  if (!head.is_null() && (!head.is_string() || !stage_hex(head.get<std::string>(), 40)))
+    throw FleetError(400, "stage_invalid_reference");
+  const auto& branch = result.at("branch");
+  if (!branch.is_null() && (!branch.is_string() || !stage_branch(branch.get<std::string>())))
+    throw FleetError(400, "stage_invalid_field");
+  stage_pull_request(result.at("pullRequest"));
+  const auto& paths = result.at("changedPaths");
+  if (!paths.is_array() || paths.size() > 4096) throw FleetError(400, "stage_invalid_field");
+  for (const auto& path : paths) stage_repository_path(path);
+  const auto& tests = result.at("tests");
+  if (!tests.is_null()) {
+    stage_fields(tests, {"commandDigest", "exitCode", "durationSeconds", "summaryDigest"});
+    if (!stage_hex(stage_text(tests, "commandDigest"), 64) ||
+        !stage_counter(tests.at("exitCode"), 0, 255) ||
+        !stage_counter(tests.at("durationSeconds"), 0, 86400) ||
+        !stage_hex(stage_text(tests, "summaryDigest"), 64))
+      throw FleetError(400, "stage_invalid_reference");
+  }
+  const auto& reason = result.at("reasonCode");
+  if (!reason.is_null() &&
+      (!reason.is_string() || !std::regex_match(reason.get<std::string>(), identifier)))
+    throw FleetError(400, "stage_invalid_field");
+  const auto& message = result.at("message");
+  if (!message.is_null()) {
+    if (!message.is_string() || message.get<std::string>().size() > 65536)
+      throw FleetError(400, "stage_invalid_field");
+    for (const unsigned char c : message.get<std::string>())
+      if ((c < 0x20 && c != '\n' && c != '\t' && c != '\r') || c == 0x7f)
+        throw FleetError(400, "stage_invalid_field");
+  }
+  const auto& result_ref = result.at("resultRef");
+  if (!result_ref.is_null() &&
+      (!result_ref.is_string() || !stage_hex(result_ref.get<std::string>(), 32)))
+    throw FleetError(400, "stage_invalid_reference");
+  if (outcome == "completed" && stage_text(command, "stage") == "implementation") {
+    if (head.is_null() || branch.is_null() || result.at("pullRequest").is_null() ||
+        branch != command.at("branch"))
+      throw FleetError(400, "stage_invalid_field");
+  }
+  if (outcome == "completed" &&
+      (stage_text(command, "stage") == "planning" || stage_text(command, "stage") == "pr_review") &&
+      result_ref.is_null())
+    throw FleetError(400, "stage_invalid_field");
+  if (outcome == "failed" && reason.is_null()) throw FleetError(400, "stage_invalid_field");
+  const auto result_digest = stage_text(result, "sha256");
+  if (!stage_hex(result_digest, 64)) throw FleetError(400, "stage_invalid_reference");
+  auto unsigned_result = result;
+  unsigned_result.erase("sha256");
+  if (fleet_build::digest(unsigned_result) != result_digest)
+    throw FleetError(409, "stage_result_digest_mismatch");
+  return result;
 }
 
 std::uint64_t log_quantity(const httplib::Request& request, const char* name,
@@ -407,6 +726,7 @@ json FleetService::prepare_create_(const std::string& kind, const json& body) {
     else if (key != "id")
       throw FleetError(400, "unknown or server-owned Fleet field: " + key);
   }
+  if (kind == "workers" && !record.contains("workerId")) record["workerId"] = id;
   if (kind == "pools" || kind == "workers") {
     if (!body.contains("capacity") || !body["capacity"].is_number_integer() ||
         body["capacity"].get<int>() < 1 || body["capacity"].get<int>() > 108)
@@ -805,7 +1125,14 @@ json FleetService::list(const std::string& kind) {
 json FleetService::get(const std::string& kind, const std::string& id) {
   std::lock_guard lock(mutex_);
   load_();
-  return find_(kind, id).document["record"];
+  auto record = find_(kind, id).document["record"];
+  if (kind == "sessions") {
+    if (record.contains("host") && !record.contains("hostId")) record["hostId"] = record["host"];
+    const auto claim = record.value("claimStatus", "");
+    record["released"] = claim == "released";
+    record["admissionReserved"] = claim == "reserved" || claim == "claimed";
+  }
+  return record;
 }
 
 json FleetService::get_command(const std::string& command_id) {
@@ -813,11 +1140,165 @@ json FleetService::get_command(const std::string& command_id) {
   load_();
   for (const auto& [key, entry] : entries_)
     for (const auto& intent : entry.document["commands"])
-      if (intent["command"]["commandId"] == command_id)
+      if (intent["command"]["commandId"] == command_id) {
+        if (intent["command"].value("schema", "") == "hi/fleet/stage/v1") {
+          auto view = stage_command_view(intent);
+          view["record"] = entry.document["record"];
+          return view;
+        }
         return {{"command", intent["command"]},
                 {"status", intent["status"]},
                 {"record", entry.document["record"]}};
+      }
   throw FleetError(404, "Fleet command not found");
+}
+
+json FleetService::run_stage_(Entry& entry, json document, const std::string& kind,
+                              const std::string& id, const json& body) {
+  auto& record = document["record"];
+  std::string worker_id;
+  json worker;
+  if (kind == "workers") {
+    worker_id = id;
+    worker = record;
+  } else if (kind == "sessions") {
+    worker_id = string_field(record, "workerId");
+    worker = find_("workers", worker_id).document.at("record");
+  } else {
+    throw FleetError(409, "run-stage targets workers or sessions");
+  }
+  auto parsed = validate_stage_request(body, kind, id);
+  auto command = validate_stage_command(parsed.at("command"), worker_id, worker);
+  auto stage_request = parsed.at("stageRequest");
+  const auto command_id = command.at("commandId").get<std::string>();
+  const auto key = command.at("idempotencyKey").get<std::string>();
+  if (kind == "sessions") {
+    if (record.value("claimStatus", "") != "reserved" &&
+        record.value("claimStatus", "") != "claimed")
+      throw FleetError(409, "target has no active admission");
+  } else {
+    if (record.value("status", "") == "draining") throw FleetError(409, "worker is draining");
+    if (stage_request.contains("targetId") && !stage_request.at("targetId").is_null()) {
+      const auto session_id = stage_request.at("targetId").get<std::string>();
+      const auto found = entries_.find("sessions/" + session_id);
+      if (found == entries_.end()) throw FleetError(404, "stage target session not found");
+      const auto& session = found->second.document.at("record");
+      if (session.value("workerId", "") != worker_id || !session.contains("generation") ||
+          session.at("generation") != command.at("generation"))
+        throw FleetError(409, "stage_assignment_mismatch");
+    }
+  }
+  for (const auto& previous : document["commands"]) {
+    const auto& prior = previous.at("command");
+    if (prior.value("idempotencyKey", "") == key || prior.value("commandId", "") == command_id) {
+      const bool same = prior == command && (!previous.contains("stageRequest") ||
+                                             previous.at("stageRequest") == stage_request);
+      if (!same) throw FleetError(409, "command identity reused with different intent");
+      if (previous.at("status") == "pending") {
+        if (!publisher_.publish_durable("hi.fleet.control." + worker_id, command.dump(),
+                                        command_id))
+          throw FleetError(503, "command persisted; delivery uncertain; retry the same command");
+      }
+      return stage_command_view(previous);
+    }
+  }
+  for (const auto& [other_key, other] : entries_) {
+    static_cast<void>(other_key);
+    for (const auto& previous : other.document.at("commands")) {
+      const auto& prior = previous.at("command");
+      if (prior.value("commandId", "") == command_id || prior.value("idempotencyKey", "") == key)
+        throw FleetError(409, "commandId already belongs to another target");
+    }
+  }
+  json intent = {{"command", command}, {"stageRequest", stage_request}, {"status", "pending"}};
+  if (!stage_request.at("intentDigest").is_null())
+    intent["intentDigest"] = stage_request.at("intentDigest");
+  document["commands"].push_back(std::move(intent));
+  if (body_(document).size() > 45000)
+    throw FleetError(507, "Fleet record requires archival before new work");
+  persist_(entry, std::move(document), "run-stage.requested");
+  if (!publisher_.publish_durable("hi.fleet.control." + worker_id, command.dump(), command_id))
+    throw FleetError(503, "command persisted; delivery uncertain; retry the same command");
+  return {{"command", command}, {"status", "pending"}};
+}
+
+json FleetService::stage_result_(const std::string& subject, const json& fact) {
+  if (fact.value("schema", "") != "hi/fleet/v1") throw FleetError(400, "unsupported Fleet schema");
+  if (subject != "hi.fleet.events." + string_field(fact, "workerId"))
+    throw FleetError(409, "event subject does not match worker");
+  static const std::set<std::string> fields{"schema", "eventId",      "workerId",  "generation",
+                                            "kind",   "targetKind",   "targetId",  "commandId",
+                                            "status", "resultDigest", "resultRef", "stageResult"};
+  for (const auto& [key, value] : fact.items()) {
+    static_cast<void>(value);
+    if (key == "prompt" || key == "promptBody" || key == "payload" || key == "resultBody")
+      throw FleetError(400, "stage_prompt_body_forbidden");
+    if (!fields.contains(key)) throw FleetError(400, "stage_unknown_field");
+  }
+  for (const auto* key : {"eventId", "workerId", "generation", "kind", "targetKind", "targetId",
+                          "commandId", "status", "resultDigest", "stageResult"})
+    if (!fact.contains(key)) throw FleetError(400, "stage_missing_field");
+  if (string_field(fact, "kind") != "stage-result") throw FleetError(400, "stage_invalid_field");
+  const auto worker_id = string_field(fact, "workerId");
+  const auto target_kind = string_field(fact, "targetKind");
+  const auto target_id = string_field(fact, "targetId");
+  if (target_kind != "workers" || target_id != worker_id)
+    throw FleetError(409, "stage result target mismatch");
+  const auto event_id = string_field(fact, "eventId");
+  const auto command_id = string_field(fact, "commandId");
+  const auto status = string_field(fact, "status");
+  if (status != "completed" && status != "failed" && status != "blocked")
+    throw FleetError(400, "invalid stage outcome");
+  const auto result_digest = string_field(fact, "resultDigest");
+  if (!stage_hex(result_digest, 64)) throw FleetError(400, "stage_invalid_reference");
+  const auto& result = fact.at("stageResult");
+  if (!result.is_object()) throw FleetError(400, "stage_invalid_field");
+  std::lock_guard lock(mutex_);
+  load_();
+  auto& entry = find_(target_kind, target_id);
+  auto document = entry.document;
+  auto& record = document["record"];
+  if (!fact.at("generation").is_number_integer() || !record.contains("generation") ||
+      fact.at("generation") != record.at("generation"))
+    throw FleetError(409, "stale execution generation");
+  json* intent = nullptr;
+  for (auto& candidate : document["commands"]) {
+    if (candidate.at("command").value("commandId", "") == command_id) {
+      intent = &candidate;
+      break;
+    }
+  }
+  if (intent == nullptr) throw FleetError(404, "command does not belong to target");
+  const auto& command = intent->at("command");
+  if (command.value("schema", "") != "hi/fleet/stage/v1")
+    throw FleetError(409, "command is not a stage command");
+  if (!command.contains("assignment") ||
+      command.at("assignment").value("workerId", "") != worker_id ||
+      command.at("generation") != fact.at("generation"))
+    throw FleetError(409, "stage result owner or generation mismatch");
+  const auto checked = stage_result_body(command, result, status);
+  if (stage_text(checked, "sha256") != result_digest)
+    throw FleetError(409, "stage_result_digest_mismatch");
+  if (fact.contains("resultRef")) {
+    const auto& reference = fact.at("resultRef");
+    if (!reference.is_null() &&
+        (!reference.is_string() || !stage_hex(reference.get<std::string>(), 32)))
+      throw FleetError(400, "stage_invalid_reference");
+    if (reference != checked.at("resultRef"))
+      throw FleetError(409, "stage_result_reference_mismatch");
+  }
+  if (intent->contains("stageResult")) {
+    if (intent->at("status") == status && intent->at("stageResult") == checked)
+      return {{"record", record}, {"eventId", event_id}, {"acknowledged", true}};
+    throw FleetError(409, "stage command already has a different result");
+  }
+  (*intent)["status"] = status;
+  (*intent)["stageResult"] = checked;
+  (*intent)["resultDigest"] = result_digest;
+  (*intent)["resultRef"] = checked.at("resultRef");
+  (*intent)["resultEventId"] = event_id;
+  persist_(entry, std::move(document), "stage." + status);
+  return {{"record", entry.document["record"]}, {"eventId", event_id}, {"acknowledged", true}};
 }
 
 json FleetService::events(std::uint64_t after) {
@@ -848,6 +1329,7 @@ json FleetService::command(const std::string& kind, const std::string& id,
     return cancel_build_(entry, body);
   }
   if (kind == "pools") throw FleetError(409, "pool control requires an allocation adapter");
+  if (operation == "run-stage") return run_stage_(entry, std::move(document), kind, id, body);
   static const std::set<std::string> operations{"start",  "input",  "respond", "interrupt",
                                                 "cancel", "resume", "drain"};
   if (!operations.contains(operation)) throw FleetError(400, "unsupported Fleet operation");
@@ -1064,6 +1546,9 @@ json FleetService::on_worker_event(const std::string& subject, const json& fact)
     throw FleetError(409, "event subject does not match worker");
   auto kind = string_field(fact, "targetKind");
   auto id = string_field(fact, "targetId");
+  if (fact.contains("kind") && fact.at("kind").is_string() &&
+      fact.at("kind").get<std::string>() == "stage-result")
+    return stage_result_(subject, fact);
   if (fact.value("kind", "") != "activity") return acknowledge(kind, id, fact);
   std::lock_guard lock(mutex_);
   load_();
@@ -1316,7 +1801,7 @@ void register_fleet_routes(httplib::Server& server, std::shared_ptr<FleetService
                       [&] { return fleet->create(request.matches[1], request_body(request)); });
               });
   server.Post(
-      R"(/v1/fleet/(pools|workers|sessions|executions|build-jobs)/([A-Za-z0-9_-]+)/(start|input|respond|interrupt|cancel|resume|drain|ack))",
+      R"(/v1/fleet/(pools|workers|sessions|executions|build-jobs)/([A-Za-z0-9_-]+)/(start|input|respond|interrupt|cancel|resume|drain|run-stage|ack))",
       [fleet](const httplib::Request& request, httplib::Response& response) {
         auto operation = request.matches[3].str();
         reply(response, operation == "ack" ? 200 : 202, [&] {

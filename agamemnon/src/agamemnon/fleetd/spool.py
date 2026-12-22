@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import os
 import re
 import stat
@@ -136,6 +137,42 @@ class PrivateSpool:
                 )
                 payload["text"] = body["text"]
         return {**command, "payload": payload}
+
+    def stage_prompt(self, command: Json) -> str:
+        """Resolve one stage prompt reference and verify its command scope.
+
+        The stage spool object uses ``hi/fleet/private-input/v1`` with
+        ``kind: "stage"`` and the admitted stage name. The body is returned
+        only to the private worker exchange; it never enters the journal,
+        event, or controller confirmation.
+        """
+        reference = command.get("promptRef")
+        require(
+            isinstance(reference, str) and REFERENCE.fullmatch(reference) is not None,
+            "invalid_private_reference",
+        )
+        assignment = command.get("assignment")
+        require(isinstance(assignment, dict), "private_input_scope_mismatch")
+        body = self._read(reference)
+        scope = {
+            "schema": "hi/fleet/private-input/v1",
+            "commandId": command.get("commandId"),
+            "workerId": assignment.get("workerId"),
+            "generation": command.get("generation"),
+            "kind": "stage",
+            "stage": command.get("stage"),
+        }
+        require(
+            all(body.get(key) == value for key, value in scope.items()),
+            "private_input_scope_mismatch",
+        )
+        require(set(body) == set(scope) | {"text"}, "private_input_fields")
+        text = body.get("text")
+        require(isinstance(text, str) and bool(text), "private_text_invalid")
+        expected = command.get("promptSha256")
+        actual = hashlib.sha256(text.encode()).hexdigest()
+        require(isinstance(expected, str) and actual == expected, "private_prompt_digest_mismatch")
+        return text
 
     def _check_workspace(self, value: object) -> None:
         if not isinstance(value, str) or not value:

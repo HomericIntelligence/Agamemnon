@@ -238,6 +238,180 @@ def build(environment: Any, value: dict[str, Any] | None = None) -> Any:
     return bridge, authority, gateway, journal
 
 
+STAGE_PROMPT_REF = "b" * 32
+STAGE_PROMPT = "private stage prompt must reach only the worker socket"
+STAGE_WORKER_ID = "worker-1"
+STAGE_POOL_ID = "pool-1"
+STAGE_HOST = "laptop"
+STAGE_ALLOCATION_ID = "allocation-1"
+
+
+def stage_command() -> dict[str, Any]:
+    return {
+        "schema": "hi/fleet/stage/v1",
+        "commandId": "stage-1",
+        "idempotencyKey": "stage-key-1",
+        "generation": 1,
+        "repository": "HomericIntelligence/Agamemnon",
+        "issue": 528,
+        "stage": "planning",
+        "planSha256": None,
+        "baseRevision": "a" * 40,
+        "branch": None,
+        "workspaceKey": "ws-1",
+        "promptRef": STAGE_PROMPT_REF,
+        "promptSha256": hashlib.sha256(STAGE_PROMPT.encode()).hexdigest(),
+        "budgets": {"deadlineSeconds": 30, "testTimeoutSeconds": 30, "maxTurns": 1},
+        "assignment": {
+            "workerId": STAGE_WORKER_ID,
+            "poolId": STAGE_POOL_ID,
+            "host": STAGE_HOST,
+            "allocationId": STAGE_ALLOCATION_ID,
+            "generation": 1,
+        },
+    }
+
+
+def stage_request() -> dict[str, Any]:
+    return {
+        "operation": "run-stage",
+        "intentDigest": "d" * 64,
+        "reservationPaths": ["tracked.txt"],
+        "pullRequest": None,
+        "testsCommand": "pytest tests",
+        "targetId": "session-1",
+    }
+
+
+def write_stage_prompt(
+    root: Path, command: dict[str, Any], *, text: str = STAGE_PROMPT, **overrides: Any
+) -> None:
+    body: dict[str, Any] = {
+        "schema": "hi/fleet/private-input/v1",
+        "commandId": command["commandId"],
+        "workerId": command["assignment"]["workerId"],
+        "generation": command["generation"],
+        "kind": "stage",
+        "stage": command["stage"],
+        "text": text,
+    }
+    body.update(overrides)
+    path = root / "spool" / (command["promptRef"] + ".json")
+    path.write_text(json.dumps(body))
+    path.chmod(0o600)
+
+
+def stage_result(command: dict[str, Any], **changes: Any) -> dict[str, Any]:
+    outcome = changes.pop("outcome", "completed")
+    result: dict[str, Any] = {
+        "schema": "hi/fleet/stage-result/v1",
+        "commandId": command["commandId"],
+        "generation": command["generation"],
+        "outcome": outcome,
+        "stage": command["stage"],
+        "workspaceKey": command["workspaceKey"],
+        "baseRevision": command["baseRevision"],
+        "headRevision": None,
+        "branch": command["branch"],
+        "pullRequest": None,
+        "changedPaths": [],
+        "tests": None,
+        "reasonCode": None,
+        "message": None,
+        "resultRef": "e" * 32 if outcome == "completed" else None,
+    }
+    if outcome == "failed":
+        result["reasonCode"] = "provider_error"
+    result.update(changes)
+    digest_body = {key: value for key, value in result.items() if key != "sha256"}
+    result["sha256"] = hashlib.sha256(
+        json.dumps(digest_body, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
+    ).hexdigest()
+    return result
+
+
+class StageAuthority:
+    def __init__(self, command: dict[str, Any], request: dict[str, Any] | None = None) -> None:
+        self.command = copy.deepcopy(command)
+        self.value: dict[str, Any] = {
+            "command": copy.deepcopy(command),
+            "status": "pending",
+            "stageRequest": copy.deepcopy(request or stage_request()),
+            "intentDigest": (request or stage_request())["intentDigest"],
+            "record": {
+                "schema": "hi/fleet/v1",
+                "kind": "workers",
+                "id": STAGE_WORKER_ID,
+                "workerId": STAGE_WORKER_ID,
+                "poolId": STAGE_POOL_ID,
+                "host": STAGE_HOST,
+                "allocationId": STAGE_ALLOCATION_ID,
+                "generation": 1,
+                "status": "created",
+            },
+        }
+        self.calls = 0
+        self.confirmations: list[dict[str, Any]] = []
+        self.confirm_fail = False
+
+    def get_command(self, command_id: str, timeout: float) -> dict[str, Any]:
+        self.calls += 1
+        assert command_id == self.command["commandId"]
+        return copy.deepcopy(self.value)
+
+    def get_record(self, kind: str, target_id: str, timeout: float) -> dict[str, Any]:
+        assert kind == "workers" and target_id == STAGE_WORKER_ID
+        return copy.deepcopy(self.value["record"])
+
+    def confirm_fact(self, fact: dict[str, Any], timeout: float) -> dict[str, Any]:
+        if self.confirm_fail:
+            raise api().BridgeError("owner_confirmation_unavailable")
+        self.confirmations.append(copy.deepcopy(fact))
+        self.value["status"] = fact["status"]
+        self.value["stageResult"] = copy.deepcopy(fact["stageResult"])
+        return {
+            "acknowledged": True,
+            "eventId": fact["eventId"],
+            "record": copy.deepcopy(self.value["record"]),
+        }
+
+
+def build_stage(
+    environment: Any,
+    *,
+    command: dict[str, Any] | None = None,
+    request: dict[str, Any] | None = None,
+    authority: StageAuthority | None = None,
+) -> Any:
+    module = api()
+    root, _, _ = environment
+    command = command or stage_command()
+    delivery = {
+        "deliveryId": "delivery-stage-1",
+        "subject": "hi.fleet.control.worker-1",
+        "payload": json.dumps(command),
+        "streamSequence": 1,
+        "numDelivered": 1,
+    }
+    gateway = module.GatewayProcess(
+        [sys.executable, "-u", "-c", GATEWAY, json.dumps(delivery), str(root / "gateway.log")]
+    )
+    journal = module.DeliveryJournal(root / "journal")
+    authority = authority or StageAuthority(command, request)
+    bridge = module.AttachmentBridge(
+        gateway=gateway,
+        worker=module.UnixWorker(root / "worker"),
+        authority=authority,
+        spool=module.PrivateSpool(root / "spool"),
+        journal=journal,
+        worker_id="worker-1",
+        generation=1,
+        timeout=2,
+        heartbeat_interval=0.2,
+    )
+    return bridge, authority, gateway, journal
+
+
 def test_private_delivery_uses_real_subprocess_and_socket(environment: Any) -> None:
     root, seen, _ = environment
     bridge, authority, gateway, journal = build(environment)
@@ -1247,6 +1421,275 @@ def test_activity_cursor_waits_for_owner_confirmation(environment: Any) -> None:
         authority.confirm_fail = False
         assert bridge.forward_events() == 1
         assert journal.cursor == 1
+    finally:
+        gateway.close()
+        journal.close()
+
+
+def test_stage_delivery_resolves_spool_prompt_and_confirms_receipt(environment: Any) -> None:
+    root, seen, responses = environment
+    command = stage_command()
+    write_stage_prompt(root, command)
+    result = stage_result(command)
+    responses.append(result)
+    bridge, authority, gateway, journal = build_stage(environment, command=command)
+    try:
+        delivered = bridge.run_once()
+        assert delivered == {
+            "status": "delivered",
+            "commandId": "stage-1",
+            "eventId": "stage-stage-1-result",
+        }
+        assert seen == [
+            {
+                "operation": "run-stage",
+                "command": command,
+                "prompt": STAGE_PROMPT,
+                "reservationPaths": ["tracked.txt"],
+                "testsCommand": "pytest tests",
+                "targetId": "session-1",
+            }
+        ]
+        fact = authority.confirmations[0]
+        assert fact["schema"] == "hi/fleet/v1"
+        assert fact["kind"] == "stage-result"
+        assert fact["status"] == "completed"
+        assert fact["resultDigest"] == result["sha256"]
+        assert fact["resultRef"] == "e" * 32
+        assert fact["stageResult"] == result
+        assert STAGE_PROMPT not in json.dumps(fact)
+        assert STAGE_PROMPT not in (root / "journal" / "deliveries.jsonl").read_text()
+        frames = [json.loads(line) for line in (root / "gateway.log").read_text().splitlines()]
+        publish = next(frame for frame in frames if frame["operation"] == "publish")
+        assert json.loads(publish["payload"]) == {
+            "schema": "hi/fleet/stage-receipt/v1",
+            "commandId": "stage-1",
+            "generation": 1,
+            "status": "completed",
+            "resultDigest": result["sha256"],
+            "resultRef": "e" * 32,
+        }
+        assert frames[-1]["operation"] == "ack"
+    finally:
+        gateway.close()
+        journal.close()
+
+
+def test_stage_duplicate_uses_journal_without_worker_or_spool(environment: Any) -> None:
+    root, seen, responses = environment
+    command = stage_command()
+    write_stage_prompt(root, command)
+    responses.append(stage_result(command))
+    bridge, authority, gateway, journal = build_stage(environment, command=command)
+    try:
+        bridge.run_once()
+    finally:
+        gateway.close()
+        journal.close()
+    (root / "spool" / (STAGE_PROMPT_REF + ".json")).unlink()
+    bridge, authority, gateway, journal = build_stage(
+        environment, command=command, authority=authority
+    )
+    try:
+        bridge.run_once()
+        assert len(seen) == 1
+        assert authority.value["status"] == "completed"
+        assert {fact["eventId"] for fact in authority.confirmations} == {"stage-stage-1-result"}
+    finally:
+        gateway.close()
+        journal.close()
+
+
+@pytest.mark.parametrize(
+    ("case", "expected"),
+    [
+        ("public-mode", "private_input_owner_or_mode"),
+        ("symlink", "private_input_unavailable"),
+        ("hard-link", "private_input_not_regular"),
+        ("wrong-stage", "private_input_scope_mismatch"),
+        ("wrong-digest", "private_prompt_digest_mismatch"),
+    ],
+)
+def test_stage_spool_rejects_unsafe_or_mismatched_prompt(
+    environment: Any, case: str, expected: str
+) -> None:
+    root, seen, _ = environment
+    command = stage_command()
+    path = root / "spool" / (STAGE_PROMPT_REF + ".json")
+    if case == "wrong-digest":
+        write_stage_prompt(root, command, text=STAGE_PROMPT + " changed")
+    else:
+        write_stage_prompt(
+            root, command, stage="implementation" if case == "wrong-stage" else "planning"
+        )
+    if case == "public-mode":
+        path.chmod(0o644)
+    elif case == "symlink":
+        target = root / "spool" / "target.json"
+        path.rename(target)
+        path.symlink_to(target)
+    elif case == "hard-link":
+        target = root / "spool" / "hard-target.json"
+        target.unlink(missing_ok=True)
+        os.link(path, target)
+    bridge, _, gateway, journal = build_stage(environment, command=command)
+    try:
+        with pytest.raises(api().BridgeError, match=expected):
+            bridge.run_once()
+        assert seen == []
+    finally:
+        gateway.close()
+        journal.close()
+
+
+def test_stage_prompt_body_is_rejected_before_worker(environment: Any) -> None:
+    root, seen, _ = environment
+    command = stage_command()
+    write_stage_prompt(root, command)
+    command["prompt"] = STAGE_PROMPT
+    bridge, _, gateway, journal = build_stage(environment, command=command)
+    try:
+        with pytest.raises(api().BridgeError, match="stage_prompt_body_forbidden"):
+            bridge.run_once()
+        assert seen == []
+    finally:
+        gateway.close()
+        journal.close()
+
+
+@pytest.mark.parametrize(
+    ("mutation", "expected"),
+    [
+        ("generation", "durable_owner_or_generation"),
+        ("assignment", "durable_assignment_mismatch"),
+        ("intent", "durable_intent_mismatch"),
+        ("status", "durable_command_requires_reconcile"),
+        ("subject", "delivery_subject_mismatch"),
+    ],
+)
+def test_stage_delivery_rejects_mismatched_owner_or_intent(
+    environment: Any, mutation: str, expected: str
+) -> None:
+    root, seen, _ = environment
+    command = stage_command()
+    write_stage_prompt(root, command)
+    authority = StageAuthority(command)
+    if mutation == "generation":
+        authority.value["record"]["generation"] = 2
+    elif mutation == "assignment":
+        authority.value["record"]["poolId"] = "other-pool"
+    elif mutation == "intent":
+        authority.value["command"]["promptRef"] = "c" * 32
+    elif mutation == "status":
+        authority.value["status"] = "completed"
+    bridge, _, gateway, journal = build_stage(environment, command=command, authority=authority)
+    try:
+        if mutation == "subject":
+            # Rebuild the gateway with a foreign subject to prove the bridge fence.
+            gateway.close()
+            journal.close()
+            module = api()
+            delivery = {
+                "deliveryId": "delivery-stage-1",
+                "subject": "hi.fleet.control.other-worker",
+                "payload": json.dumps(command),
+                "streamSequence": 1,
+                "numDelivered": 1,
+            }
+            gateway = module.GatewayProcess(
+                [
+                    sys.executable,
+                    "-u",
+                    "-c",
+                    GATEWAY,
+                    json.dumps(delivery),
+                    str(root / "gateway.log"),
+                ]
+            )
+            journal = module.DeliveryJournal(root / "journal")
+            bridge = module.AttachmentBridge(
+                gateway=gateway,
+                worker=module.UnixWorker(root / "worker"),
+                authority=authority,
+                spool=module.PrivateSpool(root / "spool"),
+                journal=journal,
+                worker_id="worker-1",
+                generation=1,
+                timeout=2,
+                heartbeat_interval=0.2,
+            )
+        with pytest.raises(api().BridgeError, match=expected):
+            bridge.run_once()
+        assert seen == []
+    finally:
+        gateway.close()
+        journal.close()
+
+
+def test_stage_worker_unreachable_is_uncertain_and_never_resent(environment: Any) -> None:
+    root, seen, responses = environment
+    command = stage_command()
+    write_stage_prompt(root, command)
+    responses.append(None)
+    bridge, _, gateway, journal = build_stage(environment, command=command)
+    try:
+        with pytest.raises(api().BridgeError):
+            bridge.run_once()
+    finally:
+        gateway.close()
+        journal.close()
+    bridge, _, gateway, journal = build_stage(environment, command=command)
+    try:
+        with pytest.raises(api().BridgeError, match="outcome_unknown"):
+            bridge.run_once()
+        assert len(seen) == 1
+        assert "uncertain" in journal.commands["stage-1"]
+    finally:
+        gateway.close()
+        journal.close()
+
+
+def test_stage_receipt_retained_when_owner_confirmation_fails(environment: Any) -> None:
+    root, seen, responses = environment
+    command = stage_command()
+    write_stage_prompt(root, command)
+    responses.append(stage_result(command))
+    authority = StageAuthority(command)
+    authority.confirm_fail = True
+    bridge, _, gateway, journal = build_stage(environment, command=command, authority=authority)
+    try:
+        with pytest.raises(api().BridgeError, match="owner_confirmation_unavailable"):
+            bridge.run_once()
+        assert "receipt" in journal.commands["stage-1"]
+        assert "acknowledged" not in journal.commands["stage-1"]
+    finally:
+        gateway.close()
+        journal.close()
+    authority.confirm_fail = False
+    bridge, _, gateway, journal = build_stage(environment, command=command, authority=authority)
+    try:
+        bridge.run_once()
+        assert len(seen) == 1
+        assert len(authority.confirmations) == 1
+    finally:
+        gateway.close()
+        journal.close()
+
+
+def test_stage_result_digest_and_binding_fail_before_ack(environment: Any) -> None:
+    root, seen, responses = environment
+    command = stage_command()
+    write_stage_prompt(root, command)
+    result = stage_result(command)
+    result["resultRef"] = "f" * 32
+    responses.append(result)
+    bridge, _, gateway, journal = build_stage(environment, command=command)
+    try:
+        with pytest.raises(api().BridgeError, match="stage_result_digest_mismatch"):
+            bridge.run_once()
+        assert len(seen) == 1
+        frames = [json.loads(line) for line in (root / "gateway.log").read_text().splitlines()]
+        assert all(frame["operation"] != "ack" for frame in frames)
     finally:
         gateway.close()
         journal.close()

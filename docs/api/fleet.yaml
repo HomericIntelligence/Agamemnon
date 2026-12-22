@@ -1191,6 +1191,234 @@ components:
           properties:
             provenance: {type: string, enum: [manual]}
             verifiedApproval: {type: boolean, enum: [false]}
+    StageIdentifier:
+      type: string
+      pattern: '^[A-Za-z0-9][A-Za-z0-9_-]{0,127}$'
+    StageDigest:
+      type: string
+      pattern: '^[a-f0-9]{64}$'
+    StageReference:
+      type: string
+      pattern: '^[a-f0-9]{32}$'
+    StageRevision:
+      type: string
+      pattern: '^[a-f0-9]{40}$'
+    StageWorkspaceKey:
+      type: string
+      pattern: '^[a-z0-9][a-z0-9-]{0,127}$'
+    StageRepository:
+      type: string
+      pattern: '^[A-Za-z0-9][A-Za-z0-9_.-]{0,99}/[A-Za-z0-9][A-Za-z0-9_.-]{0,99}$'
+    StageBudgets:
+      type: object
+      additionalProperties: false
+      required: [deadlineSeconds, testTimeoutSeconds, maxTurns]
+      properties:
+        deadlineSeconds: {type: integer, minimum: 1, maximum: 86400}
+        testTimeoutSeconds: {type: integer, minimum: 1, maximum: 86400}
+        maxTurns: {type: integer, minimum: 1, maximum: 1024}
+    StageAssignment:
+      type: object
+      additionalProperties: false
+      required: [workerId, poolId, host, allocationId, generation]
+      properties:
+        workerId: {$ref: '#/components/schemas/StageIdentifier'}
+        poolId: {$ref: '#/components/schemas/StageIdentifier'}
+        host: {type: string, minLength: 1, maxLength: 1024}
+        allocationId:
+          oneOf:
+            - {$ref: '#/components/schemas/StageIdentifier'}
+            - {type: 'null'}
+        generation: {type: integer, minimum: 1, maximum: 9223372036854775807}
+    StageCommand:
+      type: object
+      additionalProperties: false
+      required:
+        - schema
+        - commandId
+        - idempotencyKey
+        - generation
+        - repository
+        - issue
+        - stage
+        - planSha256
+        - baseRevision
+        - branch
+        - workspaceKey
+        - promptRef
+        - promptSha256
+        - budgets
+        - assignment
+      properties:
+        schema: {type: string, const: hi/fleet/stage/v1}
+        commandId: {$ref: '#/components/schemas/StageIdentifier'}
+        idempotencyKey: {$ref: '#/components/schemas/StageIdentifier'}
+        generation: {type: integer, minimum: 1, maximum: 9223372036854775807}
+        repository: {$ref: '#/components/schemas/StageRepository'}
+        issue: {type: integer, minimum: 1, maximum: 9223372036854775807}
+        stage: {type: string, enum: [planning, implementation, pr_review]}
+        planSha256:
+          oneOf:
+            - {$ref: '#/components/schemas/StageDigest'}
+            - {type: 'null'}
+        baseRevision: {$ref: '#/components/schemas/StageRevision'}
+        branch:
+          type: [string, 'null']
+          maxLength: 200
+        workspaceKey: {$ref: '#/components/schemas/StageWorkspaceKey'}
+        promptRef: {$ref: '#/components/schemas/StageReference'}
+        promptSha256: {$ref: '#/components/schemas/StageDigest'}
+        budgets: {$ref: '#/components/schemas/StageBudgets'}
+        assignment: {$ref: '#/components/schemas/StageAssignment'}
+      description: >-
+        Closed reference-only stage intent. promptRef and promptSha256 identify
+        the private prompt body; no prompt body is admitted or stored here.
+        Implementation requires a branch; planning and PR review may use null
+        planSha256 and branch.
+    StagePullRequest:
+      type: object
+      additionalProperties: false
+      required: [number, headRefName, headRefOid]
+      properties:
+        number: {type: integer, minimum: 1, maximum: 1000000000}
+        headRefName: {type: string, minLength: 1, maxLength: 200}
+        headRefOid: {$ref: '#/components/schemas/StageRevision'}
+    StageRequest:
+      type: object
+      additionalProperties: false
+      required: [command]
+      properties:
+        operation: {type: string, const: run-stage}
+        command: {$ref: '#/components/schemas/StageCommand'}
+        intentDigest: {$ref: '#/components/schemas/StageDigest'}
+        reservationPaths:
+          type: array
+          maxItems: 4096
+          items: {type: string, minLength: 1, maxLength: 4096}
+        pullRequest:
+          oneOf:
+            - {$ref: '#/components/schemas/StagePullRequest'}
+            - {type: 'null'}
+        testsCommand: {type: string, minLength: 1, maxLength: 8192}
+        targetId: {$ref: '#/components/schemas/StageIdentifier'}
+      description: >-
+        Fleet-management run-stage request. A flat StageCommand body is also
+        accepted on an admitted session target. The command and its references
+        remain immutable for the command identifier.
+    StageResultPullRequest:
+      type: object
+      additionalProperties: false
+      required: [number, url]
+      properties:
+        number: {type: integer, minimum: 1, maximum: 1000000000}
+        url: {type: string, pattern: '^https://github\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]{0,9}$'}
+    StageResultTest:
+      type: object
+      additionalProperties: false
+      required: [commandDigest, exitCode, durationSeconds, summaryDigest]
+      properties:
+        commandDigest: {$ref: '#/components/schemas/StageDigest'}
+        exitCode: {type: integer, minimum: 0, maximum: 255}
+        durationSeconds: {type: integer, minimum: 0, maximum: 86400}
+        summaryDigest: {$ref: '#/components/schemas/StageDigest'}
+    StageResult:
+      type: object
+      additionalProperties: false
+      required:
+        - schema
+        - commandId
+        - generation
+        - outcome
+        - stage
+        - workspaceKey
+        - baseRevision
+        - headRevision
+        - branch
+        - pullRequest
+        - changedPaths
+        - tests
+        - reasonCode
+        - message
+        - resultRef
+        - sha256
+      properties:
+        schema: {type: string, const: hi/fleet/stage-result/v1}
+        commandId: {$ref: '#/components/schemas/StageIdentifier'}
+        generation: {type: integer, minimum: 1, maximum: 9223372036854775807}
+        outcome: {type: string, enum: [completed, failed, blocked]}
+        stage: {type: string, enum: [planning, implementation, pr_review]}
+        workspaceKey: {$ref: '#/components/schemas/StageWorkspaceKey'}
+        baseRevision: {$ref: '#/components/schemas/StageRevision'}
+        headRevision:
+          oneOf:
+            - {$ref: '#/components/schemas/StageRevision'}
+            - {type: 'null'}
+        branch:
+          type: [string, 'null']
+          maxLength: 200
+        pullRequest:
+          oneOf:
+            - {$ref: '#/components/schemas/StageResultPullRequest'}
+            - {type: 'null'}
+        changedPaths:
+          type: array
+          maxItems: 4096
+          items: {type: string, minLength: 1, maxLength: 4096}
+        tests:
+          oneOf:
+            - {$ref: '#/components/schemas/StageResultTest'}
+            - {type: 'null'}
+        reasonCode:
+          oneOf:
+            - {$ref: '#/components/schemas/StageIdentifier'}
+            - {type: 'null'}
+        message:
+          type: [string, 'null']
+          maxLength: 65536
+        resultRef:
+          oneOf:
+            - {$ref: '#/components/schemas/StageReference'}
+            - {type: 'null'}
+        sha256: {$ref: '#/components/schemas/StageDigest'}
+      description: >-
+        Canonical digest-bound stage result. sha256 is the SHA-256 of compact
+        sorted UTF-8 JSON over all other fields. The result carries references
+        and digests, never prompt or provider output bodies.
+    StageResultFact:
+      type: object
+      additionalProperties: false
+      required:
+        - schema
+        - eventId
+        - workerId
+        - generation
+        - kind
+        - targetKind
+        - targetId
+        - commandId
+        - status
+        - resultDigest
+        - stageResult
+      properties:
+        schema: {type: string, const: hi/fleet/v1}
+        eventId: {type: string}
+        workerId: {$ref: '#/components/schemas/StageIdentifier'}
+        generation: {type: integer, minimum: 1, maximum: 9223372036854775807}
+        kind: {type: string, const: stage-result}
+        targetKind: {type: string, const: workers}
+        targetId: {$ref: '#/components/schemas/StageIdentifier'}
+        commandId: {$ref: '#/components/schemas/StageIdentifier'}
+        status: {type: string, enum: [completed, failed, blocked]}
+        resultDigest: {$ref: '#/components/schemas/StageDigest'}
+        resultRef:
+          oneOf:
+            - {$ref: '#/components/schemas/StageReference'}
+            - {type: 'null'}
+        stageResult: {$ref: '#/components/schemas/StageResult'}
+      description: >-
+        Idempotent controller confirmation for one worker-owned stage result.
+        The bridge also publishes a compact hi/fleet/stage-receipt/v1 event to
+        hi.fleet.events.{workerId} for the Keystone role queue.
     CommandRequest:
       type: object
       required: [commandId, idempotencyKey, generation, payload]
