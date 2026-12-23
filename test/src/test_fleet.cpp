@@ -488,8 +488,11 @@ TEST_F(FleetRoutes, DurableCommandUsesCanonicalRoleQueueAndWaitsForObservedStart
   ASSERT_EQ(response->status, 202) << response->body;
   ASSERT_EQ(publisher.calls.size(), 1u);
   EXPECT_EQ(publisher.calls[0].subject, "hi.myrmidon.pipeline.task-agent.task.task-1");
+  const auto published = json::parse(publisher.calls[0].payload);
+  EXPECT_EQ(published["issueRefs"], json::array({"org/repo#1"}));
   auto record = json::parse(client->Get("/v1/fleet/sessions/session-1")->body);
   EXPECT_EQ(record["status"], "admitted");
+  EXPECT_EQ(record["issueRefs"], json::array({"org/repo#1"}));
   EXPECT_TRUE(record["lastActivityAt"].is_null());
   EXPECT_EQ(record["claimStatus"], "reserved");
   EXPECT_EQ(record["poolId"], "laptop");

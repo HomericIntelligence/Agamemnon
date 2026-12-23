@@ -1137,6 +1137,11 @@ components:
         claimStatus: {type: string, enum: [unclaimed, reserved, claimed, released]}
         taskId: {type: string}
         issueUrl: {type: string}
+        issueRefs:
+          type: array
+          maxItems: 100
+          items: {type: string}
+          description: Canonical issue references derived from issueUrl.
         agentId: {type: string}
         sessionId: {type: string}
         executionId: {type: string}
@@ -1457,6 +1462,13 @@ components:
             executionId: {type: string}
             workspace: {type: string}
             stage: {type: string}
+            issueRefs:
+              type: array
+              maxItems: 100
+              items: {type: string}
+              description: >-
+                Canonical issue references derived from the session issueUrl for a
+                start command. Empty when the session has no canonical issue URL.
     Acknowledgment:
       type: object
       required: [schema, eventId, workerId, commandId, generation, status, receipt]
