@@ -51,11 +51,14 @@ reconciliation without changing task ownership or implementation state labels.
 3. Create a session with `{id, workerId, agentId, workspace, taskId?, issueUrl?,
    domain?, hmasRole?, stage?}`. The controller copies host/allocation/pool linkage
    from the registered worker. A session receives a durable execution ID if omitted.
-   A task-backed start requires an eligible, unassigned Pending HMAS leaf with
-   completed dependencies. Previously delegated legacy work requires inventory
-   reconciliation before adoption.
+   The controller derives `issueRefs` from a canonical `issueUrl`
+   (`https://github.com/{owner}/{repo}/issues/{number}` becomes `owner/repo#number`);
+   the list is empty when the URL is absent or not canonical. A task-backed start
+   requires an eligible, unassigned Pending HMAS leaf with completed dependencies.
+   Previously delegated legacy work requires inventory reconciliation before adoption.
 4. Submit a `start` command with `{commandId, idempotencyKey, generation, payload:{}}`.
-   This creates a provider session without supplying a prompt.
+   This creates a provider session without supplying a prompt. The command envelope
+   copies the session `issueRefs` for the worker admission identity.
 5. After its command acknowledgment, submit `input` with exactly one `inputRef`
    or `promptRef`. Submit approval responses with `respond`, `responseRef`, and
    `requestId`. The trusted attachment adapter resolves private bodies before

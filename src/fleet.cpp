@@ -62,6 +62,16 @@ std::string string_field(const json& body, const std::string& name, bool require
   return value;
 }
 
+std::string issue_ref_from_record(const json& record) {
+  if (!record.contains("issueUrl") || !record.at("issueUrl").is_string()) return "";
+  static const std::regex pattern(R"(https://github\.com/([A-Za-z0-9][A-Za-z0-9_.-]{0,99})/)"
+                                  R"(([A-Za-z0-9][A-Za-z0-9_.-]{0,99})/issues/([1-9][0-9]{0,9}))");
+  std::smatch match;
+  const auto& url = record.at("issueUrl").get_ref<const std::string&>();
+  if (!std::regex_match(url, match, pattern)) return "";
+  return match[1].str() + "/" + match[2].str() + "#" + match[3].str();
+}
+
 void check_kind(const std::string& kind) {
   if (!kinds.contains(kind)) throw FleetError(404, "unknown Fleet resource");
 }
@@ -756,6 +766,10 @@ json FleetService::prepare_create_(const std::string& kind, const json& body) {
     if (kind == "sessions") {
       record["sessionId"] = id;
       if (!record.contains("executionId")) record["executionId"] = generate_uuid();
+      json issue_refs = json::array();
+      const auto issue_ref = issue_ref_from_record(record);
+      if (!issue_ref.empty()) issue_refs.push_back(issue_ref);
+      record["issueRefs"] = issue_refs;
     }
     if (kind == "executions") record["executionId"] = id;
   }
@@ -1364,6 +1378,13 @@ json FleetService::command(const std::string& kind, const std::string& id,
                    {"payload", payload}};
   for (const auto* field : {"taskId", "agentId", "sessionId", "executionId", "workspace", "stage"})
     if (record.contains(field)) envelope[field] = record[field];
+  if (kind == "sessions" && !record.contains("issueRefs")) {
+    json refs = json::array();
+    const auto issue_ref = issue_ref_from_record(record);
+    if (!issue_ref.empty()) refs.push_back(issue_ref);
+    record["issueRefs"] = refs;
+  }
+  if (operation == "start" && kind == "sessions") envelope["issueRefs"] = record["issueRefs"];
   std::string subject = "hi.fleet.control." + worker_id;
   if (operation == "start" && kind != "workers" && record.contains("taskId")) {
     auto task_id = string_field(record, "taskId");
