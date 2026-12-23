@@ -618,8 +618,10 @@ The same facts enter through `hi.fleet.events.{workerId}`, which is retained by
 `UTF8(subject) || NUL || UTF8(eventId)`; the original `eventId` remains in the
 fact. Agamemnon returns
 `{record,eventId,acknowledged:true}` on `hi.fleet.acks.{workerId}` only after
-accepting the fact. A worker retains its journal until acknowledgment. JetStream
-publication is not, by itself, Agamemnon's durable owner acknowledgment.
+accepting the fact; `homeric-myrmidon` also retains `hi.fleet.acks.>` so owner
+acknowledgements do not fail as an unmatched JetStream publish subject. A worker
+retains its journal until acknowledgment. JetStream publication is not, by
+itself, Agamemnon's durable owner acknowledgment.
 
 Provider activity and turn outcomes do not complete canonical issues. An idle
 turn retains the session claim. A cancellation or interruption releases its
