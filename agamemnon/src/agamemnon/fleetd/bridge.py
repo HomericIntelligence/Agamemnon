@@ -12,6 +12,7 @@ from typing import Protocol
 
 from .common import (
     ASSIGNMENT,
+    MAX_DEADLINE_SECONDS,
     BridgeError,
     Deadline,
     Json,
@@ -417,7 +418,7 @@ class AttachmentBridge:
     ) -> None:
         self.worker_id = identifier(worker_id, route=True)
         require(type(generation) is int and generation > 0, "invalid_generation")
-        require(0 < heartbeat_interval < timeout <= 300, "invalid_deadline")
+        require(0 < heartbeat_interval < timeout <= MAX_DEADLINE_SECONDS, "invalid_deadline")
         self.generation, self.timeout, self.heartbeat_interval = (
             generation,
             timeout,

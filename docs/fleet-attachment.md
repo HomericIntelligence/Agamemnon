@@ -211,11 +211,13 @@ supplies that exact value, and preserves `waitingReason:
 allow Agamemnon to apply its release gate; the bridge never infers cleanup from
 an idle activity or a completed command acknowledgment.
 
-The configured command deadline is at most 300 seconds and defaults to 60.
-Worker waits renew delivery progress every five seconds by default. Provision
-the consumer's acknowledgment wait above the renewal interval, and leave enough
-headroom for controller validation and attachment latency. A timeout preserves
-uncertainty; it does not prove that a provider turn stopped.
+The configured command deadline is at most 86460 seconds and defaults to 60.
+The maximum covers one maximum `stage` budget (`deadlineSeconds` up to 86400)
+plus the 60-second nested worker exchange margin. Worker waits renew delivery
+progress every five seconds by default. Provision the consumer's acknowledgment
+wait above the renewal interval, and leave enough headroom for controller
+validation and attachment latency. A timeout preserves uncertainty; it does not
+prove that a provider turn stopped.
 
 Durable authority HTTP calls use one monotonic operation deadline through name
 resolution, each TCP connection attempt, TLS handshake, request writes, response

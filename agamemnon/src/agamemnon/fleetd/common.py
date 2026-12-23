@@ -13,6 +13,7 @@ from typing import Any
 
 Json = dict[str, Any]
 MAX_FRAME = 1024 * 1024
+MAX_DEADLINE_SECONDS = 86_460
 MAX_PRIVATE = 128 * 1024
 IDENTITY = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.:-]{0,255}\Z")
 ROUTE_ID = re.compile(r"[A-Za-z0-9][A-Za-z0-9_-]{0,127}\Z")
@@ -87,7 +88,7 @@ def private_directory(path: Path, owner_uid: int) -> int:
 
 class Deadline:
     def __init__(self, timeout: float) -> None:
-        require(0 < timeout <= 300, "invalid_deadline")
+        require(0 < timeout <= MAX_DEADLINE_SECONDS, "invalid_deadline")
         self.end = time.monotonic() + timeout
 
     def remaining(self) -> float:
