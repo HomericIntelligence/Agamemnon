@@ -196,6 +196,19 @@ void stage_pull_request(const json& value) {
     throw FleetError(400, "stage_invalid_field");
 }
 
+void stage_result_pull_request(const json& value) {
+  if (value.is_null()) return;
+  stage_fields(value, {"number", "url"});
+  if (!stage_counter(value.at("number"), 1, 1000000000ULL))
+    throw FleetError(400, "stage_invalid_field");
+  const auto url = stage_text(value, "url");
+  static const std::regex pattern(
+      "https://github\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]{0,9}");
+  if (!std::regex_match(url, pattern) ||
+      !url.ends_with("/pull/" + std::to_string(value.at("number").get<std::uint64_t>())))
+    throw FleetError(400, "stage_invalid_field");
+}
+
 json validate_stage_command(const json& command, const std::string& worker_id, const json& worker) {
   if (!command.is_object()) throw FleetError(400, "stage_invalid_field");
   stage_fields(command, {"schema", "commandId", "idempotencyKey", "generation", "repository",
@@ -365,7 +378,7 @@ json stage_result_body(const json& command, const json& result, const std::strin
   const auto& branch = result.at("branch");
   if (!branch.is_null() && (!branch.is_string() || !stage_branch(branch.get<std::string>())))
     throw FleetError(400, "stage_invalid_field");
-  stage_pull_request(result.at("pullRequest"));
+  stage_result_pull_request(result.at("pullRequest"));
   const auto& paths = result.at("changedPaths");
   if (!paths.is_array() || paths.size() > 4096) throw FleetError(400, "stage_invalid_field");
   for (const auto& path : paths) stage_repository_path(path);

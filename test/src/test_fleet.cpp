@@ -1358,6 +1358,62 @@ TEST_F(FleetRoutes, RunStageAdmissionIsReferenceOnlyImmutableAndReturnsStageResu
   tampered = fact;
   tampered["transcript"] = "private provider output";
   EXPECT_EQ(post("events", tampered)->status, 400);
+
+  // A completed implementation result carries the Hephaestus {number, url}
+  // pull request shape, not the command intent's ref/refOid shape.
+  auto implementation = stage;
+  implementation["commandId"] = "stage-impl";
+  implementation["idempotencyKey"] = "stage-impl-key";
+  implementation["stage"] = "implementation";
+  implementation["branch"] = "527-stage-result";
+  auto impl_request = request;
+  impl_request["command"] = implementation;
+  auto impl_admitted = post("workers/worker-1/run-stage", impl_request);
+  ASSERT_EQ(impl_admitted->status, 202) << impl_admitted->body;
+  json impl_result{
+      {"schema", "hi/fleet/stage-result/v1"},
+      {"commandId", "stage-impl"},
+      {"generation", 1},
+      {"outcome", "completed"},
+      {"stage", "implementation"},
+      {"workspaceKey", "ws-1"},
+      {"baseRevision", std::string(40, 'a')},
+      {"headRevision", std::string(40, 'b')},
+      {"branch", "527-stage-result"},
+      {"pullRequest",
+       {{"number", 42}, {"url", "https://github.com/HomericIntelligence/Agamemnon/pull/42"}}},
+      {"changedPaths", json::array({"tracked.txt"})},
+      {"tests",
+       {{"commandDigest", std::string(64, '1')},
+        {"exitCode", 0},
+        {"durationSeconds", 1},
+        {"summaryDigest", std::string(64, '2')}}},
+      {"reasonCode", nullptr},
+      {"message", nullptr},
+      {"resultRef", nullptr}};
+  impl_result["sha256"] = fleet_build::digest(impl_result);
+  json impl_fact = fact;
+  impl_fact["eventId"] = "worker-1:1:stage-impl:stage-result";
+  impl_fact["commandId"] = "stage-impl";
+  impl_fact["resultDigest"] = impl_result["sha256"];
+  impl_fact["resultRef"] = nullptr;
+  impl_fact["stageResult"] = impl_result;
+  auto impl_accepted = post("events", impl_fact);
+  ASSERT_EQ(impl_accepted->status, 200) << impl_accepted->body;
+  EXPECT_EQ(json::parse(client->Get("/v1/fleet/commands/stage-impl")->body)["status"], "completed");
+
+  json wrong_result = impl_result;
+  wrong_result["pullRequest"] = {
+      {"number", 42}, {"headRefName", "527-stage-result"}, {"headRefOid", std::string(40, 'b')}};
+  wrong_result.erase("sha256");
+  wrong_result["sha256"] = fleet_build::digest(wrong_result);
+  json wrong_shape = impl_fact;
+  wrong_shape["eventId"] = "worker-1:1:stage-impl:wrong-shape";
+  wrong_shape["resultDigest"] = wrong_result["sha256"];
+  wrong_shape["stageResult"] = wrong_result;
+  auto bad = post("events", wrong_shape);
+  ASSERT_EQ(bad->status, 400) << bad->body;
+  EXPECT_EQ(json::parse(bad->body)["error"], "stage_unknown_field");
 }
 
 TEST_F(FleetRoutes, FlatStageCommandOnAdmittedSessionTargetIsAccepted) {
