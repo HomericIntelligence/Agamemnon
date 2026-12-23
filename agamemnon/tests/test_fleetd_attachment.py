@@ -1676,6 +1676,44 @@ def test_stage_receipt_retained_when_owner_confirmation_fails(environment: Any) 
         journal.close()
 
 
+def test_bridge_deadline_covers_long_stage_budgets() -> None:
+    module = api()
+    from agamemnon.fleetd.common import Deadline
+
+    class Dummy:
+        def bind(self, worker_id: str, generation: int) -> None:
+            assert (worker_id, generation) == ("worker-1", 1)
+
+    for timeout in (600, 86_460):
+        bridge = module.AttachmentBridge(
+            gateway=Dummy(),
+            worker=Dummy(),
+            authority=Dummy(),
+            spool=Dummy(),
+            journal=Dummy(),
+            worker_id="worker-1",
+            generation=1,
+            timeout=timeout,
+            heartbeat_interval=5,
+        )
+        assert bridge.timeout == timeout
+    Deadline(86_460)
+    with pytest.raises(module.BridgeError, match="invalid_deadline"):
+        module.AttachmentBridge(
+            gateway=Dummy(),
+            worker=Dummy(),
+            authority=Dummy(),
+            spool=Dummy(),
+            journal=Dummy(),
+            worker_id="worker-1",
+            generation=1,
+            timeout=86_461,
+            heartbeat_interval=5,
+        )
+    with pytest.raises(module.BridgeError, match="invalid_deadline"):
+        Deadline(86_461)
+
+
 def test_stage_result_digest_and_binding_fail_before_ack(environment: Any) -> None:
     root, seen, responses = environment
     command = stage_command()
