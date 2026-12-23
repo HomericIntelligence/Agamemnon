@@ -171,7 +171,7 @@ bool NatsClient::publish_durable(const std::string& subject, const std::string& 
   if (subject.starts_with("hi.pipeline."))
     stream = "homeric-pipeline";
   else if (subject.starts_with("hi.myrmidon.") || subject.starts_with("hi.fleet.control.") ||
-           subject.starts_with("hi.fleet.events."))
+           subject.starts_with("hi.fleet.events.") || subject.starts_with("hi.fleet.acks."))
     stream = "homeric-myrmidon";
   else if (subject.starts_with("hi.tasks."))
     stream = "homeric-tasks";
@@ -370,7 +370,8 @@ void NatsClient::ensure_streams(bool durable_work) {
   static const StreamDef kStreams[] = {
       {"homeric-agents", {"hi.agents.>"}},
       {"homeric-tasks", {"hi.tasks.>"}},
-      {"homeric-myrmidon", {"hi.myrmidon.>", "hi.fleet.control.>", "hi.fleet.events.>"}},
+      {"homeric-myrmidon",
+       {"hi.myrmidon.>", "hi.fleet.control.>", "hi.fleet.events.>", "hi.fleet.acks.>"}},
       {"homeric-research", {"hi.research.>"}},
       {"homeric-pipeline", {"hi.pipeline.>"}},
       {"homeric-logs", {"hi.logs.>"}},

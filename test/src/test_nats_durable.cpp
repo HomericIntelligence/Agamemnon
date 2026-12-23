@@ -102,6 +102,20 @@ TEST_F(PrivateJetStream, InvalidInputRequiresDurableQuarantine) {
   }));
   EXPECT_EQ(calls, 1);
 }
+TEST_F(PrivateJetStream, FleetOwnerAcknowledgementsRetainOnMyrmidonStream) {
+  NatsClient client(url);
+  ASSERT_TRUE(client.connect());
+  client.ensure_streams(true);
+  const std::string subject = "hi.fleet.acks.worker-1";
+  const auto payload = json{{"eventId", "worker-1:1:fact-1"}, {"acknowledged", true}}.dump();
+  ASSERT_TRUE(client.publish(subject, payload));
+  natsMsg* retained = nullptr;
+  ASSERT_EQ(js_GetLastMsg(&retained, js, "homeric-myrmidon", subject.c_str(), nullptr, nullptr),
+            NATS_OK);
+  EXPECT_EQ(std::string(natsMsg_GetData(retained), natsMsg_GetDataLength(retained)), payload);
+  natsMsg_Destroy(retained);
+}
+
 TEST_F(PrivateJetStream, StrictPublishNeverFallsBackAndDeduplicates) {
   NatsClient client(url);
   ASSERT_TRUE(client.connect());
@@ -128,6 +142,7 @@ TEST_F(PrivateJetStream, RawIdsDoNotCollideAcrossTaskControlAndFactSubjects) {
       {"homeric-myrmidon", "hi.myrmidon.pipeline.task-agent.task.shared"},
       {"homeric-myrmidon", "hi.fleet.control.worker-1"},
       {"homeric-myrmidon", "hi.fleet.events.worker-1"},
+      {"homeric-myrmidon", "hi.fleet.acks.worker-1"},
       {"homeric-pipeline", "hi.pipeline.epic.collision.registered"},
       {"homeric-tasks", "hi.tasks.mesh.shared.started"},
   };
