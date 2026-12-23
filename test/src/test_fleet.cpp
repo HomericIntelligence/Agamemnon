@@ -1370,24 +1370,27 @@ TEST_F(FleetRoutes, RunStageAdmissionIsReferenceOnlyImmutableAndReturnsStageResu
   impl_request["command"] = implementation;
   auto impl_admitted = post("workers/worker-1/run-stage", impl_request);
   ASSERT_EQ(impl_admitted->status, 202) << impl_admitted->body;
-  json impl_result{{"schema", "hi/fleet/stage-result/v1"},
-                   {"commandId", "stage-impl"},
-                   {"generation", 1},
-                   {"outcome", "completed"},
-                   {"stage", "implementation"},
-                   {"workspaceKey", "ws-1"},
-                   {"baseRevision", std::string(40, 'a')},
-                   {"headRevision", std::string(40, 'b')},
-                   {"branch", "527-stage-result"},
-                   {"pullRequest", {{"number", 42}, {"url", "https://github.com/HomericIntelligence/Agamemnon/pull/42"}}},
-                   {"changedPaths", json::array({"tracked.txt"})},
-                   {"tests", {{"commandDigest", std::string(64, '1')},
-                              {"exitCode", 0},
-                              {"durationSeconds", 1},
-                              {"summaryDigest", std::string(64, '2')}}},
-                   {"reasonCode", nullptr},
-                   {"message", nullptr},
-                   {"resultRef", nullptr}};
+  json impl_result{
+      {"schema", "hi/fleet/stage-result/v1"},
+      {"commandId", "stage-impl"},
+      {"generation", 1},
+      {"outcome", "completed"},
+      {"stage", "implementation"},
+      {"workspaceKey", "ws-1"},
+      {"baseRevision", std::string(40, 'a')},
+      {"headRevision", std::string(40, 'b')},
+      {"branch", "527-stage-result"},
+      {"pullRequest",
+       {{"number", 42}, {"url", "https://github.com/HomericIntelligence/Agamemnon/pull/42"}}},
+      {"changedPaths", json::array({"tracked.txt"})},
+      {"tests",
+       {{"commandDigest", std::string(64, '1')},
+        {"exitCode", 0},
+        {"durationSeconds", 1},
+        {"summaryDigest", std::string(64, '2')}}},
+      {"reasonCode", nullptr},
+      {"message", nullptr},
+      {"resultRef", nullptr}};
   impl_result["sha256"] = fleet_build::digest(impl_result);
   json impl_fact = fact;
   impl_fact["eventId"] = "worker-1:1:stage-impl:stage-result";
@@ -1400,9 +1403,8 @@ TEST_F(FleetRoutes, RunStageAdmissionIsReferenceOnlyImmutableAndReturnsStageResu
   EXPECT_EQ(json::parse(client->Get("/v1/fleet/commands/stage-impl")->body)["status"], "completed");
 
   json wrong_result = impl_result;
-  wrong_result["pullRequest"] = {{"number", 42},
-                                 {"headRefName", "527-stage-result"},
-                                 {"headRefOid", std::string(40, 'b')}};
+  wrong_result["pullRequest"] = {
+      {"number", 42}, {"headRefName", "527-stage-result"}, {"headRefOid", std::string(40, 'b')}};
   wrong_result.erase("sha256");
   wrong_result["sha256"] = fleet_build::digest(wrong_result);
   json wrong_shape = impl_fact;

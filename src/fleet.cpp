@@ -199,7 +199,8 @@ void stage_pull_request(const json& value) {
 void stage_result_pull_request(const json& value) {
   if (value.is_null()) return;
   stage_fields(value, {"number", "url"});
-  if (!stage_counter(value.at("number"), 1, 1000000000ULL)) throw FleetError(400, "stage_invalid_field");
+  if (!stage_counter(value.at("number"), 1, 1000000000ULL))
+    throw FleetError(400, "stage_invalid_field");
   const auto url = stage_text(value, "url");
   static const std::regex pattern(
       "https://github\\.com/[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+/pull/[1-9][0-9]{0,9}");
