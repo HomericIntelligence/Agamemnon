@@ -726,7 +726,7 @@ paths:
         required: true
         schema:
           type: string
-          enum: [start, input, respond, interrupt, cancel, resume, drain]
+          enum: [start, input, respond, interrupt, cancel, resume, drain, run-stage]
     post:
       tags: [fleet]
       operationId: fleetCommand
@@ -737,8 +737,12 @@ paths:
         require allocation adapters and currently return 409. Drain applies to workers.
         Typed subordinate builds accept only BuildCancel here, selected by the
         retained record; the explicit build-jobs/{id}/cancel path documents that
-        contract. Other generic commands return 409 for typed builds. Existing
-        records without build metadata retain the CommandRequest contract.
+        contract. Other generic commands return 409 for typed builds. run-stage
+        accepts a closed reference-only StageRequest on a worker or an admitted
+        session, or a flat StageCommand on a session; it publishes the canonical
+        stage command without a prompt body and returns the durable command
+        status. Existing records without build metadata retain the CommandRequest
+        contract.
       requestBody:
         required: true
         content:
@@ -747,6 +751,8 @@ paths:
               oneOf:
                 - $ref: './fleet.yaml#/components/schemas/CommandRequest'
                 - $ref: './fleet.yaml#/components/schemas/BuildCancel'
+                - $ref: './fleet.yaml#/components/schemas/StageRequest'
+                - $ref: './fleet.yaml#/components/schemas/StageCommand'
       responses:
         '202':
           description: Durable intent; execution may still be pending
@@ -759,6 +765,14 @@ paths:
                       command: {$ref: './fleet.yaml#/components/schemas/Command'}
                       status: {type: string, enum: [pending, accepted, completed, failed, superseded]}
                   - $ref: './fleet.yaml#/components/schemas/BuildCancelResponse'
+                  - type: object
+                    required: [command, status]
+                    properties:
+                      command: {$ref: './fleet.yaml#/components/schemas/StageCommand'}
+                      status: {type: string, enum: [pending, accepted, completed, failed, blocked, superseded]}
+                      stageRequest: {$ref: './fleet.yaml#/components/schemas/StageRequest'}
+                      stageResult: {$ref: './fleet.yaml#/components/schemas/StageResult'}
+                      intentDigest: {$ref: './fleet.yaml#/components/schemas/StageDigest'}
         '400': {$ref: './fleet.yaml#/components/responses/Invalid'}
         '409': {$ref: './fleet.yaml#/components/responses/Conflict'}
         '503': {$ref: './fleet.yaml#/components/responses/Unavailable'}
@@ -838,9 +852,15 @@ paths:
                 type: object
                 required: [command, status, record]
                 properties:
-                  command: {$ref: './fleet.yaml#/components/schemas/FleetReadableCommand'}
+                  command:
+                    oneOf:
+                      - $ref: './fleet.yaml#/components/schemas/FleetReadableCommand'
+                      - $ref: './fleet.yaml#/components/schemas/StageCommand'
                   status: {type: string}
                   record: {$ref: './fleet.yaml#/components/schemas/FleetReadableRecord'}
+                  stageRequest: {$ref: './fleet.yaml#/components/schemas/StageRequest'}
+                  stageResult: {$ref: './fleet.yaml#/components/schemas/StageResult'}
+                  intentDigest: {$ref: './fleet.yaml#/components/schemas/StageDigest'}
         '404': {$ref: './fleet.yaml#/components/responses/Missing'}
         '503': {$ref: './fleet.yaml#/components/responses/Unavailable'}
   /v1/fleet/events:
@@ -878,9 +898,9 @@ paths:
       operationId: fleetObserve
       summary: Accept a versioned worker fact through Agamemnon
       description: >-
-        Applies fenced command receipts or observed activity without authorizing
-        issue completion. Typed build grants and terminal facts are rejected here;
-        the dedicated claim-run/facts paths require a separately bound supervisor key.
+        Applies fenced command receipts, stage results, or observed activity without
+        authorizing issue completion. Typed build grants and terminal facts are rejected
+        here; the dedicated claim-run/facts paths require a separately bound supervisor key.
       requestBody:
         required: true
         content:
@@ -889,6 +909,7 @@ paths:
               oneOf:
                 - $ref: './fleet.yaml#/components/schemas/Activity'
                 - $ref: './fleet.yaml#/components/schemas/Acknowledgment'
+                - $ref: './fleet.yaml#/components/schemas/StageResultFact'
       responses:
         '200': {$ref: './fleet.yaml#/components/responses/Acknowledged'}
         '400': {$ref: './fleet.yaml#/components/responses/Invalid'}

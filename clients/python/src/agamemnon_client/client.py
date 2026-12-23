@@ -103,7 +103,16 @@ class AgamemnonClient:
         self, kind: str, identifier: str, operation: str, body: dict[str, Any]
     ) -> dict[str, Any]:
         """Submit durable control intent. Private input remains a reference."""
-        if operation not in {"start", "input", "respond", "interrupt", "cancel", "resume", "drain"}:
+        if operation not in {
+            "start",
+            "input",
+            "respond",
+            "interrupt",
+            "cancel",
+            "resume",
+            "drain",
+            "run-stage",
+        }:
             raise ValueError("unsupported Fleet operation")
         return cast(
             "dict[str, Any]",

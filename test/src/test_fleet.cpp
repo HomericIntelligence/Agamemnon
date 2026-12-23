@@ -2,6 +2,7 @@
 #include "agamemnon/fake_fleet_database.hpp"
 #include "agamemnon/fake_nats_publisher.hpp"
 #include "agamemnon/fleet.hpp"
+#include "agamemnon/fleet_build.hpp"
 #include "agamemnon/github_client.hpp"
 #include "agamemnon/metrics.hpp"
 #include "agamemnon/orchestrator.hpp"
@@ -790,7 +791,14 @@ TEST_F(FleetRoutes, WorkerProtocolAndUnadmittedActivityAreRejected) {
 
 TEST_F(FleetRoutes, WorkerActivityIsOrderedAndDoesNotWriteDurableRecordsPerPacket) {
   seed_session();
+  const auto session = json::parse(client->Get("/v1/fleet/sessions/session-1")->body);
+  EXPECT_EQ(session["hostId"], "laptop");
+  EXPECT_EQ(session["released"], false);
+  EXPECT_EQ(session["admissionReserved"], false);
   ASSERT_EQ(post("sessions/session-1/start", command())->status, 202);
+  const auto admitted = json::parse(client->Get("/v1/fleet/sessions/session-1")->body);
+  EXPECT_EQ(admitted["released"], false);
+  EXPECT_EQ(admitted["admissionReserved"], true);
   ASSERT_EQ(post("events", activity("model_working"))->status, 200);
   auto writes = db->writes;
   ASSERT_EQ(post("events", activity("tool_running", 2))->status, 200);
@@ -1225,6 +1233,160 @@ TEST_F(FleetRoutes, ConfirmedInterruptSupersedesPendingControlAndAllowsResume) {
   ASSERT_EQ(post("events", activity("idle", 1, "interrupted"))->status, 200);
   EXPECT_EQ(json::parse(client->Get("/v1/fleet/commands/command-1")->body)["status"], "superseded");
   EXPECT_EQ(post("sessions/session-1/resume", command("resume-1"))->status, 202);
+}
+
+TEST_F(FleetRoutes, RunStageAdmissionIsReferenceOnlyImmutableAndReturnsStageResult) {
+  seed_session();
+  auto stage =
+      json{{"schema", "hi/fleet/stage/v1"},
+           {"commandId", "stage-1"},
+           {"idempotencyKey", "stage-key-1"},
+           {"generation", 1},
+           {"repository", "HomericIntelligence/Agamemnon"},
+           {"issue", 527},
+           {"stage", "planning"},
+           {"planSha256", nullptr},
+           {"baseRevision", std::string(40, 'a')},
+           {"branch", nullptr},
+           {"workspaceKey", "ws-1"},
+           {"promptRef", std::string(32, 'b')},
+           {"promptSha256", std::string(64, 'c')},
+           {"budgets", {{"deadlineSeconds", 30}, {"testTimeoutSeconds", 30}, {"maxTurns", 1}}},
+           {"assignment",
+            {{"workerId", "worker-1"},
+             {"poolId", "laptop"},
+             {"host", "laptop"},
+             {"allocationId", nullptr},
+             {"generation", 1}}}};
+  auto request = json{{"operation", "run-stage"},
+                      {"command", stage},
+                      {"intentDigest", std::string(64, 'd')},
+                      {"reservationPaths", json::array({"tracked.txt"})},
+                      {"pullRequest", nullptr},
+                      {"testsCommand", "pytest tests"},
+                      {"targetId", "session-1"}};
+  // Admission stores the reference-only intent and publishes the raw stage command.
+  auto admitted = post("workers/worker-1/run-stage", request);
+  ASSERT_EQ(admitted->status, 202) << admitted->body;
+  EXPECT_EQ(json::parse(admitted->body)["status"], "pending");
+  ASSERT_FALSE(publisher.calls.empty());
+  EXPECT_EQ(publisher.calls.back().subject, "hi.fleet.control.worker-1");
+  EXPECT_EQ(json::parse(publisher.calls.back().payload), stage);
+
+  // The inspection view carries the immutable envelope and current worker record.
+  auto fetched = json::parse(client->Get("/v1/fleet/commands/stage-1")->body);
+  EXPECT_EQ(fetched["command"], stage);
+  EXPECT_EQ(fetched["status"], "pending");
+  EXPECT_EQ(fetched["intentDigest"], std::string(64, 'd'));
+  EXPECT_EQ(fetched["stageRequest"]["testsCommand"], "pytest tests");
+  EXPECT_EQ(fetched["stageRequest"]["targetId"], "session-1");
+  EXPECT_EQ(fetched["record"]["workerId"], "worker-1");
+
+  // Identical retries are idempotent; changed intent, bodies, and references fail.
+  EXPECT_EQ(post("workers/worker-1/run-stage", request)->status, 202);
+  auto changed = request;
+  changed["testsCommand"] = "pytest other";
+  EXPECT_EQ(post("workers/worker-1/run-stage", changed)->status, 409);
+  changed = request;
+  changed["transcript"] = "private prompt body";
+  auto rejected = post("workers/worker-1/run-stage", changed);
+  ASSERT_EQ(rejected->status, 400);
+  EXPECT_EQ(json::parse(rejected->body)["error"], "stage_unknown_field");
+  changed = request;
+  changed["command"]["prompt"] = "private prompt body";
+  rejected = post("workers/worker-1/run-stage", changed);
+  ASSERT_EQ(rejected->status, 400);
+  EXPECT_EQ(json::parse(rejected->body)["error"], "stage_prompt_body_forbidden");
+  changed = request;
+  changed["command"]["commandId"] = "stage-2";
+  changed["command"]["idempotencyKey"] = "stage-key-2";
+  changed["command"]["promptRef"] = "not-a-reference";
+  EXPECT_EQ(post("workers/worker-1/run-stage", changed)->status, 400);
+  changed = request;
+  changed["command"]["commandId"] = "stage-2";
+  changed["command"]["idempotencyKey"] = "stage-key-2";
+  changed["command"]["assignment"]["poolId"] = "other-pool";
+  auto mismatch = post("workers/worker-1/run-stage", changed);
+  ASSERT_EQ(mismatch->status, 409);
+  EXPECT_EQ(json::parse(mismatch->body)["error"], "stage_assignment_mismatch");
+
+  json result{{"schema", "hi/fleet/stage-result/v1"},
+              {"commandId", "stage-1"},
+              {"generation", 1},
+              {"outcome", "completed"},
+              {"stage", "planning"},
+              {"workspaceKey", "ws-1"},
+              {"baseRevision", std::string(40, 'a')},
+              {"headRevision", nullptr},
+              {"branch", nullptr},
+              {"pullRequest", nullptr},
+              {"changedPaths", json::array()},
+              {"tests", nullptr},
+              {"reasonCode", nullptr},
+              {"message", nullptr},
+              {"resultRef", std::string(32, 'e')}};
+  // A terminal result is digest-bound to the command and confirmed idempotently.
+  result["sha256"] = fleet_build::digest(result);
+  json fact{{"schema", "hi/fleet/v1"},
+            {"eventId", "worker-1:1:stage-1:stage-result"},
+            {"workerId", "worker-1"},
+            {"generation", 1},
+            {"kind", "stage-result"},
+            {"targetKind", "workers"},
+            {"targetId", "worker-1"},
+            {"commandId", "stage-1"},
+            {"status", "completed"},
+            {"resultDigest", result["sha256"]},
+            {"resultRef", result["resultRef"]},
+            {"stageResult", result}};
+  // The first confirmation records the terminal result; exact replay is idempotent.
+  auto accepted = post("events", fact);
+  ASSERT_EQ(accepted->status, 200) << accepted->body;
+  EXPECT_EQ(json::parse(accepted->body)["acknowledged"], true);
+  EXPECT_EQ(json::parse(accepted->body)["eventId"], fact["eventId"]);
+  EXPECT_EQ(json::parse(client->Get("/v1/fleet/commands/stage-1")->body)["status"], "completed");
+  EXPECT_EQ(json::parse(client->Get("/v1/fleet/commands/stage-1")->body)["stageResult"], result);
+  ASSERT_EQ(post("events", fact)->status, 200);
+
+  // A changed digest or extra field cannot replace the retained result.
+  auto tampered = fact;
+  tampered["resultDigest"] = std::string(64, 'f');
+  EXPECT_EQ(post("events", tampered)->status, 409);
+  tampered = fact;
+  tampered["transcript"] = "private provider output";
+  EXPECT_EQ(post("events", tampered)->status, 400);
+}
+
+TEST_F(FleetRoutes, FlatStageCommandOnAdmittedSessionTargetIsAccepted) {
+  seed_session();
+  ASSERT_EQ(post("sessions/session-1/start", command())->status, 202);
+  auto stage =
+      json{{"schema", "hi/fleet/stage/v1"},
+           {"commandId", "stage-session"},
+           {"idempotencyKey", "stage-session-key"},
+           {"generation", 1},
+           {"repository", "HomericIntelligence/Agamemnon"},
+           {"issue", 527},
+           {"stage", "pr_review"},
+           {"planSha256", std::string(64, 'c')},
+           {"baseRevision", std::string(40, 'a')},
+           {"branch", "527-stage-admission"},
+           {"workspaceKey", "ws-session"},
+           {"promptRef", std::string(32, 'b')},
+           {"promptSha256", std::string(64, 'c')},
+           {"budgets", {{"deadlineSeconds", 30}, {"testTimeoutSeconds", 30}, {"maxTurns", 1}}},
+           {"assignment",
+            {{"workerId", "worker-1"},
+             {"poolId", "laptop"},
+             {"host", "laptop"},
+             {"allocationId", nullptr},
+             {"generation", 1}}}};
+  auto response = post("sessions/session-1/run-stage", stage);
+  ASSERT_EQ(response->status, 202) << response->body;
+  auto fetched = json::parse(client->Get("/v1/fleet/commands/stage-session")->body);
+  EXPECT_EQ(fetched["command"], stage);
+  EXPECT_EQ(fetched["status"], "pending");
+  EXPECT_EQ(fetched["stageRequest"]["targetId"], "session-1");
 }
 
 }  // namespace agamemnon::test

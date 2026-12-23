@@ -94,6 +94,9 @@ class FleetService {
   std::optional<FleetFence> reconcile_build_fence_();
   json build_parent_(const json& requested_parent, const json& workspace);
   json cancel_build_(Entry& entry, const json& request);
+  json run_stage_(Entry& entry, json document, const std::string& kind, const std::string& id,
+                  const json& body);
+  json stage_result_(const std::string& subject, const json& fact);
   static std::string body_(const json& document);
 };
 

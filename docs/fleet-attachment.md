@@ -86,6 +86,41 @@ The private file has this shape:
 delivered command ID, runtime worker, generation, and target session exactly.
 Unknown fields, duplicate JSON keys, empty text, and bodies above 128 KiB fail.
 
+For `run-stage`, the command carries `promptRef` and `promptSha256`. The private
+spool object uses `schema: "hi/fleet/private-input/v1"`, `kind: "stage"`, and
+the admitted stage name:
+
+```json
+{
+  "schema": "hi/fleet/private-input/v1",
+  "commandId": "stage-1",
+  "workerId": "worker-1",
+  "generation": 1,
+  "kind": "stage",
+  "stage": "planning",
+  "text": "Private stage prompt"
+}
+```
+
+The body fields must match the delivered command ID, runtime worker, generation,
+and stage. Its UTF-8 `text` SHA-256 must match the command `promptSha256`.
+Resolve it before the worker request, so an unsafe or changed spool object
+sends nothing. The bridge sends the nested `run-stage` message with the stage
+command, the resolved `prompt`, and the admitted `reservationPaths`,
+`pullRequest`, `testsCommand`, and `targetId` from the durable command state over
+the worker's existing Unix socket. It never logs or journals the prompt body.
+
+The worker returns one `hi/fleet/stage-result/v1` document. The bridge binds it
+to the command, verifies its canonical SHA-256 digest, and retains a
+`hi/fleet/v1` `kind: "stage-result"` confirmation fact in the journal. It
+publishes a compact `hi/fleet/stage-receipt/v1` event to
+`hi.fleet.events.{workerId}`, confirms the full result fact through
+`POST /v1/fleet/events`, and acknowledges the Keystone delivery only after the
+controller confirms it. A replay uses the journaled result and does not call the
+worker again or require the prompt object to remain present. An unsafe spool
+reference or missing worker receipt leaves the delivery uncertain and
+unacknowledged; the bridge never resends it.
+
 For `respond`, the durable payload contains `responseRef` and a string `requestId`.
 The private body uses `kind: "response"` and replaces `text` with `requestId` and
 `response`. The response has the provider's approved decision or answer shape:
