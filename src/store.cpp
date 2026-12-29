@@ -1531,4 +1531,106 @@ std::vector<TaskBrief> Store::list_task_briefs() {
   return out;
 }
 
+// ── Factory tasks (Odysseus ADR-027) ─────────────────────────────────────
+
+void Store::ensure_factory_loaded_() {
+  if (factory_loaded_.load(std::memory_order_acquire)) return;
+
+  if (gh_) {
+    std::call_once(factory_once_, [this]() {
+      std::vector<json> issues;
+      try {
+        issues = gh_->list_issues("agamemnon-factory-task");
+      } catch (const std::exception& e) {
+        std::cerr << "[agamemnon] hydration error (factory tasks): " << e.what() << "\n";
+        factory_loaded_.store(true, std::memory_order_release);
+        return;
+      }
+      std::unique_lock<std::shared_mutex> lk(factory_mutex_);
+      for (auto& issue : issues) {
+        json entity = parse_issue_entity_(issue);
+        if (entity.is_null() || !entity.contains("id")) {
+          std::cerr << "[agamemnon] skipping malformed factory task issue\n";
+          continue;
+        }
+        if (issue.contains("number"))
+          entity["_github_issue"] = std::to_string(issue["number"].get<int>());
+        factory_tasks_[entity["id"].get<std::string>()] = entity;
+      }
+      factory_loaded_.store(true, std::memory_order_release);
+    });
+  } else {
+    factory_loaded_.store(true, std::memory_order_release);
+  }
+}
+
+json Store::create_factory_task(const json& record) {
+  if (!record.is_object() || !record.contains("id") || !record["id"].is_string())
+    throw std::invalid_argument("factory task record requires string id");
+  const auto id = record["id"].get<std::string>();
+  if (id.empty()) throw std::invalid_argument("factory task record requires string id");
+  ensure_factory_loaded_();
+  std::unique_lock<std::shared_mutex> lk(factory_mutex_);
+  auto existing = factory_tasks_.find(id);
+  if (existing != factory_tasks_.end()) return existing->second;
+  json stored = record;
+  if (gh_) {
+    const auto title = "factory: " + stored.value("repository", std::string{}) + "#" +
+                       std::to_string(stored.value("issue", 0));
+    const auto issue_num = gh_->create_issue(title, make_issue_body_("factory-tasks/" + id, stored),
+                                             "agamemnon-factory-task");
+    if (issue_num.empty()) throw std::runtime_error("GitHub did not acknowledge factory task");
+    stored["_github_issue"] = issue_num;
+  }
+  factory_tasks_[id] = stored;
+  return stored;
+}
+
+json Store::get_factory_task(const std::string& id) {
+  ensure_factory_loaded_();
+  std::shared_lock<std::shared_mutex> lk(factory_mutex_);
+  auto it = factory_tasks_.find(id);
+  if (it == factory_tasks_.end()) return nullptr;
+  return it->second;
+}
+
+json Store::update_factory_task(const std::string& id, const json& record) {
+  if (!record.is_object()) throw std::invalid_argument("factory task record must be an object");
+  ensure_factory_loaded_();
+  std::unique_lock<std::shared_mutex> lk(factory_mutex_);
+  auto it = factory_tasks_.find(id);
+  if (it == factory_tasks_.end()) return nullptr;
+  json stored = record;
+  stored["id"] = id;
+  const std::string issue_number =
+      it->second.contains("_github_issue") ? it->second["_github_issue"].get<std::string>() : "";
+  if (!issue_number.empty()) {
+    stored["_github_issue"] = issue_number;
+    if (gh_) gh_->update_issue_body(issue_number, make_issue_body_("factory-tasks/" + id, stored));
+  }
+  it->second = std::move(stored);
+  return it->second;
+}
+
+json Store::list_factory_tasks(std::size_t limit, std::size_t offset) {
+  ensure_factory_loaded_();
+  std::shared_lock<std::shared_mutex> lk(factory_mutex_);
+  std::vector<std::pair<std::string, json>> sorted(factory_tasks_.begin(), factory_tasks_.end());
+  std::sort(sorted.begin(), sorted.end(),
+            [](const auto& a, const auto& b) { return a.first < b.first; });
+  const std::size_t total = sorted.size();
+  json arr = json::array();
+  for (std::size_t i = offset; i < sorted.size() && arr.size() < limit; ++i)
+    arr.push_back(sorted[i].second);
+  return {{"tasks", arr}, {"total", total}, {"limit", limit}, {"offset", offset}};
+}
+
+std::optional<json> Store::find_factory_task(const std::string& repository, int issue) {
+  ensure_factory_loaded_();
+  std::shared_lock<std::shared_mutex> lk(factory_mutex_);
+  for (const auto& [_, task] : factory_tasks_)
+    if (task.value("repository", "") == repository && task.value("issue", 0) == issue) return task;
+  return std::nullopt;
+}
+
 }  // namespace agamemnon

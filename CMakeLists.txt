@@ -109,6 +109,7 @@ add_library(Agamemnon_core STATIC
   src/planning_breakdown.cpp
   src/state_machine.cpp
   src/factory_pipeline.cpp
+  src/factory.cpp
   src/agents/agent_envelope.cpp
 )
 

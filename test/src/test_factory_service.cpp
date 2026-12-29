@@ -1,0 +1,802 @@
+#include "agamemnon/auth.hpp"
+#include "agamemnon/factory.hpp"
+#include "agamemnon/github_client.hpp"
+#include "agamemnon/store.hpp"
+
+#include <algorithm>
+#include <memory>
+#include <stdexcept>
+#include <string>
+#include <thread>
+#include <vector>
+
+#include "httplib.h"
+#include "nlohmann/json.hpp"
+#include <gtest/gtest.h>
+
+namespace agamemnon::test {
+namespace {
+
+using json = nlohmann::json;
+
+json task_request(std::string repository = "HomericIntelligence/Odysseus", int issue = 27,
+                  std::vector<std::string> labels = {"state:needs-research"}) {
+  return {{"repository", std::move(repository)}, {"issue", issue}, {"labels", labels}};
+}
+
+void rehydrate(MockGitHubClient& gh, const std::string& label) {
+  for (const auto& [number, issue] : gh.created_issues) {
+    if (issue.value("label", "") != label) continue;
+    gh.seed_issues[label].push_back(
+        {{"number", std::stoi(number)}, {"body", issue.value("body", "")}});
+  }
+}
+
+struct FactoryEnv {
+  std::shared_ptr<MockGitHubClient> gh = std::make_shared<MockGitHubClient>();
+  std::unique_ptr<Store> store;
+  AuthMiddleware auth{"factory-test-key"};
+  std::unique_ptr<FactoryService> service;
+
+  FactoryEnv() {
+    store = std::make_unique<Store>(gh);
+    service = std::make_unique<FactoryService>(*store, auth);
+  }
+};
+
+std::string create_id(FactoryEnv& env, const json& request = task_request()) {
+  const auto created = env.service->create_task(request);
+  EXPECT_EQ(created.status, 201) << created.body.dump();
+  return created.body.value("id", "");
+}
+
+json admitted_with_artifact(FactoryEnv& env, const std::string& artifact_kind,
+                            const std::string& artifact, const json& request = task_request()) {
+  const auto id = create_id(env, request);
+  const auto admitted = env.service->admit(id, json::object());
+  EXPECT_EQ(admitted.status, 200) << admitted.body.dump();
+  const int generation = admitted.body.value("generation", 0);
+  const auto recorded = env.service->record_artifact(
+      id, {{"artifactKind", artifact_kind}, {"artifact", artifact}, {"generation", generation}});
+  EXPECT_EQ(recorded.status, 200) << recorded.body.dump();
+  return {{"id", id}, {"generation", generation}};
+}
+
+json drive_to_pr_head(FactoryEnv& env, const json& request = task_request()) {
+  const auto research =
+      admitted_with_artifact(env, "research-digest", "sha256:research-1", request);
+  const auto id = research["id"].get<std::string>();
+
+  const auto research_go = env.service->record_verdict(id, {{"kind", "research-go"},
+                                                            {"artifact", "sha256:research-1"},
+                                                            {"reviewer", "reviewer-1"},
+                                                            {"author", "research-worker"}});
+  EXPECT_EQ(research_go.status, 200) << research_go.body.dump();
+
+  auto admitted = env.service->admit(id, json::object());
+  EXPECT_EQ(admitted.status, 200) << admitted.body.dump();
+  EXPECT_EQ(admitted.body["generation"], 3);
+  auto artifact = env.service->record_artifact(
+      id, {{"artifactKind", "plan-digest"}, {"artifact", "sha256:plan-1"}, {"generation", 3}});
+  EXPECT_EQ(artifact.status, 200) << artifact.body.dump();
+
+  const auto plan_go = env.service->record_verdict(id, {{"kind", "plan-go"},
+                                                        {"artifact", "sha256:plan-1"},
+                                                        {"reviewer", "reviewer-2"},
+                                                        {"author", "plan-worker"}});
+  EXPECT_EQ(plan_go.status, 200) << plan_go.body.dump();
+
+  admitted = env.service->admit(id, json::object());
+  EXPECT_EQ(admitted.status, 200) << admitted.body.dump();
+  EXPECT_EQ(admitted.body["generation"], 4);
+  artifact = env.service->record_artifact(
+      id, {{"artifactKind", "pr-head"}, {"artifact", "abc123def456"}, {"generation", 4}});
+  EXPECT_EQ(artifact.status, 200) << artifact.body.dump();
+
+  return {{"id", id}, {"generation", 4}, {"head", "abc123def456"}};
+}
+
+json rework_request(const std::string& id, const std::string& request_id, const std::string& scope,
+                    const std::string& generation, const std::string& head) {
+  return {{"id", request_id},
+          {"type", "rework"},
+          {"repository", "HomericIntelligence/Odysseus"},
+          {"issue", 27},
+          {"parentTask", id},
+          {"attemptGeneration", generation},
+          {"requester", "review-worker"},
+          {"artifact", head},
+          {"scope", scope},
+          {"findingsRef", "reviews/" + request_id}};
+}
+
+}  // namespace
+
+TEST(FactoryServiceAuth, RequiresGitHubPersistenceAndConfiguredAuthentication) {
+  AuthMiddleware open_auth{""};
+  Store memory_only;
+  EXPECT_THROW(FactoryService(memory_only, open_auth), std::invalid_argument);
+
+  auto gh = std::make_shared<MockGitHubClient>();
+  Store persisted(gh);
+  EXPECT_THROW(FactoryService(persisted, open_auth), std::invalid_argument);
+}
+
+TEST(FactoryServiceIntake, PersistsTaskToGitHubAndDeduplicatesAssignment) {
+  FactoryEnv env;
+  const auto created = env.service->create_task(task_request());
+  ASSERT_EQ(created.status, 201) << created.body.dump();
+  const auto id = created.body.value("id", "");
+  EXPECT_FALSE(id.empty());
+  EXPECT_EQ(created.body["state"], "state:needs-research");
+  EXPECT_EQ(created.body["generation"], 1);
+  EXPECT_EQ(created.body["attempt"], 1);
+  EXPECT_TRUE(created.body["pendingAdmission"].get<bool>());
+  EXPECT_FALSE(created.body.contains("_github_issue"));
+
+  ASSERT_EQ(env.gh->created_issues.size(), 1u);
+  const auto& issue = env.gh->created_issues["1"];
+  EXPECT_EQ(issue["label"], "agamemnon-factory-task");
+  EXPECT_NE(issue["body"].get<std::string>().find("factory-tasks/" + id), std::string::npos);
+
+  const auto duplicate = env.service->create_task(task_request());
+  ASSERT_EQ(duplicate.status, 200) << duplicate.body.dump();
+  EXPECT_EQ(duplicate.body["id"], id);
+  EXPECT_EQ(env.gh->created_issues.size(), 1u);
+}
+
+TEST(FactoryServiceIntake, AcceptsNeedsPlanBypassAndRejectsInvalidLabelSets) {
+  FactoryEnv env;
+  const auto bypass = env.service->create_task(
+      task_request("HomericIntelligence/Agamemnon", 5, {"state:needs-plan"}));
+  ASSERT_EQ(bypass.status, 201) << bypass.body.dump();
+  EXPECT_EQ(bypass.body["state"], "state:needs-plan");
+
+  const auto missing = env.service->create_task(task_request("homeric/repo", 1, {}));
+  EXPECT_EQ(missing.status, 400);
+  EXPECT_EQ(missing.body["error"], "missing_state_label");
+
+  const auto duplicate = env.service->create_task(
+      task_request("homeric/repo", 1, {"state:needs-research", "state:needs-plan"}));
+  EXPECT_EQ(duplicate.status, 400);
+  EXPECT_EQ(duplicate.body["error"], "duplicate_state_label");
+
+  const auto unknown = env.service->create_task(task_request("homeric/repo", 1, {"state:bogus"}));
+  EXPECT_EQ(unknown.status, 400);
+  EXPECT_EQ(unknown.body["error"], "unknown_state_label");
+
+  for (const std::string state :
+       {"state:skip", "state:research-go", "state:plan-go", "state:implementation-go"}) {
+    SCOPED_TRACE(state);
+    const auto ineligible = env.service->create_task(task_request("homeric/repo", 1, {state}));
+    EXPECT_EQ(ineligible.status, 409);
+    EXPECT_EQ(ineligible.body["error"], "ineligible_state");
+  }
+
+  EXPECT_EQ(
+      env.service->create_task(task_request("not a repo", 1, {"state:needs-research"})).status,
+      400);
+  EXPECT_EQ(
+      env.service->create_task(task_request("homeric/repo", 0, {"state:needs-research"})).status,
+      400);
+  EXPECT_EQ(
+      env.service->create_task({{"repository", "homeric/repo"}, {"issue", 1}, {"labels", "x"}})
+          .status,
+      400);
+  EXPECT_EQ(env.service->create_task(json::array()).status, 400);
+}
+
+TEST(FactoryServiceIntake, KeepsClarificationLabelOrthogonalToSavedState) {
+  FactoryEnv env;
+  const auto created = env.service->create_task(
+      task_request("homeric/repo", 9, {"state:needs-research", "attention:clarification"}));
+  ASSERT_EQ(created.status, 201) << created.body.dump();
+  EXPECT_EQ(created.body["state"], "state:needs-research");
+}
+
+TEST(FactoryServiceStore, ListsPaginatesAndSurvivesRestartHydration) {
+  FactoryEnv env;
+  const auto first = create_id(env, task_request("homeric/a", 1));
+  const auto second = create_id(env, task_request("homeric/a", 2));
+  const auto third = create_id(env, task_request("homeric/a", 3));
+
+  const auto page1 = env.service->list_tasks(2, 0);
+  ASSERT_EQ(page1.status, 200);
+  EXPECT_EQ(page1.body["total"], 3);
+  EXPECT_EQ(page1.body["tasks"].size(), 2u);
+  const auto page2 = env.service->list_tasks(2, 2);
+  ASSERT_EQ(page2.status, 200);
+  EXPECT_EQ(page2.body["tasks"].size(), 1u);
+  std::vector<std::string> listed_ids;
+  for (const auto& task : page1.body["tasks"]) listed_ids.push_back(task["id"].get<std::string>());
+  listed_ids.push_back(page2.body["tasks"][0]["id"].get<std::string>());
+  std::sort(listed_ids.begin(), listed_ids.end());
+  std::vector<std::string> expected_ids{first, second, third};
+  std::sort(expected_ids.begin(), expected_ids.end());
+  EXPECT_EQ(listed_ids, expected_ids);
+
+  const auto fetched = env.service->get_task(first);
+  ASSERT_EQ(fetched.status, 200);
+  EXPECT_EQ(fetched.body["issue"], 1);
+  const auto absent = env.service->get_task("missing");
+  EXPECT_EQ(absent.status, 404);
+
+  rehydrate(*env.gh, "agamemnon-factory-task");
+  Store restarted_store(env.gh);
+  FactoryService restarted(restarted_store, env.auth);
+  const auto hydrated = restarted.get_task(third);
+  ASSERT_EQ(hydrated.status, 200) << hydrated.body.dump();
+  EXPECT_EQ(hydrated.body["repository"], "homeric/a");
+  EXPECT_EQ(hydrated.body["issue"], 3);
+  EXPECT_EQ(restarted.list_tasks(50, 0).body["total"], 3);
+}
+
+TEST(FactoryServiceAdmission, ConsumesEligibleStateIntoOnePendingAdmission) {
+  FactoryEnv env;
+  const auto id = create_id(env);
+
+  const auto admitted = env.service->admit(id, json::object());
+  ASSERT_EQ(admitted.status, 200) << admitted.body.dump();
+  EXPECT_EQ(admitted.body["generation"], 2);
+  EXPECT_EQ(admitted.body["state"], "state:needs-research");
+  EXPECT_EQ(admitted.body["claim"]["role"], "research");
+  EXPECT_EQ(admitted.body["claim"]["generation"], 2);
+  EXPECT_FALSE(admitted.body["pendingAdmission"].get<bool>());
+  ASSERT_EQ(admitted.body["outbox"].size(), 1u);
+  EXPECT_EQ(admitted.body["outbox"][0]["status"], "pending");
+  EXPECT_EQ(admitted.body["outbox"][0]["generation"], 2);
+  EXPECT_EQ(admitted.body["admission"]["role"], "research");
+  EXPECT_EQ(admitted.body["admission"]["state"], "state:needs-research");
+
+  const auto again = env.service->admit(id, json::object());
+  EXPECT_EQ(again.status, 409);
+  EXPECT_EQ(again.body["error"], "already_admitted");
+  EXPECT_EQ(env.service->get_task(id).body["outbox"].size(), 1u);
+}
+
+TEST(FactoryServiceAdmission, RejectsSkipStateAndUnknownTask) {
+  FactoryEnv env;
+  const auto stored = env.store->create_factory_task(json{{"id", "factory-skip"},
+                                                          {"repository", "homeric/repo"},
+                                                          {"issue", 4},
+                                                          {"state", "state:skip"},
+                                                          {"pendingAdmission", true},
+                                                          {"generation", 1}});
+  ASSERT_FALSE(stored.is_null());
+  const auto skipped = env.service->admit("factory-skip", json::object());
+  EXPECT_EQ(skipped.status, 409);
+  EXPECT_EQ(skipped.body["error"], "not_admissible");
+  EXPECT_EQ(env.service->admit("missing", json::object()).status, 404);
+}
+
+TEST(FactoryServiceArtifacts, RequireActiveClaimMatchingKindAndGeneration) {
+  FactoryEnv env;
+  const auto id = create_id(env);
+
+  const auto inactive = env.service->record_artifact(
+      id, {{"artifactKind", "research-digest"}, {"artifact", "sha256:a"}, {"generation", 1}});
+  EXPECT_EQ(inactive.status, 409);
+  EXPECT_EQ(inactive.body["error"], "claim_inactive");
+
+  const auto admitted = env.service->admit(id, json::object());
+  ASSERT_EQ(admitted.status, 200);
+  const int generation = admitted.body.value("generation", 0);
+
+  const auto stale = env.service->record_artifact(
+      id, {{"artifactKind", "research-digest"}, {"artifact", "sha256:a"}, {"generation", 1}});
+  EXPECT_EQ(stale.status, 409);
+  EXPECT_EQ(stale.body["error"], "stale_generation");
+
+  const auto mismatched = env.service->record_artifact(
+      id, {{"artifactKind", "pr-head"}, {"artifact", "sha256:a"}, {"generation", generation}});
+  EXPECT_EQ(mismatched.status, 409);
+  EXPECT_EQ(mismatched.body["error"], "artifact_kind_mismatch");
+
+  const auto missing = env.service->record_artifact(
+      id, {{"artifactKind", "research-digest"}, {"artifact", ""}, {"generation", generation}});
+  EXPECT_EQ(missing.status, 400);
+  EXPECT_EQ(missing.body["error"], "missing_artifact");
+
+  const auto recorded = env.service->record_artifact(
+      id,
+      {{"artifactKind", "research-digest"}, {"artifact", "sha256:a"}, {"generation", generation}});
+  ASSERT_EQ(recorded.status, 200) << recorded.body.dump();
+  EXPECT_EQ(recorded.body["artifact"], "sha256:a");
+  EXPECT_EQ(recorded.body["artifacts"]["researchDigest"], "sha256:a");
+  EXPECT_EQ(recorded.body["artifactHistory"].size(), 1u);
+  EXPECT_FALSE(recorded.body["approvals"]["research"].get<bool>());
+
+  const auto repeated = env.service->record_artifact(
+      id,
+      {{"artifactKind", "research-digest"}, {"artifact", "sha256:a"}, {"generation", generation}});
+  ASSERT_EQ(repeated.status, 200);
+  EXPECT_EQ(repeated.body["artifactHistory"].size(), 2u);
+}
+
+TEST(FactoryServiceVerdicts, BindToCurrentArtifactAndEnforceIndependentReviewer) {
+  FactoryEnv env;
+  const auto task = admitted_with_artifact(env, "research-digest", "sha256:research-1");
+  const auto id = task["id"].get<std::string>();
+
+  const auto missing = env.service->record_verdict(
+      id, {{"kind", "research-go"}, {"reviewer", "reviewer-1"}, {"author", "research-worker"}});
+  EXPECT_EQ(missing.status, 400);
+  EXPECT_EQ(missing.body["error"], "missing_binding");
+
+  const auto wrong_kind = env.service->record_verdict(id, {{"kind", "research-go"},
+                                                           {"artifactKind", "pr-head"},
+                                                           {"artifact", "sha256:research-1"},
+                                                           {"reviewer", "reviewer-1"},
+                                                           {"author", "research-worker"}});
+  EXPECT_EQ(wrong_kind.status, 409);
+  EXPECT_EQ(wrong_kind.body["error"], "artifact_kind_mismatch");
+
+  const auto self_review = env.service->record_verdict(id, {{"kind", "research-go"},
+                                                            {"artifact", "sha256:research-1"},
+                                                            {"reviewer", "research-worker"},
+                                                            {"author", "research-worker"}});
+  EXPECT_EQ(self_review.status, 409);
+  EXPECT_EQ(self_review.body["error"], "self_review");
+
+  const auto stale = env.service->record_verdict(id, {{"kind", "research-go"},
+                                                      {"artifact", "sha256:old"},
+                                                      {"reviewer", "reviewer-1"},
+                                                      {"author", "research-worker"}});
+  EXPECT_EQ(stale.status, 409);
+  EXPECT_EQ(stale.body["error"], "stale_artifact");
+
+  const auto accepted = env.service->record_verdict(id, {{"kind", "research-go"},
+                                                         {"artifact", "sha256:research-1"},
+                                                         {"reviewer", "reviewer-1"},
+                                                         {"author", "research-worker"}});
+  ASSERT_EQ(accepted.status, 200) << accepted.body.dump();
+  EXPECT_EQ(accepted.body["state"], "state:research-go");
+  EXPECT_TRUE(accepted.body["approvals"]["research"].get<bool>());
+  EXPECT_TRUE(accepted.body["pendingAdmission"].get<bool>());
+  EXPECT_TRUE(accepted.body["claim"].is_null());
+  ASSERT_EQ(accepted.body["verdicts"].size(), 1u);
+  EXPECT_EQ(accepted.body["verdicts"][0]["kind"], "research-go");
+
+  const auto unknown = env.service->record_verdict(id, {{"kind", "bogus"}});
+  EXPECT_EQ(unknown.status, 400);
+  EXPECT_EQ(unknown.body["error"], "invalid_verdict_kind");
+}
+
+TEST(FactoryServiceVerdicts, DriveRoleHandoffAcrossResearchPlanImplementationAndGreen) {
+  FactoryEnv env;
+  const auto head = drive_to_pr_head(env);
+  const auto id = head["id"].get<std::string>();
+
+  const auto implementation_go =
+      env.service->record_verdict(id, {{"kind", "implementation-go"},
+                                       {"artifact", head["head"]},
+                                       {"reviewer", "reviewer-3"},
+                                       {"author", "implementation-worker"}});
+  ASSERT_EQ(implementation_go.status, 200) << implementation_go.body.dump();
+  EXPECT_EQ(implementation_go.body["state"], "state:implementation-go");
+  EXPECT_TRUE(implementation_go.body["approvals"]["implementation"].get<bool>());
+
+  const auto green = env.service->admit(id, json::object());
+  ASSERT_EQ(green.status, 200) << green.body.dump();
+  EXPECT_EQ(green.body["generation"], 5);
+  EXPECT_EQ(green.body["claim"]["role"], "drive-green");
+  EXPECT_EQ(green.body["state"], "state:implementation-go");
+  EXPECT_EQ(green.body["attempt"], 1);
+}
+
+TEST(FactoryServiceRework, ScopeDeterminesRouteInvalidationAndAttempt) {
+  {
+    FactoryEnv env;
+    const auto head = drive_to_pr_head(env);
+    const auto id = head["id"].get<std::string>();
+    const auto response = env.service->submit_work_request(
+        id, rework_request(id, "wr-impl", "implementation", "4", head["head"]));
+    ASSERT_EQ(response.status, 201) << response.body.dump();
+    EXPECT_EQ(response.body["state"], "state:implementation-no-go");
+    EXPECT_TRUE(response.body["approvals"]["research"].get<bool>());
+    EXPECT_TRUE(response.body["approvals"]["plan"].get<bool>());
+    EXPECT_FALSE(response.body["approvals"]["implementation"].get<bool>());
+    EXPECT_TRUE(response.body["pendingAdmission"].get<bool>());
+    ASSERT_EQ(response.body["verdicts"].size(), 3u);
+    EXPECT_EQ(response.body["verdicts"][2]["kind"], "implementation-no-go");
+    EXPECT_EQ(response.body["verdicts"][2]["scope"], "implementation");
+
+    const auto replay = env.service->submit_work_request(
+        id, rework_request(id, "wr-impl", "implementation", "4", head["head"]));
+    ASSERT_EQ(replay.status, 200) << replay.body.dump();
+    EXPECT_EQ(replay.body["state"], "state:implementation-no-go");
+    EXPECT_EQ(env.service->get_task(id).body["verdicts"].size(), 3u);
+
+    const auto admitted = env.service->admit(id, json::object());
+    ASSERT_EQ(admitted.status, 200) << admitted.body.dump();
+    EXPECT_EQ(admitted.body["state"], "state:plan-go");
+    EXPECT_EQ(admitted.body["attempt"], 2);
+    EXPECT_EQ(admitted.body["claim"]["role"], "implementation");
+    EXPECT_EQ(admitted.body["generation"], 5);
+
+    const auto stale = env.service->submit_work_request(
+        id, rework_request(id, "wr-stale", "implementation", "4", head["head"]));
+    EXPECT_EQ(stale.status, 409);
+    EXPECT_EQ(stale.body["error"], "stale_generation");
+  }
+  {
+    FactoryEnv env;
+    const auto head = drive_to_pr_head(env);
+    const auto id = head["id"].get<std::string>();
+    const auto response = env.service->submit_work_request(
+        id, rework_request(id, "wr-plan", "plan", "4", head["head"]));
+    ASSERT_EQ(response.status, 201) << response.body.dump();
+    EXPECT_EQ(response.body["state"], "state:plan-no-go");
+    EXPECT_TRUE(response.body["approvals"]["research"].get<bool>());
+    EXPECT_FALSE(response.body["approvals"]["plan"].get<bool>());
+    EXPECT_FALSE(response.body["approvals"]["implementation"].get<bool>());
+
+    const auto admitted = env.service->admit(id, json::object());
+    ASSERT_EQ(admitted.status, 200) << admitted.body.dump();
+    EXPECT_EQ(admitted.body["state"], "state:needs-plan");
+    EXPECT_EQ(admitted.body["claim"]["role"], "plan");
+  }
+  {
+    FactoryEnv env;
+    const auto head = drive_to_pr_head(env);
+    const auto id = head["id"].get<std::string>();
+    const auto response = env.service->submit_work_request(
+        id, rework_request(id, "wr-req", "requirements", "4", head["head"]));
+    ASSERT_EQ(response.status, 201) << response.body.dump();
+    EXPECT_EQ(response.body["state"], "state:research-no-go");
+    EXPECT_FALSE(response.body["approvals"]["research"].get<bool>());
+    EXPECT_FALSE(response.body["approvals"]["plan"].get<bool>());
+    EXPECT_FALSE(response.body["approvals"]["implementation"].get<bool>());
+
+    const auto admitted = env.service->admit(id, json::object());
+    ASSERT_EQ(admitted.status, 200) << admitted.body.dump();
+    EXPECT_EQ(admitted.body["state"], "state:needs-research");
+    EXPECT_EQ(admitted.body["claim"]["role"], "research");
+  }
+}
+
+TEST(FactoryServiceRework, RejectsMissingIdentityFindingsScopeClaimAndArtifactDrift) {
+  FactoryEnv env;
+  const auto id = create_id(env);
+  const auto inactive = env.service->submit_work_request(
+      id, rework_request(id, "wr-inactive", "implementation", "1", ""));
+  EXPECT_EQ(inactive.status, 409);
+  EXPECT_EQ(inactive.body["error"], "claim_inactive");
+
+  const auto head = drive_to_pr_head(env, task_request("homeric/repo", 31));
+  const auto active_id = head["id"].get<std::string>();
+  const auto missing_id = rework_request(active_id, "", "implementation", "4", head["head"]);
+  EXPECT_EQ(env.service->submit_work_request(active_id, missing_id).status, 400);
+
+  auto no_findings = rework_request(active_id, "wr-nf", "implementation", "4", head["head"]);
+  no_findings.erase("findingsRef");
+  const auto missing_findings = env.service->submit_work_request(active_id, no_findings);
+  EXPECT_EQ(missing_findings.status, 400);
+  EXPECT_EQ(missing_findings.body["error"], "missing_findings");
+
+  auto unknown_stage = rework_request(active_id, "wr-us", "implementation", "4", head["head"]);
+  unknown_stage["requestedStage"] = "state:bogus";
+  const auto bad_stage = env.service->submit_work_request(active_id, unknown_stage);
+  EXPECT_EQ(bad_stage.status, 400);
+  EXPECT_EQ(bad_stage.body["error"], "unknown_stage");
+
+  auto missing_scope = rework_request(active_id, "wr-ms", "implementation", "4", head["head"]);
+  missing_scope.erase("scope");
+  const auto bad_scope = env.service->submit_work_request(active_id, missing_scope);
+  EXPECT_EQ(bad_scope.status, 400);
+  EXPECT_EQ(bad_scope.body["error"], "invalid_finding_scope");
+
+  const auto drift = env.service->submit_work_request(
+      active_id, rework_request(active_id, "wr-drift", "implementation", "4", "different-head"));
+  EXPECT_EQ(drift.status, 409);
+  EXPECT_EQ(drift.body["error"], "artifact_mismatch");
+
+  const auto unknown_type =
+      env.service->submit_work_request(active_id, {{"id", "wr-t"}, {"type", "bogus"}});
+  EXPECT_EQ(unknown_type.status, 400);
+  EXPECT_EQ(unknown_type.body["error"], "invalid_request_type");
+}
+
+TEST(FactoryServiceClarification, PausesClaimAndResumesOnlyScopedAnswer) {
+  FactoryEnv env;
+  const auto task = admitted_with_artifact(env, "research-digest", "sha256:research-1");
+  const auto id = task["id"].get<std::string>();
+
+  const auto asked = env.service->ask_clarification(id, {{"questionId", "Q-1"},
+                                                         {"scopeRevision", "rev-1"},
+                                                         {"question", "Which repository?"},
+                                                         {"options", {"Odysseus", "Agamemnon"}}});
+  ASSERT_EQ(asked.status, 201) << asked.body.dump();
+  EXPECT_TRUE(asked.body["paused"].get<bool>());
+  EXPECT_TRUE(asked.body["claim"].is_null());
+  EXPECT_EQ(asked.body["state"], "state:needs-research");
+  EXPECT_EQ(asked.body["pendingQuestion"]["questionId"], "Q-1");
+  EXPECT_EQ(asked.body["pendingQuestion"]["savedState"], "state:needs-research");
+
+  const auto replay = env.service->ask_clarification(
+      id, {{"questionId", "Q-1"}, {"scopeRevision", "rev-1"}, {"question", "Which repository?"}});
+  ASSERT_EQ(replay.status, 200) << replay.body.dump();
+  EXPECT_EQ(replay.body["pendingQuestion"]["questionId"], "Q-1");
+
+  const auto conflicting = env.service->ask_clarification(
+      id, {{"scopeRevision", "rev-2"}, {"question", "Another question?"}});
+  EXPECT_EQ(conflicting.status, 409);
+  EXPECT_EQ(conflicting.body["error"], "clarification_pending");
+
+  const auto paused_artifact = env.service->record_artifact(
+      id, {{"artifactKind", "research-digest"}, {"artifact", "sha256:b"}, {"generation", 2}});
+  EXPECT_EQ(paused_artifact.status, 409);
+  EXPECT_EQ(paused_artifact.body["error"], "clarification_pending");
+
+  const auto wrong_request = env.service->submit_work_request(
+      id, {{"id", "wr-q-bad"}, {"type", "clarification"}, {"clarificationId", "Q-other"}});
+  EXPECT_EQ(wrong_request.status, 409);
+  EXPECT_EQ(wrong_request.body["error"], "clarification_not_pending");
+
+  const auto recorded_request = env.service->submit_work_request(
+      id, {{"id", "wr-q-good"}, {"type", "clarification"}, {"clarificationId", "Q-1"}});
+  ASSERT_EQ(recorded_request.status, 201) << recorded_request.body.dump();
+  EXPECT_EQ(recorded_request.body["state"], "state:needs-research");
+
+  const auto wrong_question =
+      env.service->answer_clarification(id, "Q-other", {{"scopeRevision", "rev-1"}});
+  EXPECT_EQ(wrong_question.status, 404);
+  EXPECT_EQ(wrong_question.body["error"], "unknown_question");
+
+  const auto wrong_scope =
+      env.service->answer_clarification(id, "Q-1", {{"scopeRevision", "rev-2"}});
+  EXPECT_EQ(wrong_scope.status, 409);
+  EXPECT_EQ(wrong_scope.body["error"], "scope_mismatch");
+
+  const auto answered = env.service->answer_clarification(id, "Q-1", {{"scopeRevision", "rev-1"}});
+  ASSERT_EQ(answered.status, 200) << answered.body.dump();
+  EXPECT_FALSE(answered.body["paused"].get<bool>());
+  EXPECT_TRUE(answered.body["pendingQuestion"].is_null());
+  EXPECT_EQ(answered.body["state"], "state:needs-research");
+  EXPECT_TRUE(answered.body["pendingAdmission"].get<bool>());
+  ASSERT_EQ(answered.body["questions"].size(), 1u);
+  EXPECT_EQ(answered.body["questions"][0]["outcome"], "resumed");
+
+  const auto late = env.service->answer_clarification(id, "Q-1", {{"scopeRevision", "rev-1"}});
+  EXPECT_EQ(late.status, 409);
+  EXPECT_EQ(late.body["error"], "question_not_pending");
+}
+
+TEST(FactoryServiceClarification, RequirementsChangeReroutesAndInvalidatesAllApprovals) {
+  FactoryEnv env;
+  const auto head = drive_to_pr_head(env);
+  const auto id = head["id"].get<std::string>();
+
+  const auto asked = env.service->ask_clarification(id, {{"questionId", "Q-req"},
+                                                         {"scopeRevision", "rev-req"},
+                                                         {"question", "Should the scope expand?"}});
+  ASSERT_EQ(asked.status, 201) << asked.body.dump();
+  EXPECT_EQ(asked.body["pendingQuestion"]["savedState"], "state:plan-go");
+
+  const auto answered = env.service->answer_clarification(
+      id, "Q-req", {{"scopeRevision", "rev-req"}, {"changesRequirements", true}});
+  ASSERT_EQ(answered.status, 200) << answered.body.dump();
+  EXPECT_EQ(answered.body["state"], "state:needs-research");
+  EXPECT_FALSE(answered.body["paused"].get<bool>());
+  EXPECT_FALSE(answered.body["approvals"]["research"].get<bool>());
+  EXPECT_FALSE(answered.body["approvals"]["plan"].get<bool>());
+  EXPECT_FALSE(answered.body["approvals"]["implementation"].get<bool>());
+  EXPECT_TRUE(answered.body["pendingAdmission"].get<bool>());
+  EXPECT_EQ(answered.body["transitions"].back()["reason"], "clarification_requirements_changed");
+}
+
+TEST(FactoryServiceClarification, RequiresActiveClaimAndWellFormedQuestion) {
+  FactoryEnv env;
+  const auto id = create_id(env);
+  const auto inactive =
+      env.service->ask_clarification(id, {{"scopeRevision", "rev-1"}, {"question", "Anything?"}});
+  EXPECT_EQ(inactive.status, 409);
+  EXPECT_EQ(inactive.body["error"], "claim_inactive");
+
+  const auto admitted = env.service->admit(id, json::object());
+  ASSERT_EQ(admitted.status, 200);
+  const auto missing_revision = env.service->ask_clarification(id, {{"question", "Anything?"}});
+  EXPECT_EQ(missing_revision.status, 400);
+  EXPECT_EQ(missing_revision.body["error"], "missing_scope_revision");
+  const auto missing_question = env.service->ask_clarification(id, {{"scopeRevision", "rev-1"}});
+  EXPECT_EQ(missing_question.status, 400);
+  EXPECT_EQ(missing_question.body["error"], "missing_question");
+}
+
+TEST(FactoryServicePersistence, PausedClarificationSurvivesRestartAndStoreFailureIsReported) {
+  FactoryEnv env;
+  const auto task = admitted_with_artifact(env, "research-digest", "sha256:research-1");
+  const auto id = task["id"].get<std::string>();
+  ASSERT_EQ(env.service
+                ->ask_clarification(id, {{"questionId", "Q-durable"},
+                                         {"scopeRevision", "rev-durable"},
+                                         {"question", "Persisted question?"}})
+                .status,
+            201);
+
+  rehydrate(*env.gh, "agamemnon-factory-task");
+  Store restarted_store(env.gh);
+  FactoryService restarted(restarted_store, env.auth);
+  const auto fetched = restarted.get_task(id);
+  ASSERT_EQ(fetched.status, 200) << fetched.body.dump();
+  EXPECT_TRUE(fetched.body["paused"].get<bool>());
+  EXPECT_EQ(fetched.body["pendingQuestion"]["questionId"], "Q-durable");
+  const auto answered =
+      restarted.answer_clarification(id, "Q-durable", {{"scopeRevision", "rev-durable"}});
+  ASSERT_EQ(answered.status, 200) << answered.body.dump();
+  EXPECT_FALSE(answered.body["paused"].get<bool>());
+
+  class FailingUpdateGitHub : public MockGitHubClient {
+   public:
+    void update_issue_body(std::string_view, std::string_view) override {
+      throw std::runtime_error("github unavailable");
+    }
+  };
+  auto failing = std::make_shared<FailingUpdateGitHub>();
+  Store failing_store(failing);
+  FactoryService failing_service(failing_store, env.auth);
+  const auto created = failing_service.create_task(task_request("homeric/repo", 55));
+  ASSERT_EQ(created.status, 201) << created.body.dump();
+  const auto failed = failing_service.admit(created.body["id"], json::object());
+  EXPECT_EQ(failed.status, 503);
+  EXPECT_EQ(failed.body["error"], "factory_persistence_uncertain");
+}
+
+TEST(FactoryServiceFailure, CreateReportsUncertainPersistenceWhenGitHubFails) {
+  class FailingCreateGitHub : public MockGitHubClient {
+   public:
+    std::string create_issue(std::string_view, std::string_view, std::string_view) override {
+      return "";
+    }
+  };
+  auto gh = std::make_shared<FailingCreateGitHub>();
+  Store store(gh);
+  AuthMiddleware auth{"factory-test-key"};
+  FactoryService service(store, auth);
+  const auto response = service.create_task(task_request());
+  EXPECT_EQ(response.status, 503);
+  EXPECT_EQ(response.body["error"], "factory_persistence_uncertain");
+}
+
+class FactoryRoutesTest : public ::testing::Test {
+ protected:
+  void SetUp() override {
+    gh_ = std::make_shared<MockGitHubClient>();
+    store_ = std::make_unique<Store>(gh_);
+    auth_ = std::make_unique<AuthMiddleware>("route-key");
+    service_ = std::make_shared<FactoryService>(*store_, *auth_);
+    server_ = std::make_unique<httplib::Server>();
+    server_->set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
+      if (!auth_->validate(req)) {
+        res.status = 401;
+        res.set_content(R"({"error":"unauthorized"})", "application/json");
+        return httplib::Server::HandlerResponse::Handled;
+      }
+      return httplib::Server::HandlerResponse::Unhandled;
+    });
+    register_factory_routes(*server_, service_);
+    port_ = server_->bind_to_any_port("127.0.0.1");
+    ASSERT_GT(port_, 0);
+    thread_ = std::thread([this] { server_->listen_after_bind(); });
+    client_ = std::make_unique<httplib::Client>("127.0.0.1", port_);
+    client_->set_connection_timeout(5);
+    client_->set_read_timeout(5);
+    server_->wait_until_ready();
+  }
+
+  void TearDown() override {
+    client_.reset();
+    if (server_) server_->stop();
+    if (thread_.joinable()) thread_.join();
+    server_.reset();
+    service_.reset();
+    auth_.reset();
+    store_.reset();
+  }
+
+  httplib::Headers auth_headers() const { return {{"Authorization", "Bearer route-key"}}; }
+
+  httplib::Result Post(const std::string& path, const json& body) {
+    return client_->Post(path, auth_headers(), body.dump(), "application/json");
+  }
+
+  std::shared_ptr<MockGitHubClient> gh_;
+  std::unique_ptr<Store> store_;
+  std::unique_ptr<AuthMiddleware> auth_;
+  std::shared_ptr<FactoryService> service_;
+  std::unique_ptr<httplib::Server> server_;
+  std::unique_ptr<httplib::Client> client_;
+  std::thread thread_;
+  int port_{0};
+};
+
+TEST_F(FactoryRoutesTest, ExercisesTaskLifecycleAndRejectsUnauthorizedAndMalformedInput) {
+  const auto unauthorized =
+      client_->Post("/v1/factory/tasks", task_request().dump(), "application/json");
+  ASSERT_TRUE(unauthorized);
+  EXPECT_EQ(unauthorized->status, 401);
+
+  const auto malformed =
+      client_->Post("/v1/factory/tasks", auth_headers(), "{", "application/json");
+  ASSERT_TRUE(malformed);
+  EXPECT_EQ(malformed->status, 400);
+  EXPECT_EQ(json::parse(malformed->body)["error"], "invalid_json");
+
+  const auto created = Post("/v1/factory/tasks", task_request());
+  ASSERT_TRUE(created);
+  ASSERT_EQ(created->status, 201) << created->body;
+  const auto id = json::parse(created->body).value("id", "");
+  ASSERT_FALSE(id.empty());
+
+  const auto listed = client_->Get("/v1/factory/tasks?limit=10", auth_headers());
+  ASSERT_TRUE(listed);
+  EXPECT_EQ(listed->status, 200);
+  EXPECT_EQ(json::parse(listed->body)["total"], 1);
+
+  const auto bad_page = client_->Get("/v1/factory/tasks?limit=abc", auth_headers());
+  ASSERT_TRUE(bad_page);
+  EXPECT_EQ(bad_page->status, 400);
+
+  const auto fetched = client_->Get("/v1/factory/tasks/" + id, auth_headers());
+  ASSERT_TRUE(fetched);
+  EXPECT_EQ(fetched->status, 200);
+
+  const auto admitted = Post("/v1/factory/tasks/" + id + "/admit", json::object());
+  ASSERT_TRUE(admitted);
+  ASSERT_EQ(admitted->status, 200) << admitted->body;
+  EXPECT_EQ(json::parse(admitted->body)["generation"], 2);
+
+  const auto artifact =
+      Post("/v1/factory/tasks/" + id + "/artifacts",
+           json{{"artifactKind", "research-digest"}, {"artifact", "sha256:r"}, {"generation", 2}});
+  ASSERT_TRUE(artifact);
+  ASSERT_EQ(artifact->status, 200) << artifact->body;
+
+  const auto asked =
+      Post("/v1/factory/tasks/" + id + "/clarifications",
+           json{{"questionId", "Q-r"}, {"scopeRevision", "rev-1"}, {"question", "Which?"}});
+  ASSERT_TRUE(asked);
+  ASSERT_EQ(asked->status, 201) << asked->body;
+
+  const auto answer = Post("/v1/factory/tasks/" + id + "/clarifications/Q-r/answer",
+                           json{{"scopeRevision", "rev-1"}});
+  ASSERT_TRUE(answer);
+  ASSERT_EQ(answer->status, 200) << answer->body;
+  EXPECT_FALSE(json::parse(answer->body)["paused"].get<bool>());
+  EXPECT_TRUE(json::parse(answer->body)["pendingAdmission"].get<bool>());
+
+  const auto missing = client_->Get("/v1/factory/tasks/nope", auth_headers());
+  ASSERT_TRUE(missing);
+  EXPECT_EQ(missing->status, 404);
+}
+
+TEST_F(FactoryRoutesTest, WorkRequestRouteAcceptsReworkAndReturnsTypedErrors) {
+  const auto created = Post("/v1/factory/tasks", task_request());
+  ASSERT_TRUE(created);
+  ASSERT_EQ(created->status, 201);
+  const auto id = json::parse(created->body).value("id", "");
+
+  const auto inactive = Post("/v1/factory/tasks/" + id + "/work-requests",
+                             rework_request(id, "wr-1", "implementation", "1", ""));
+  ASSERT_TRUE(inactive);
+  EXPECT_EQ(inactive->status, 409);
+  EXPECT_EQ(json::parse(inactive->body)["error"], "claim_inactive");
+}
+
+TEST(FactoryRoutesUnconfigured, ReturnsServiceUnavailableWhenNoServiceIsWired) {
+  httplib::Server server;
+  register_factory_routes(server, nullptr);
+  const int port = server.bind_to_any_port("127.0.0.1");
+  ASSERT_GT(port, 0);
+  std::thread thread([&server] { server.listen_after_bind(); });
+  httplib::Client client("127.0.0.1", port);
+  server.wait_until_ready();
+  const auto response = client.Get("/v1/factory/tasks");
+  ASSERT_TRUE(response);
+  EXPECT_EQ(response->status, 503);
+  EXPECT_EQ(json::parse(response->body)["error"], "factory_unavailable");
+  server.stop();
+  thread.join();
+}
+
+}  // namespace agamemnon::test

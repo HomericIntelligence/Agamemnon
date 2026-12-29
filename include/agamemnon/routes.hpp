@@ -20,6 +20,7 @@ class Orchestrator;
 class FleetService;
 class FleetResearchService;
 class FleetIssueService;
+class FactoryService;
 
 /// Register all /v1/ route handlers on the given server.
 /// Store, NatsPublisher, RateLimiter, AuthMiddleware, MetricsRegistry, and
@@ -36,6 +37,7 @@ void register_routes(httplib::Server& server, Store& store, NatsPublisher& nats,
                      Orchestrator& orchestrator, std::shared_ptr<FleetService> fleet = nullptr,
                      std::shared_ptr<FleetResearchService> research = nullptr,
                      std::shared_ptr<FleetIssueService> issue = nullptr,
+                     std::shared_ptr<FactoryService> factory = nullptr,
                      const RouteLimits& limits = default_route_limits());
 
 }  // namespace agamemnon
