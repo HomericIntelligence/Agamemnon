@@ -105,6 +105,7 @@ add_library(Agamemnon_core STATIC
   src/durable_epics.cpp
   src/planning_breakdown.cpp
   src/state_machine.cpp
+  src/factory_pipeline.cpp
   src/agents/agent_envelope.cpp
 )
 
