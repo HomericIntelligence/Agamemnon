@@ -1,9 +1,11 @@
 # Fleet control integration
 
 The Fleet slice extends the C++ Agamemnon server. Odysseus remains the web
-interface; Hephaestus owns provider execution. GitHub issues labelled
-`agamemnon-fleet` hold control records, commands, ownership, and control-event
-history. They contain references to private inputs, not conversation content.
+interface; Hephaestus owns provider execution. A PostgreSQL database holds the
+durable control records: one table per record kind (pools, workers, sessions,
+executions, build jobs), keyed by resource id plus generation, with command and
+control-event tables alongside and a conditional-write fence row per creation
+path. Records contain references to private inputs, not conversation content.
 
 ## Run and inspect
 
@@ -12,11 +14,31 @@ The service reads `GITHUB_TOKEN`, `GITHUB_REPO` (default
 `HomericIntelligence/Agamemnon`), `AGAMEMNON_API_KEY`, `NATS_URL`, and `PORT`.
 Clients use `Authorization: Bearer <key>` or `X-API-Key`.
 `AGAMEMNON_BIND_ADDRESS` optionally selects the listen address; use `127.0.0.1`
-for private local canaries. Its deployment default remains `0.0.0.0`.
+for private local canaries. For TLS brokers, set `NATS_URL=tls://host:port` and
+provide `AGAMEMNON_NATS_TLS_CA_PATH`, `AGAMEMNON_NATS_TLS_CERT_PATH`,
+`AGAMEMNON_NATS_TLS_KEY_PATH` for mutual TLS, or `AGAMEMNON_NATS_CREDS_FILE`
+(alias `AGAMEMNON_NATS_CREDS`) for a NATS credentials file. Certificate and key
+files must both be supplied together; configuration errors fail the connection
+before any reconnect attempt. Its deployment default remains `0.0.0.0`.
 An explicit `NATS_URL` is the sole connection endpoint; the NATS client never
 tries a default broker before that configured endpoint.
-Fleet requests return 503 when GitHub persistence is absent or hydration is
-incomplete. Existing non-Fleet APIs retain their development memory mode.
+
+Fleet control records and HMAS task packets persist in the fleet database.
+`AGAMEMNON_DATABASE_URL`
+is a libpq connection string (for example
+`postgres://agamemnon:PASSWORD@postgres:5432/agamemnon`); the bundled
+docker-compose file starts a `postgres:16-alpine` service next to Agamemnon and
+wires this variable, keeping the password in `AGAMEMNON_DATABASE_PASSWORD`.
+On first connection the controller creates its schema idempotently (`CREATE
+TABLE IF NOT EXISTS` plus a `fleet_schema` version row); no separate migration
+step is required. An HMAS task packet is execution state, not a task: its
+durable record is the database's `hmas_tasks` table and no GitHub issue is
+created to carry a packet — the canonical planned issue a packet references
+stays the only GitHub artifact. Back up the database with the usual PostgreSQL tooling
+(`pg_dump`/continuous archiving); it is the sole durable record of fleet
+state. Fleet requests return 503 when database persistence is absent or
+hydration is incomplete. Existing non-Fleet APIs retain their development
+memory mode.
 
 The [OpenAPI extension](api/fleet.yaml) is referenced by the main API document.
 The Python `AgamemnonClient` exposes `fleet_list`, `fleet_get`, `fleet_create`,
@@ -29,11 +51,14 @@ reconciliation without changing task ownership or implementation state labels.
 3. Create a session with `{id, workerId, agentId, workspace, taskId?, issueUrl?,
    domain?, hmasRole?, stage?}`. The controller copies host/allocation/pool linkage
    from the registered worker. A session receives a durable execution ID if omitted.
-   A task-backed start requires an eligible, unassigned Pending HMAS leaf with
-   completed dependencies. Previously delegated legacy work requires inventory
-   reconciliation before adoption.
+   The controller derives `issueRefs` from a canonical `issueUrl`
+   (`https://github.com/{owner}/{repo}/issues/{number}` becomes `owner/repo#number`);
+   the list is empty when the URL is absent or not canonical. A task-backed start
+   requires an eligible, unassigned Pending HMAS leaf with completed dependencies.
+   Previously delegated legacy work requires inventory reconciliation before adoption.
 4. Submit a `start` command with `{commandId, idempotencyKey, generation, payload:{}}`.
-   This creates a provider session without supplying a prompt.
+   This creates a provider session without supplying a prompt. The command envelope
+   copies the session `issueRefs` for the worker admission identity.
 5. After its command acknowledgment, submit `input` with exactly one `inputRef`
    or `promptRef`. Submit approval responses with `respond`, `responseRef`, and
    `requestId`. The trusted attachment adapter resolves private bodies before
@@ -48,6 +73,42 @@ Normal commands cannot overtake an unacknowledged command. Stop requests fence
 new input while their result remains uncertain.
 An interrupt or cancel supersedes older pending controls. Its correlated stop
 fact completes the stop command so a later explicit resume can renew admission.
+
+### Reference-only stage commands
+
+`POST /v1/fleet/workers/{id}/run-stage` admits one closed
+`hi/fleet/stage/v1` command with its Fleet-management envelope. The body is a
+`StageRequest` with `operation: "run-stage"`, the 15-field `command`, and the
+optional `intentDigest`, `reservationPaths`, `pullRequest`, `testsCommand`, and
+`targetId`. An admitted session target accepts the same request on
+`POST /v1/fleet/sessions/{id}/run-stage`, and also accepts the flat 15-field
+`hi/fleet/stage/v1` command body. The controller validates the command against
+the canonical Hephaestus stage contract: exact field set, repository and issue,
+stage values, nullable planning fields, revision and reference formats, budgets,
+and assignment owner, pool, host, allocation, and generation. Unknown fields,
+prompt body fields (`prompt`, `promptBody`, `payload`), and non-reference prompt
+values return a stable error code and persist nothing.
+
+The controller stores the raw stage command and envelope references. It never
+stores a prompt body. It publishes the canonical command to
+`hi.fleet.control.{workerId}` with `commandId` as the durable message ID. The
+stage command remains immutable for its command identifier and idempotency key.
+A repeated identical request returns the recorded status and republishes only a
+pending intent after uncertain delivery. A changed request returns 409.
+
+`GET /v1/fleet/commands/{commandId}` returns the usual `{command, status,
+record}` fields. For a stage command it adds `stageRequest`, `intentDigest`, and,
+after a terminal result, `stageResult`. The worker returns one
+`hi/fleet/stage-result/v1` document as the run-stage reply. The bridge confirms
+the result through `POST /v1/fleet/events` with a `hi/fleet/v1` fact whose
+`kind` is `stage-result`, carrying `commandId`, `generation`, `status`,
+`resultDigest`, optional `resultRef`, and the bound `stageResult`. The controller
+validates the result binding and canonical SHA-256 digest, fences the owner and
+generation, and idempotently records the terminal status (`completed`, `failed`,
+or `blocked`).
+
+Worker records set `workerId` equal to the record ID by default. Stage admission
+does not complete an issue or release a canonical task claim.
 
 ## Import a Nestor research intake
 
@@ -330,7 +391,7 @@ the worker-ID check still applies.
 `AGAMEMNON_FLEET_BUILD_CONFIG` selects a private operator file with the closed
 `hi/fleet/build-configuration/v1` wrapper: `schema`, `catalog`, and `authorities`.
 With the variable absent, new admission is disabled. A configured file requires
-GitHub-backed persistence and API authentication, is limited to 1 MiB, and must
+database-backed persistence and API authentication, is limited to 1 MiB, and must
 be an owned regular file with mode 0400 or 0600. Do not place this file in source
 control. The catalog has `schema: hi/fleet/build-catalog/v1`, `workspaces`,
 `recipes`, and `allocations`. Authorities use
@@ -338,37 +399,29 @@ control. The catalog has `schema: hi/fleet/build-catalog/v1`, `workspaces`,
 entry binds its ID and private key to a tool worker, allocation and generation.
 Keys are never copied into public policy, GitHub records or Keystone commands.
 
-Set `AGAMEMNON_FLEET_BUILD_STATE_BRANCH` to an existing branch in `GITHUB_REPO`.
-Enabled build admission requires this separate setting. The service does not
-create the branch. The backing credential needs read/write access to its
-contents. Keep the branch setting when the catalog is disabled or its file is
-removed. Recovery and provider-capacity checks still read the retained attempt.
-Removing or changing the recovery namespace before every attempt is resolved is
-unsupported. Removing both settings cannot serve as a release operation.
-Existing deployments that have never enabled builds can retain the default
-construction without a build state branch.
-
-The fixed path `fleet/build-admission/current.json` holds one bounded
-`hi/fleet/build-create-attempt/v1` record. It binds a unique attempt ID to the
+The fixed fence key `fleet-build` holds one bounded
+`hi/fleet/build-create-attempt/v1` record in the `fleet_fences` table. It binds a
+unique attempt ID to the
 build ID, selected worker/allocation/generation, and digests of the immutable
 request, policy, parent claim binding, and first command. It contains no worker
-credential. It is a GitHub-backed creation barrier, not another task queue.
+credential. It is a database-backed creation barrier, not another task queue.
 
-Before one issue POST, the current invocation must confirm a conditional
-`creating` write and exact same-branch readback. A retained attempt never grants
-another POST. A lost acknowledgment, empty listing, restart, or new parent
+Before one record write, the current invocation must confirm a conditional
+`creating` write and exact readback; the fence row carries a monotonic revision
+and writes are compare-and-swap on it. A retained attempt never grants
+another record write. A lost acknowledgment, empty listing, restart, or new parent
 observation cannot clear it. While creation is unresolved, all new build
 admissions stop. The selected worker and allocation also remain unavailable to
 provider admission when the catalog is disabled. Other admitted work can
 continue through its existing controls.
 
-After the original canonical issue is visible, reconciliation validates its
+After the original canonical record is visible, reconciliation validates its
 complete lifecycle document and the same immutable admission fields. A valid
 cancellation, grant, or terminal fact does not change those fields. An exact
 match can conditionally mark the attempt `linked`; it cannot publish or acquire
 a parent claim. A later creation can replace that linked barrier only after the
-prior issue is present and valid. Active capacity then remains reserved by the
-canonical issue. Malformed, conflicting, duplicate, or absent records preserve
+prior record is present and valid. Active capacity then remains reserved by the
+canonical record. Malformed, conflicting, duplicate, or absent records preserve
 uncertainty. There is no automatic reset for a conclusively unstarted retained
 attempt in this version.
 
@@ -565,8 +618,10 @@ The same facts enter through `hi.fleet.events.{workerId}`, which is retained by
 `UTF8(subject) || NUL || UTF8(eventId)`; the original `eventId` remains in the
 fact. Agamemnon returns
 `{record,eventId,acknowledged:true}` on `hi.fleet.acks.{workerId}` only after
-accepting the fact. A worker retains its journal until acknowledgment. JetStream
-publication is not, by itself, Agamemnon's durable owner acknowledgment.
+accepting the fact; `homeric-myrmidon` also retains `hi.fleet.acks.>` so owner
+acknowledgements do not fail as an unmatched JetStream publish subject. A worker
+retains its journal until acknowledgment. JetStream publication is not, by
+itself, Agamemnon's durable owner acknowledgment.
 
 Provider activity and turn outcomes do not complete canonical issues. An idle
 turn retains the session claim. A cancellation or interruption releases its
@@ -603,8 +658,10 @@ those links for explicit reconciliation and prevents admitting the parent as an
 independent leaf. Legacy completion returns a conflict for Fleet-owned tasks;
 it cannot report successful completion after the canonical owner rejects it.
 
-The two backing issues do not form a transaction. An uncertain write retains
-ownership and invalidates the affected cache. Hydration includes closed records
+The HMAS task issue and the Fleet record do not form a transaction. An uncertain
+write retains
+ownership and invalidates the affected cache. Hydration includes every durable
+record
 and fails on malformed or incomplete HMAS/Fleet state. Retrying the same claim
 can finish an interrupted admission without authorizing a second owner.
 
@@ -632,27 +689,30 @@ can be validated. The Python client provides `fleet_resolve` for the manual path
 
 ## Persistence and observability
 
-The single controller serializes admission, writes GitHub before publication,
+The single controller serializes admission, writes the database before
+publication,
 and invalidates its cache after an uncertain write. The next operation must
-hydrate again before deciding that capacity is available. Closed backing issues
-are included in hydration; closing an issue is not claim release or archival.
-GitHub issue creation and GraphQL POST operations make one transport attempt.
+hydrate again before deciding that capacity is available. Hydration reads every
+record row regardless of lifecycle state; no record lifecycle action is claim
+release or archival.
+Database record writes make one transport attempt.
 An ambiguous response returns to the owning operation for identity reconciliation;
-the HTTP client never automatically repeats a possibly committed creation.
+the client never automatically repeats a possibly committed creation.
 Generic Fleet creation also retains the current conditional attempt before its
-issue POST. It uses `AGAMEMNON_FLEET_BUILD_STATE_BRANCH`, falling back to the
-configured import-state branch when the build branch is absent. Without either
-branch, new generic records fail closed before any POST. A complete empty issue
-scan cannot release an uncertain attempt. While any attempt is unresolved, every
+record write. It fences on the `fleet-creation` key in the `fleet_fences`
+table, compare-and-swapping the fence revision. Without database persistence,
+new generic records fail closed before any write. A hydration result that lacks
+the attempted record cannot release an uncertain attempt. While any attempt is
+unresolved, every
 Fleet read, dependent admission, and command is quarantined. An identical request
 recovers only the exact canonical record after it becomes visible; a missing or
 different creation attempt ID does not authorize use. A different request for
 that identity conflicts. Subordinate build creation uses the conditional barrier
-above; an empty hydration result alone cannot release its uncertain reservation
-either.
+above; a hydration result without its record cannot release its uncertain
+reservation either.
 
-GitHub stores control transitions only. Frequent activity updates refresh the
-read model without writing GitHub on each message. A control transition
+The database stores control transitions only. Frequent activity updates refresh the
+read model without writing the database on each message. A control transition
 checkpoints current observations. `GET /v1/fleet/events?after=N` returns ordered
 durable control transitions with `{events,cursor}`. Worker activity has its own
 `sourceSequence`; it is not part of that durable cursor. Reconnect clients read
@@ -669,7 +729,7 @@ observation, and current model/tool activity. `lastActivityAt` is the worker's
 
 ## Validation and release limits
 
-GitHub-backed Fleet now requires the [durable epic transport](durable-epics.md).
+Database-backed Fleet still requires the [durable epic transport](durable-epics.md).
 Its private JetStream tests cover registration replay and canonical parent wakeups;
 they do not establish positive live GitHub admission or planner execution.
 
@@ -689,9 +749,9 @@ remain explicit:
 
 - A single active controller is required. Cross-host writer fencing/failover is
   not implemented; do not deploy competing writers against the same records.
-- Record histories are bounded to keep GitHub issue bodies below their limit.
+- Record histories are bounded to keep record documents small.
   Admission returns 507 before the reserved stop-confirmation headroom is used.
-  There is no automatic archival or backing-issue deletion.
+  There is no automatic archival or record deletion.
 - Pool lifecycle, Slurm allocation/requeue reconciliation, generation replacement,
   and verified autonomous issue-stage completion are not implemented
   by this record API. They remain in their owning adapters/components.

@@ -2,7 +2,7 @@ cmake_minimum_required(VERSION 3.20)
 
 project(
   Agamemnon
-  VERSION 0.1.0
+  VERSION 0.2.0
   DESCRIPTION "Planning, coordination, and agentic orchestration for HomericIntelligence"
   LANGUAGES CXX)
 
@@ -27,6 +27,7 @@ find_package(nlohmann_json REQUIRED)
 find_package(OpenSSL REQUIRED)
 find_package(CURL REQUIRED)
 find_package(prometheus-cpp REQUIRED)
+find_package(PostgreSQL REQUIRED)
 # ADR-015: lock-free MPMC queue backing the ported HMAS agent runtime.
 find_package(concurrentqueue REQUIRED)
 find_package(Threads REQUIRED)
@@ -83,6 +84,7 @@ target_compile_options(agamemnon_peer_discovery PRIVATE
 # Excludes server_main.cpp so gtest_main does not conflict with main().
 add_library(Agamemnon_core STATIC
   src/routes.cpp
+  src/route_limits.cpp
   src/fleet.cpp
   src/fleet_build.cpp
   src/fleet_build_logs.cpp
@@ -90,6 +92,7 @@ add_library(Agamemnon_core STATIC
   src/fleet_research.cpp
   src/fleet_issue.cpp
   src/fleet_issue_config.cpp
+  src/pg_fleet_database.cpp
   src/projects.cpp
   src/store.cpp
   src/nats_client.cpp
@@ -126,6 +129,7 @@ target_link_libraries(Agamemnon_core
     OpenSSL::SSL
     OpenSSL::Crypto
     CURL::libcurl
+    PostgreSQL::PostgreSQL
     prometheus-cpp::core
 )
 

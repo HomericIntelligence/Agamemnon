@@ -68,6 +68,43 @@ class FleetClientTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.requests[0].url.path, "/v1/fleet/sessions/session-1/input")
         self.assertEqual(json.loads(self.requests[0].content), body)
 
+    async def test_run_stage_preserves_nested_reference_only_command(self):
+        stage = {
+            "schema": "hi/fleet/stage/v1",
+            "commandId": "stage-1",
+            "idempotencyKey": "stage-key-1",
+            "generation": 1,
+            "repository": "HomericIntelligence/Agamemnon",
+            "issue": 527,
+            "stage": "planning",
+            "planSha256": None,
+            "baseRevision": "a" * 40,
+            "branch": None,
+            "workspaceKey": "ws-1",
+            "promptRef": "b" * 32,
+            "promptSha256": "c" * 64,
+            "budgets": {"deadlineSeconds": 30, "testTimeoutSeconds": 30, "maxTurns": 1},
+            "assignment": {
+                "workerId": "worker-1",
+                "poolId": "laptop",
+                "host": "laptop",
+                "allocationId": None,
+                "generation": 1,
+            },
+        }
+        body = {
+            "operation": "run-stage",
+            "command": stage,
+            "intentDigest": "d" * 64,
+            "reservationPaths": ["tracked.txt"],
+            "pullRequest": None,
+            "testsCommand": "pytest tests",
+            "targetId": "session-1",
+        }
+        await self.client.fleet_command("workers", "worker-1", "run-stage", body)
+        self.assertEqual(self.requests[0].url.path, "/v1/fleet/workers/worker-1/run-stage")
+        self.assertEqual(json.loads(self.requests[0].content), body)
+
     async def test_invalid_path_components_are_rejected_before_http(self):
         self.assertTrue(callable(getattr(self.client, "fleet_get", None)))
         for kind, identifier in [("../agents", "id"), ("sessions", "../agents")]:

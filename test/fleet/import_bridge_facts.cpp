@@ -39,8 +39,9 @@ int main(int argc, char** argv) {
     auto github = std::make_shared<MockGitHubClient>();
     Store store(github);
     FakeNatsPublisher publisher;
+    // Issue import stays GitHub-backed; it exercises no fleet database.
     FleetService fleet(store, publisher, nullptr, "", nullptr, json::object(), json::object(),
-                       json::object(), "fleet-state");
+                       json::object(), nullptr);
     HmasTask task;
     task.id = first.at("taskId");
     task.layer = HmasLayer::L3_TaskAgent;

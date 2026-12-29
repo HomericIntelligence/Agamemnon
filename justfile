@@ -200,7 +200,7 @@ ci-actionlint:
 
 # Bounded attachment tests in an already provisioned Python 3.11+ environment.
 fleet-attachment-test python='python3':
-  PYTHONPATH="agamemnon/src${PYTHONPATH:+:$PYTHONPATH}" {{python}} -m pytest agamemnon/tests/test_fleetd_attachment.py agamemnon/tests/test_fleetd_observations.py -q
+  PYTHONPATH="agamemnon/src${PYTHONPATH:+:$PYTHONPATH}" {{python}} -m pytest agamemnon/tests/test_fleetd_attachment.py agamemnon/tests/test_fleetd_observations.py agamemnon/tests/test_fleetd_slurm.py -q
 
 # Preserve argument boundaries; the adapter only consumes previously admitted work.
 [positional-arguments]

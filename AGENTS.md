@@ -198,17 +198,22 @@ GitHub Issues and GitHub Projects are the sole backing store for task and pipeli
 
 - Each task maps to a GitHub Issue.
 - Each pipeline corresponds to a GitHub Project.
-- No relational database, no in-memory store.
+- No relational database, no in-memory store for task and pipeline state.
 - State transitions are durable and auditable via GitHub's event timeline.
 
-Build creation also uses a conditional attempt record on an explicit branch in
-the same GitHub backing repository. Generic Fleet creation retains the current
-conditional attempt on that branch (or the configured import-state branch)
-before its issue POST. Until that attempt links to its exact canonical issue,
-all Fleet reads, admissions, and commands fail closed. These records reserve
-uncertain creation; they do not replace canonical issues, grant execution, or
-create another queue. Keep the build branch configured when the build catalog is
-disabled and generic creation is required. Retained attempts and canonical issues
+Fleet control records (pools, workers, sessions, executions, build jobs,
+commands, events) and HMAS task packets are the exception: their durable
+record is the fleet PostgreSQL database configured by
+`AGAMEMNON_DATABASE_URL`, with one table per record kind keyed by resource id
+plus generation. An HMAS task packet is execution state, not a task: no issue
+is created to carry a packet, intake reference, claim, workspace path, or plan
+digest, and the canonical planned issue a packet references stays the only
+GitHub artifact. Build creation and generic
+Fleet creation retain a conditional attempt record in the `fleet_fences` table
+before their record writes. Until that attempt links to its exact canonical
+record, all Fleet reads, admissions, and commands fail closed. These records
+reserve uncertain creation; they do not replace canonical records, grant
+execution, or create another queue. Retained attempts and canonical records
 continue to protect capacity and identity. See
 [build admission and recovery](docs/fleet.md#subordinate-build-jobs) and
 [persistence and observability](docs/fleet.md#persistence-and-observability).
