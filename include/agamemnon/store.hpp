@@ -152,6 +152,18 @@ class Store {
   std::optional<TaskBrief> get_task_brief(const std::string& id);
   std::vector<TaskBrief> list_task_briefs();
 
+  // ── Factory tasks (Odysseus ADR-027) ───────────────────────────────────
+  /// Persist a new factory task record as an agamemnon-factory-task issue.
+  json create_factory_task(const json& record);
+  /// Returns the stored record, or a null json when absent.
+  json get_factory_task(const std::string& id);
+  /// Persist updated factory state; writes GitHub before the in-memory cache.
+  json update_factory_task(const std::string& id, const json& record);
+  json list_factory_tasks(std::size_t limit = std::numeric_limits<std::size_t>::max(),
+                          std::size_t offset = 0);
+  /// Find the record for a repository issue (intake dedupe), or nullopt.
+  std::optional<json> find_factory_task(const std::string& repository, int issue);
+
   // ── Inbound sync (#165) ───────────────────────────────────────────────
   bool apply_github_event(std::string_view entity_label, std::string_view action,
                           const json& issue_shape, std::string_view updated_at);
@@ -173,6 +185,7 @@ class Store {
   mutable std::shared_mutex faults_mutex_;
   mutable std::shared_timed_mutex hmas_mutex_;
   mutable std::shared_mutex briefs_mutex_;
+  mutable std::shared_mutex factory_mutex_;
 
   std::unordered_map<std::string, json> agents_;
   std::unordered_map<std::string, json> teams_;
@@ -185,6 +198,9 @@ class Store {
   // #156: avoids O(n) full-map scan on every myrmidon completion.
   std::unordered_map<std::string, std::vector<std::string>> hmas_tasks_by_brief_;
   std::unordered_map<std::string, TaskBrief> task_briefs_;
+  std::unordered_map<std::string, json> factory_tasks_;
+  std::atomic<bool> factory_loaded_{false};
+  mutable std::once_flag factory_once_;
   std::unordered_map<std::string, std::string> hmas_task_issue_numbers_;
   std::unordered_map<std::string, std::string> brief_issue_numbers_;
 
@@ -208,6 +224,7 @@ class Store {
   void ensure_tasks_loaded_();
   void ensure_faults_loaded_();
   void ensure_hmas_tasks_loaded_();
+  void ensure_factory_loaded_();
   // Reserve durable epic brief/root creation before its issue POST.
   void reserve_epic_creation(const std::string& entity);
   // Called under hmas_mutex_; an uncertain response invalidates HMAS state.

@@ -1,0 +1,845 @@
+#include "agamemnon/factory.hpp"
+
+#include "agamemnon/auth.hpp"
+#include "agamemnon/factory_pipeline.hpp"
+#include "agamemnon/store.hpp"
+#include "agamemnon/version.hpp"
+
+#include <limits>
+#include <optional>
+#include <regex>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+#include "httplib.h"
+#include "nlohmann/json.hpp"
+
+namespace agamemnon {
+namespace {
+
+using json = nlohmann::json;
+
+constexpr std::string_view kFactorySchema = "hi/agamemnon/factory-task/v1";
+
+FactoryResponse failure(int status, std::string code) {
+  return {status, {{"error", std::move(code)}}};
+}
+
+std::string role_name(FactoryRole role) {
+  switch (role) {
+    case FactoryRole::Research:
+      return "research";
+    case FactoryRole::Plan:
+      return "plan";
+    case FactoryRole::Implementation:
+      return "implementation";
+    case FactoryRole::DriveGreen:
+      return "drive-green";
+  }
+  return "unknown";
+}
+
+std::optional<VerdictKind> parse_verdict_kind(const std::string& value) {
+  if (value == "research-go") return VerdictKind::ResearchGo;
+  if (value == "research-no-go") return VerdictKind::ResearchNoGo;
+  if (value == "plan-go") return VerdictKind::PlanGo;
+  if (value == "plan-no-go") return VerdictKind::PlanNoGo;
+  if (value == "implementation-go") return VerdictKind::ImplementationGo;
+  if (value == "implementation-no-go") return VerdictKind::ImplementationNoGo;
+  return std::nullopt;
+}
+
+std::string verdict_kind_name(VerdictKind kind) {
+  switch (kind) {
+    case VerdictKind::ResearchGo:
+      return "research-go";
+    case VerdictKind::ResearchNoGo:
+      return "research-no-go";
+    case VerdictKind::PlanGo:
+      return "plan-go";
+    case VerdictKind::PlanNoGo:
+      return "plan-no-go";
+    case VerdictKind::ImplementationGo:
+      return "implementation-go";
+    case VerdictKind::ImplementationNoGo:
+      return "implementation-no-go";
+  }
+  return "unknown";
+}
+
+std::optional<ArtifactKind> parse_artifact_kind(const std::string& value) {
+  if (value == "research-digest") return ArtifactKind::ResearchDigest;
+  if (value == "plan-digest") return ArtifactKind::PlanDigest;
+  if (value == "pr-head") return ArtifactKind::PullRequestHead;
+  return std::nullopt;
+}
+
+std::string artifact_kind_name(ArtifactKind kind) {
+  switch (kind) {
+    case ArtifactKind::ResearchDigest:
+      return "research-digest";
+    case ArtifactKind::PlanDigest:
+      return "plan-digest";
+    case ArtifactKind::PullRequestHead:
+      return "pr-head";
+  }
+  return "unknown";
+}
+
+std::string artifact_field(ArtifactKind kind) {
+  switch (kind) {
+    case ArtifactKind::ResearchDigest:
+      return "researchDigest";
+    case ArtifactKind::PlanDigest:
+      return "planDigest";
+    case ArtifactKind::PullRequestHead:
+      return "headSha";
+  }
+  return "researchDigest";
+}
+
+std::optional<FindingScope> parse_finding_scope(const std::string& value) {
+  if (value == "implementation") return FindingScope::Implementation;
+  if (value == "plan") return FindingScope::Plan;
+  if (value == "requirements") return FindingScope::Requirements;
+  return std::nullopt;
+}
+
+std::optional<WorkRequestType> parse_request_type(const std::string& value) {
+  if (value == "rework") return WorkRequestType::Rework;
+  if (value == "split") return WorkRequestType::Split;
+  if (value == "clarification") return WorkRequestType::Clarification;
+  if (value == "escalation") return WorkRequestType::Escalation;
+  if (value == "child") return WorkRequestType::Child;
+  return std::nullopt;
+}
+
+bool valid_repository(const std::string& repository) {
+  static const std::regex kPattern(R"(^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$)");
+  return std::regex_match(repository, kPattern);
+}
+
+bool valid_identifier(const std::string& value) {
+  return !value.empty() && value.size() <= 256 &&
+         value.find_first_of("\r\n\t ") == std::string::npos;
+}
+
+json projection(const json& record) {
+  json out = record;
+  if (out.is_object()) out.erase("_github_issue");
+  return out;
+}
+
+FactoryResponse persist_update(Store& store, const std::string& id, const json& record) {
+  try {
+    const auto updated = store.update_factory_task(id, record);
+    if (updated.is_null()) return failure(404, "task_not_found");
+    return {200, projection(updated)};
+  } catch (const std::exception&) {
+    return failure(503, "factory_persistence_uncertain");
+  }
+}
+
+ArtifactKind expected_kind_for_role(const std::string& role, bool* allowed) {
+  if (role == "research") {
+    *allowed = true;
+    return ArtifactKind::ResearchDigest;
+  }
+  if (role == "plan") {
+    *allowed = true;
+    return ArtifactKind::PlanDigest;
+  }
+  if (role == "implementation" || role == "drive-green") {
+    *allowed = true;
+    return ArtifactKind::PullRequestHead;
+  }
+  *allowed = false;
+  return ArtifactKind::ResearchDigest;
+}
+
+}  // namespace
+
+FactoryService::FactoryService(Store& store, const AuthMiddleware& auth) : store_(store) {
+  httplib::Request unauthenticated;
+  unauthenticated.path = "/v1/factory/tasks";
+  if (!store_.github_client() || auth.validate(unauthenticated))
+    throw std::invalid_argument("Factory service requires persistence and authentication");
+}
+
+FactoryResponse FactoryService::create_task(const json& request) {
+  if (!request.is_object()) return failure(400, "invalid_request");
+  const auto repository = request.value("repository", std::string{});
+  if (!valid_repository(repository)) return failure(400, "invalid_repository");
+  if (!request.contains("issue") || !request["issue"].is_number_integer() ||
+      request["issue"].get<int>() <= 0)
+    return failure(400, "invalid_issue");
+  const int issue = request["issue"].get<int>();
+  if (!request.contains("labels") || !request["labels"].is_array())
+    return failure(400, "invalid_labels");
+  std::vector<std::string> labels;
+  for (const auto& label : request["labels"]) {
+    if (!label.is_string()) return failure(400, "invalid_labels");
+    labels.push_back(label.get<std::string>());
+  }
+  LabelSetError label_error = LabelSetError::None;
+  const auto parsed = parse_factory_labels(labels, &label_error);
+  if (!parsed) {
+    switch (label_error) {
+      case LabelSetError::MissingState:
+        return failure(400, "missing_state_label");
+      case LabelSetError::DuplicateState:
+        return failure(400, "duplicate_state_label");
+      case LabelSetError::UnknownState:
+        return failure(400, "unknown_state_label");
+      default:
+        return failure(400, "invalid_labels");
+    }
+  }
+  if (parsed->state != FactoryState::NeedsResearch && parsed->state != FactoryState::NeedsPlan)
+    return failure(409, "ineligible_state");
+  const auto artifact = request.value("artifact", std::string{});
+
+  std::lock_guard<std::mutex> lk(mutex_);
+  try {
+    if (const auto existing = store_.find_factory_task(repository, issue); existing.has_value())
+      return {200, projection(*existing)};
+    const auto now = now_iso8601();
+    const auto state_label = factory_state_label(parsed->state);
+    json record = {
+        {"schema", std::string(kFactorySchema)},
+        {"id", "factory-" + generate_uuid()},
+        {"repository", repository},
+        {"issue", issue},
+        {"state", state_label},
+        {"generation", 1},
+        {"attempt", 1},
+        {"artifact", artifact},
+        {"artifacts", {{"researchDigest", ""}, {"planDigest", ""}, {"headSha", ""}}},
+        {"artifactHistory", json::array()},
+        {"approvals", {{"research", false}, {"plan", false}, {"implementation", false}}},
+        {"paused", false},
+        {"pendingAdmission", true},
+        {"claim", nullptr},
+        {"pendingQuestion", nullptr},
+        {"questions", json::array()},
+        {"verdicts", json::array()},
+        {"escalations", json::array()},
+        {"requests", json::object()},
+        {"transitions",
+         json::array(
+             {{{"from", nullptr}, {"to", state_label}, {"reason", "created"}, {"at", now}}})},
+        {"outbox", json::array()},
+        {"createdAt", now},
+        {"updatedAt", now},
+    };
+    const auto stored = store_.create_factory_task(record);
+    return {201, projection(stored)};
+  } catch (const std::exception&) {
+    return failure(503, "factory_persistence_uncertain");
+  }
+}
+
+FactoryResponse FactoryService::get_task(const std::string& id) {
+  std::lock_guard<std::mutex> lk(mutex_);
+  try {
+    const auto record = store_.get_factory_task(id);
+    if (record.is_null()) return failure(404, "task_not_found");
+    return {200, projection(record)};
+  } catch (const std::exception&) {
+    return failure(503, "factory_unavailable");
+  }
+}
+
+FactoryResponse FactoryService::list_tasks(std::size_t limit, std::size_t offset) {
+  std::lock_guard<std::mutex> lk(mutex_);
+  try {
+    auto listed = store_.list_factory_tasks(limit, offset);
+    for (auto& task : listed["tasks"]) task = projection(task);
+    return {200, std::move(listed)};
+  } catch (const std::exception&) {
+    return failure(503, "factory_unavailable");
+  }
+}
+
+FactoryResponse FactoryService::record_artifact(const std::string& id, const json& request) {
+  if (!request.is_object()) return failure(400, "invalid_request");
+  const auto kind = parse_artifact_kind(request.value("artifactKind", std::string{}));
+  if (!kind) return failure(400, "invalid_artifact_kind");
+  const auto artifact = request.value("artifact", std::string{});
+  if (!valid_identifier(artifact)) return failure(400, "missing_artifact");
+  if (!request.contains("generation") || !request["generation"].is_number_integer())
+    return failure(400, "missing_generation");
+  const int generation = request["generation"].get<int>();
+
+  std::lock_guard<std::mutex> lk(mutex_);
+  auto task = store_.get_factory_task(id);
+  if (task.is_null()) return failure(404, "task_not_found");
+  if (task.value("paused", false)) return failure(409, "clarification_pending");
+  if (task["claim"].is_null()) return failure(409, "claim_inactive");
+  if (task["claim"].value("generation", 0) != generation ||
+      task.value("generation", 0) != generation)
+    return failure(409, "stale_generation");
+  bool allowed = false;
+  const auto expected = expected_kind_for_role(task["claim"].value("role", ""), &allowed);
+  if (!allowed || *kind != expected) return failure(409, "artifact_kind_mismatch");
+
+  const auto now = now_iso8601();
+  const std::string field = artifact_field(*kind);
+  const bool changed = task.value("artifact", std::string{}) != artifact;
+  task["artifacts"][field] = artifact;
+  task["artifact"] = artifact;
+  task["artifactHistory"].push_back({{"artifactKind", artifact_kind_name(*kind)},
+                                     {"artifact", artifact},
+                                     {"generation", generation},
+                                     {"at", now}});
+  if (changed) {
+    switch (*kind) {
+      case ArtifactKind::ResearchDigest:
+        task["approvals"]["research"] = false;
+        task["approvals"]["plan"] = false;
+        task["approvals"]["implementation"] = false;
+        break;
+      case ArtifactKind::PlanDigest:
+        task["approvals"]["plan"] = false;
+        task["approvals"]["implementation"] = false;
+        break;
+      case ArtifactKind::PullRequestHead:
+        task["approvals"]["implementation"] = false;
+        break;
+    }
+    task["transitions"].push_back({{"from", task["state"]},
+                                   {"to", task["state"]},
+                                   {"reason", "artifact_changed"},
+                                   {"at", now}});
+  }
+  task["updatedAt"] = now;
+  return persist_update(store_, id, task);
+}
+
+FactoryResponse FactoryService::record_verdict(const std::string& id, const json& request) {
+  if (!request.is_object()) return failure(400, "invalid_request");
+  const auto kind = parse_verdict_kind(request.value("kind", std::string{}));
+  if (!kind) return failure(400, "invalid_verdict_kind");
+  ArtifactKind artifact_kind = expected_artifact_kind(*kind);
+  if (request.contains("artifactKind")) {
+    if (!request["artifactKind"].is_string()) return failure(400, "invalid_artifact_kind");
+    const auto parsed = parse_artifact_kind(request["artifactKind"].get<std::string>());
+    if (!parsed) return failure(400, "invalid_artifact_kind");
+    artifact_kind = *parsed;
+  }
+  Verdict verdict;
+  verdict.kind = *kind;
+  verdict.artifact_kind = artifact_kind;
+  verdict.artifact = request.value("artifact", std::string{});
+  verdict.reviewer = request.value("reviewer", std::string{});
+  verdict.author = request.value("author", std::string{});
+
+  std::lock_guard<std::mutex> lk(mutex_);
+  auto task = store_.get_factory_task(id);
+  if (task.is_null()) return failure(404, "task_not_found");
+  if (task.value("paused", false)) return failure(409, "clarification_pending");
+  const auto error = validate_verdict(verdict, task.value("artifact", std::string{}));
+  if (!error) return failure(503, "verdict_validation_unavailable");
+  switch (*error) {
+    case VerdictError::MissingBinding:
+      return failure(400, "missing_binding");
+    case VerdictError::WrongArtifactKind:
+      return failure(409, "artifact_kind_mismatch");
+    case VerdictError::StaleArtifact:
+      return failure(409, "stale_artifact");
+    case VerdictError::SelfReview:
+      return failure(409, "self_review");
+    case VerdictError::None:
+      break;
+  }
+
+  const auto now = now_iso8601();
+  const auto previous_state = task.value("state", std::string{});
+  const auto label = factory_state_label(label_for_verdict(*kind));
+  task["state"] = label;
+  switch (*kind) {
+    case VerdictKind::ResearchGo:
+      task["approvals"]["research"] = true;
+      break;
+    case VerdictKind::ResearchNoGo:
+      task["approvals"]["research"] = false;
+      task["approvals"]["plan"] = false;
+      task["approvals"]["implementation"] = false;
+      break;
+    case VerdictKind::PlanGo:
+      task["approvals"]["plan"] = true;
+      break;
+    case VerdictKind::PlanNoGo:
+      task["approvals"]["plan"] = false;
+      task["approvals"]["implementation"] = false;
+      break;
+    case VerdictKind::ImplementationGo:
+      task["approvals"]["implementation"] = true;
+      break;
+    case VerdictKind::ImplementationNoGo:
+      task["approvals"]["implementation"] = false;
+      break;
+  }
+  task["artifacts"][artifact_field(artifact_kind)] = verdict.artifact;
+  task["verdicts"].push_back({{"kind", verdict_kind_name(*kind)},
+                              {"state", label},
+                              {"artifactKind", artifact_kind_name(artifact_kind)},
+                              {"artifact", verdict.artifact},
+                              {"reviewer", verdict.reviewer},
+                              {"author", verdict.author},
+                              {"at", now}});
+  task["transitions"].push_back(
+      {{"from", previous_state}, {"to", label}, {"reason", "verdict"}, {"at", now}});
+  task["pendingAdmission"] = true;
+  task["claim"] = nullptr;
+  task["updatedAt"] = now;
+  return persist_update(store_, id, task);
+}
+
+FactoryResponse FactoryService::admit(const std::string& id, const json& /*request*/) {
+  std::lock_guard<std::mutex> lk(mutex_);
+  auto task = store_.get_factory_task(id);
+  if (task.is_null()) return failure(404, "task_not_found");
+  if (task.value("paused", false)) return failure(409, "clarification_pending");
+  if (!task.value("pendingAdmission", false)) return failure(409, "already_admitted");
+  const auto state = parse_factory_state(task.value("state", ""));
+  if (!state) return failure(409, "not_admissible");
+  const auto route = admission_for_state(*state);
+  if (!route) return failure(409, "not_admissible");
+
+  const auto now = now_iso8601();
+  const auto previous_label = task.value("state", std::string{});
+  const int generation = task.value("generation", 0) + 1;
+  const auto work_state = factory_state_label(route->work_state);
+  task["generation"] = generation;
+  if (route->is_rework) task["attempt"] = task.value("attempt", 1) + 1;
+  task["state"] = work_state;
+  task["claim"] = {{"generation", generation},
+                   {"role", role_name(route->role)},
+                   {"state", work_state},
+                   {"at", now}};
+  task["pendingAdmission"] = false;
+  json admission_record = {{"id", "adm-" + generate_uuid()},
+                           {"generation", generation},
+                           {"role", role_name(route->role)},
+                           {"state", work_state},
+                           {"rework", route->is_rework},
+                           {"status", "pending"},
+                           {"createdAt", now}};
+  task["outbox"].push_back(admission_record);
+  task["transitions"].push_back({{"from", previous_label},
+                                 {"to", work_state},
+                                 {"reason", route->is_rework ? "admit_rework" : "admit"},
+                                 {"at", now}});
+  task["updatedAt"] = now;
+  auto response = persist_update(store_, id, task);
+  if (response.status == 200) response.body["admission"] = admission_record;
+  return response;
+}
+
+FactoryResponse FactoryService::submit_work_request(const std::string& id, const json& request) {
+  if (!request.is_object()) return failure(400, "invalid_request");
+  const auto request_id = request.value("id", std::string{});
+  if (!valid_identifier(request_id)) return failure(400, "missing_request_identity");
+  const auto type_value = request.value("type", std::string{});
+  const auto type = parse_request_type(type_value);
+  if (!type) return failure(400, "invalid_request_type");
+
+  std::lock_guard<std::mutex> lk(mutex_);
+  auto task = store_.get_factory_task(id);
+  if (task.is_null()) return failure(404, "task_not_found");
+  if (task["requests"].is_object() && task["requests"].contains(request_id))
+    return {200, task["requests"][request_id]};
+
+  if (*type == WorkRequestType::Clarification) {
+    const auto clarification_id = request.value("clarificationId", std::string{});
+    if (clarification_id.empty()) return failure(400, "missing_clarification");
+    if (!task["pendingQuestion"].is_object() ||
+        task["pendingQuestion"].value("questionId", "") != clarification_id)
+      return failure(409, "clarification_not_pending");
+    const json stored_result = projection(task);
+    task["requests"][request_id] = stored_result;
+    auto response = persist_update(store_, id, task);
+    if (response.status != 200) return response;
+    return {201, stored_result};
+  }
+
+  std::optional<std::string> scope;
+  if (*type == WorkRequestType::Rework) {
+    scope = parse_finding_scope(request.value("scope", std::string{}))
+                ? std::optional<std::string>(request.value("scope", std::string{}))
+                : std::nullopt;
+  }
+
+  WorkRequest work_request;
+  work_request.id = request_id;
+  work_request.repository = request.value("repository", task.value("repository", ""));
+  work_request.issue = request.value("issue", task.value("issue", 0));
+  work_request.parent_task = request.value("parentTask", id);
+  work_request.attempt_generation =
+      request.value("attemptGeneration", std::to_string(task.value("generation", 0)));
+  work_request.requester_agent = request.value("requester", std::string{});
+  work_request.type = *type;
+  work_request.requested_stage = request.value("requestedStage", task.value("state", ""));
+  work_request.artifact = request.value("artifact", task.value("artifact", std::string{}));
+  work_request.findings_ref = request.value("findingsRef", std::string{});
+  work_request.clarification_id = request.value("clarificationId", std::string{});
+
+  ClaimContext claim;
+  claim.generation = std::to_string(task.value("generation", 0));
+  claim.artifact = task.value("artifact", "");
+  claim.claim_active = !task.value("paused", false) && !task["claim"].is_null();
+
+  const auto error = validate_work_request(work_request, claim);
+  if (!error) return failure(503, "work_request_validation_unavailable");
+  switch (*error) {
+    case WorkRequestError::MissingIdentity:
+      return failure(400, "missing_request_identity");
+    case WorkRequestError::UnknownStage:
+      return failure(400, "unknown_stage");
+    case WorkRequestError::MissingFindings:
+      return failure(400, "missing_findings");
+    case WorkRequestError::MissingClarification:
+      return failure(400, "missing_clarification");
+    case WorkRequestError::ClaimInactive:
+      return failure(409, "claim_inactive");
+    case WorkRequestError::StaleGeneration:
+      return failure(409, "stale_generation");
+    case WorkRequestError::ArtifactMismatch:
+      return failure(409, "artifact_mismatch");
+    case WorkRequestError::None:
+      break;
+  }
+
+  const auto now = now_iso8601();
+  const auto previous_state = task.value("state", std::string{});
+  switch (*type) {
+    case WorkRequestType::Rework: {
+      if (!scope) return failure(400, "invalid_finding_scope");
+      const auto parsed_scope = parse_finding_scope(*scope);
+      const auto route = route_defect(*parsed_scope);
+      const auto label = factory_state_label(route.verdict_state);
+      const Approvals approvals{task["approvals"].value("research", false),
+                                task["approvals"].value("plan", false),
+                                task["approvals"].value("implementation", false)};
+      const auto invalidated = invalidate_downstream(*parsed_scope, approvals);
+      task["approvals"]["research"] = invalidated.research;
+      task["approvals"]["plan"] = invalidated.plan;
+      task["approvals"]["implementation"] = invalidated.implementation;
+      task["state"] = label;
+      task["verdicts"].push_back({{"kind", verdict_kind_name(route.verdict)},
+                                  {"state", label},
+                                  {"artifact", work_request.artifact},
+                                  {"requester", work_request.requester_agent},
+                                  {"findingsRef", work_request.findings_ref},
+                                  {"scope", *scope},
+                                  {"at", now}});
+      task["transitions"].push_back(
+          {{"from", previous_state}, {"to", label}, {"reason", "rework_requested"}, {"at", now}});
+      task["pendingAdmission"] = true;
+      task["claim"] = nullptr;
+      break;
+    }
+    case WorkRequestType::Clarification: {
+      return failure(409, "clarification_not_pending");
+    }
+    case WorkRequestType::Escalation: {
+      task["escalations"].push_back({{"requestId", work_request.id},
+                                     {"requester", work_request.requester_agent},
+                                     {"reason", request.value("reason", std::string{})},
+                                     {"artifact", work_request.artifact},
+                                     {"generation", task.value("generation", 0)},
+                                     {"at", now}});
+      break;
+    }
+    case WorkRequestType::Child:
+    case WorkRequestType::Split: {
+      task["outbox"].push_back({{"id", "req-" + generate_uuid()},
+                                {"kind", type_value},
+                                {"requestId", work_request.id},
+                                {"requester", work_request.requester_agent},
+                                {"stage", work_request.requested_stage},
+                                {"status", "pending"},
+                                {"generation", task.value("generation", 0)},
+                                {"createdAt", now}});
+      break;
+    }
+  }
+  task["updatedAt"] = now;
+  const json stored_result = projection(task);
+  task["requests"][request_id] = stored_result;
+  auto response = persist_update(store_, id, task);
+  if (response.status != 200) return response;
+  return {201, stored_result};
+}
+
+FactoryResponse FactoryService::ask_clarification(const std::string& id, const json& request) {
+  if (!request.is_object()) return failure(400, "invalid_request");
+  const auto scope_revision = request.value("scopeRevision", std::string{});
+  if (!valid_identifier(scope_revision)) return failure(400, "missing_scope_revision");
+  const auto question_text = request.value("question", std::string{});
+  if (question_text.empty()) return failure(400, "missing_question");
+  const auto requested_id = request.value("questionId", std::string{});
+  if (!requested_id.empty() && !valid_identifier(requested_id))
+    return failure(400, "invalid_question_id");
+
+  std::lock_guard<std::mutex> lk(mutex_);
+  auto task = store_.get_factory_task(id);
+  if (task.is_null()) return failure(404, "task_not_found");
+  if (task["pendingQuestion"].is_object()) {
+    if (task["pendingQuestion"].value("scopeRevision", "") == scope_revision)
+      return {200, projection(task)};
+    return failure(409, "clarification_pending");
+  }
+  if (task["claim"].is_null() || task.value("paused", false)) return failure(409, "claim_inactive");
+
+  const auto now = now_iso8601();
+  const std::string question_id = requested_id.empty() ? "Q-" + generate_uuid() : requested_id;
+  json options = request.contains("options") && request["options"].is_array() ? request["options"]
+                                                                              : json::array();
+  task["pendingQuestion"] = {{"questionId", question_id},
+                             {"scopeRevision", scope_revision},
+                             {"savedState", task.value("state", "")},
+                             {"question", question_text},
+                             {"options", options},
+                             {"askedAt", now}};
+  task["paused"] = true;
+  task["pendingAdmission"] = false;
+  task["claim"] = nullptr;
+  task["transitions"].push_back({{"from", task["state"]},
+                                 {"to", task["state"]},
+                                 {"reason", "clarification_asked"},
+                                 {"at", now}});
+  task["updatedAt"] = now;
+  auto response = persist_update(store_, id, task);
+  if (response.status == 200) response.status = 201;
+  return response;
+}
+
+FactoryResponse FactoryService::answer_clarification(const std::string& id,
+                                                     const std::string& question_id,
+                                                     const json& request) {
+  if (!request.is_object()) return failure(400, "invalid_request");
+  const auto scope_revision = request.value("scopeRevision", std::string{});
+  if (!valid_identifier(scope_revision)) return failure(400, "missing_scope_revision");
+  const bool changes = request.value("changesRequirements", false);
+
+  std::lock_guard<std::mutex> lk(mutex_);
+  auto task = store_.get_factory_task(id);
+  if (task.is_null()) return failure(404, "task_not_found");
+  if (!task["pendingQuestion"].is_object()) return failure(409, "question_not_pending");
+  const auto& pending = task["pendingQuestion"];
+  const auto saved_state = parse_factory_state(pending.value("savedState", ""));
+  if (!saved_state) return failure(409, "question_not_pending");
+
+  ClarificationState question_state;
+  question_state.question_id = pending.value("questionId", "");
+  question_state.question_scope_revision = pending.value("scopeRevision", "");
+  question_state.saved_state = *saved_state;
+  ClarificationAnswer answer{question_id, scope_revision, changes};
+  ClarificationAnswerError error = ClarificationAnswerError::None;
+  const auto outcome = resolve_clarification_answer(question_state, answer, &error);
+  if (!outcome) {
+    switch (error) {
+      case ClarificationAnswerError::UnknownQuestion:
+        return failure(404, "unknown_question");
+      case ClarificationAnswerError::ScopeMismatch:
+        return failure(409, "scope_mismatch");
+      case ClarificationAnswerError::QuestionNotPending:
+      case ClarificationAnswerError::None:
+        return failure(409, "question_not_pending");
+    }
+  }
+
+  const auto now = now_iso8601();
+  const auto previous_state = task.value("state", std::string{});
+  json history = pending;
+  history["answer"] = {
+      {"scopeRevision", scope_revision}, {"changesRequirements", changes}, {"answeredAt", now}};
+  history["outcome"] = outcome->resume ? "resumed" : "rerouted_to_research";
+  task["questions"].push_back(history);
+  task["pendingQuestion"] = nullptr;
+  task["paused"] = false;
+  if (outcome->reroute_to_research) {
+    if (outcome->invalidate_research) task["approvals"]["research"] = false;
+    if (outcome->invalidate_plan) task["approvals"]["plan"] = false;
+    if (outcome->invalidate_implementation) task["approvals"]["implementation"] = false;
+    task["state"] = factory_state_label(outcome->next_state);
+    task["transitions"].push_back({{"from", previous_state},
+                                   {"to", task["state"]},
+                                   {"reason", "clarification_requirements_changed"},
+                                   {"at", now}});
+  } else {
+    task["transitions"].push_back({{"from", previous_state},
+                                   {"to", task["state"]},
+                                   {"reason", "clarification_resumed"},
+                                   {"at", now}});
+  }
+  task["pendingAdmission"] = true;
+  task["claim"] = nullptr;
+  task["updatedAt"] = now;
+  return persist_update(store_, id, task);
+}
+
+void register_factory_routes(httplib::Server& server, std::shared_ptr<FactoryService> service) {
+  auto reply = [](httplib::Response& response, int status, const json& body) {
+    response.status = status;
+    response.set_header("X-API-Version", std::string(kVersion));
+    response.set_content(body.dump(), "application/json");
+  };
+  auto parse_body = [](const httplib::Request& request) -> std::optional<json> {
+    if (request.body.empty()) return json::object();
+    try {
+      return json::parse(request.body);
+    } catch (const std::exception&) {
+      return std::nullopt;
+    }
+  };
+
+  server.Post("/v1/factory/tasks", [service, reply, parse_body](const httplib::Request& request,
+                                                                httplib::Response& response) {
+    if (!service) {
+      reply(response, 503, {{"error", "factory_unavailable"}});
+      return;
+    }
+    const auto body = parse_body(request);
+    if (!body) {
+      reply(response, 400, {{"error", "invalid_json"}});
+      return;
+    }
+    const auto result = service->create_task(*body);
+    reply(response, result.status, result.body);
+  });
+
+  server.Get("/v1/factory/tasks",
+             [service, reply](const httplib::Request& request, httplib::Response& response) {
+               if (!service) {
+                 reply(response, 503, {{"error", "factory_unavailable"}});
+                 return;
+               }
+               std::size_t limit = 50;
+               std::size_t offset = 0;
+               try {
+                 if (request.has_param("limit"))
+                   limit = std::stoul(request.get_param_value("limit"));
+                 if (request.has_param("offset"))
+                   offset = std::stoul(request.get_param_value("offset"));
+               } catch (const std::exception&) {
+                 reply(response, 400, {{"error", "invalid_pagination"}});
+                 return;
+               }
+               const auto result = service->list_tasks(limit, offset);
+               reply(response, result.status, result.body);
+             });
+
+  server.Get(R"(/v1/factory/tasks/([^/]+))",
+             [service, reply](const httplib::Request& request, httplib::Response& response) {
+               if (!service) {
+                 reply(response, 503, {{"error", "factory_unavailable"}});
+                 return;
+               }
+               const auto result = service->get_task(request.matches[1]);
+               reply(response, result.status, result.body);
+             });
+
+  server.Post(
+      R"(/v1/factory/tasks/([^/]+)/artifacts)",
+      [service, reply, parse_body](const httplib::Request& request, httplib::Response& response) {
+        if (!service) {
+          reply(response, 503, {{"error", "factory_unavailable"}});
+          return;
+        }
+        const auto body = parse_body(request);
+        if (!body) {
+          reply(response, 400, {{"error", "invalid_json"}});
+          return;
+        }
+        const auto result = service->record_artifact(request.matches[1], *body);
+        reply(response, result.status, result.body);
+      });
+
+  server.Post(
+      R"(/v1/factory/tasks/([^/]+)/verdicts)",
+      [service, reply, parse_body](const httplib::Request& request, httplib::Response& response) {
+        if (!service) {
+          reply(response, 503, {{"error", "factory_unavailable"}});
+          return;
+        }
+        const auto body = parse_body(request);
+        if (!body) {
+          reply(response, 400, {{"error", "invalid_json"}});
+          return;
+        }
+        const auto result = service->record_verdict(request.matches[1], *body);
+        reply(response, result.status, result.body);
+      });
+
+  server.Post(
+      R"(/v1/factory/tasks/([^/]+)/admit)",
+      [service, reply, parse_body](const httplib::Request& request, httplib::Response& response) {
+        if (!service) {
+          reply(response, 503, {{"error", "factory_unavailable"}});
+          return;
+        }
+        const auto body = parse_body(request);
+        if (!body) {
+          reply(response, 400, {{"error", "invalid_json"}});
+          return;
+        }
+        const auto result = service->admit(request.matches[1], *body);
+        reply(response, result.status, result.body);
+      });
+
+  server.Post(
+      R"(/v1/factory/tasks/([^/]+)/work-requests)",
+      [service, reply, parse_body](const httplib::Request& request, httplib::Response& response) {
+        if (!service) {
+          reply(response, 503, {{"error", "factory_unavailable"}});
+          return;
+        }
+        const auto body = parse_body(request);
+        if (!body) {
+          reply(response, 400, {{"error", "invalid_json"}});
+          return;
+        }
+        const auto result = service->submit_work_request(request.matches[1], *body);
+        reply(response, result.status, result.body);
+      });
+
+  server.Post(
+      R"(/v1/factory/tasks/([^/]+)/clarifications)",
+      [service, reply, parse_body](const httplib::Request& request, httplib::Response& response) {
+        if (!service) {
+          reply(response, 503, {{"error", "factory_unavailable"}});
+          return;
+        }
+        const auto body = parse_body(request);
+        if (!body) {
+          reply(response, 400, {{"error", "invalid_json"}});
+          return;
+        }
+        const auto result = service->ask_clarification(request.matches[1], *body);
+        reply(response, result.status, result.body);
+      });
+
+  server.Post(
+      R"(/v1/factory/tasks/([^/]+)/clarifications/([^/]+)/answer)",
+      [service, reply, parse_body](const httplib::Request& request, httplib::Response& response) {
+        if (!service) {
+          reply(response, 503, {{"error", "factory_unavailable"}});
+          return;
+        }
+        const auto body = parse_body(request);
+        if (!body) {
+          reply(response, 400, {{"error", "invalid_json"}});
+          return;
+        }
+        const auto result =
+            service->answer_clarification(request.matches[1], request.matches[2], *body);
+        reply(response, result.status, result.body);
+      });
+}
+
+}  // namespace agamemnon

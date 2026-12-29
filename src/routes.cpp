@@ -3,6 +3,7 @@
 #include "agamemnon/auth.hpp"
 #include "agamemnon/circuit_breaker.hpp"
 #include "agamemnon/dead_letter_queue.hpp"
+#include "agamemnon/factory.hpp"
 #include "agamemnon/fleet.hpp"
 #include "agamemnon/fleet_issue.hpp"
 #include "agamemnon/fleet_research.hpp"
@@ -222,7 +223,8 @@ void register_routes(httplib::Server& server, Store& store, NatsPublisher& nats,
                      RateLimiter& rate_limiter, AuthMiddleware& auth, MetricsRegistry& metrics,
                      Orchestrator& orchestrator, std::shared_ptr<FleetService> fleet,
                      std::shared_ptr<FleetResearchService> research,
-                     std::shared_ptr<FleetIssueService> issue) {
+                     std::shared_ptr<FleetIssueService> issue,
+                     std::shared_ptr<FactoryService> factory) {
   if (research || issue) {
     httplib::Request unauthenticated;
     unauthenticated.path = "/v1/fleet/research-intakes";
@@ -286,6 +288,7 @@ void register_routes(httplib::Server& server, Store& store, NatsPublisher& nats,
   register_fleet_routes(server, std::move(fleet));
   register_fleet_research_routes(server, std::move(research));
   register_fleet_issue_routes(server, std::move(issue));
+  register_factory_routes(server, std::move(factory));
 
   // ── Health / version ────────────────────────────────────────────────────
   server.Get("/health", [](const httplib::Request&, httplib::Response& res) {

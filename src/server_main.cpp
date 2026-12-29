@@ -1,4 +1,5 @@
 #include "agamemnon/auth.hpp"
+#include "agamemnon/factory.hpp"
 #include "agamemnon/fleet.hpp"
 #include "agamemnon/fleet_build_config.hpp"
 #include "agamemnon/fleet_issue_config.hpp"
@@ -175,6 +176,15 @@ int main() {
       return 1;
     }
   }
+  std::shared_ptr<agamemnon::FactoryService> factory;
+  if (gh_client) {
+    try {
+      factory = std::make_shared<agamemnon::FactoryService>(store, auth);
+    } catch (const std::exception&) {
+      std::cerr << "[agamemnon] FATAL: factory service initialization failed\n";
+      return 1;
+    }
+  }
 
   // ── GitHub reconciliation (#165) ─────────────────────────────────────────
   // Heap-allocated so the signal trampoline's g_reconciler pointer never
@@ -333,7 +343,7 @@ int main() {
   server->set_payload_max_length(static_cast<size_t>(request_limit_mb) * 1024UL * 1024UL);
 
   agamemnon::register_routes(*server, store, nats, rate_limiter, auth, metrics, orchestrator, fleet,
-                             research, issue);
+                             research, issue, factory);
 
   // ── Signal handling ───────────────────────────────────────────────────────
   // Heap-allocated so the signal trampoline's g_shutdown_flag pointer never
