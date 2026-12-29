@@ -56,7 +56,8 @@ struct FactoryEnv {
   }
 };
 
-std::string create_id(FactoryEnv& env, const json& request = task_request()) {
+template <typename Env>
+std::string create_id(Env& env, const json& request = task_request()) {
   const auto created = env.service->create_task(request);
   EXPECT_EQ(created.status, 201) << created.body.dump();
   return created.body.value("id", "");
@@ -149,7 +150,225 @@ json rework_request(const std::string& id, const std::string& request_id, const 
           {"findingsRef", "reviews/" + request_id}};
 }
 
+struct ControlledPublisher : FakeNatsPublisher {
+  struct DurableCall {
+    std::string subject;
+    std::string payload;
+    std::string messageId;
+    bool delivered;
+  };
+  bool fail_durable = false;
+  std::vector<DurableCall> durable_calls;
+
+  bool publish_durable(const std::string& subject, const std::string& payload,
+                       const std::string& message_id) override {
+    const bool delivered = !fail_durable;
+    durable_calls.push_back({subject, payload, message_id, delivered});
+    if (delivered) calls.push_back({subject, payload});
+    return delivered;
+  }
+};
+
+struct FactoryOutboxEnv {
+  std::shared_ptr<MockGitHubClient> gh = std::make_shared<MockGitHubClient>();
+  std::unique_ptr<Store> store;
+  AuthMiddleware auth{"factory-outbox-key"};
+  ControlledPublisher publisher;
+  std::unique_ptr<FactoryService> service;
+
+  FactoryOutboxEnv() {
+    store = std::make_unique<Store>(gh);
+    service = std::make_unique<FactoryService>(*store, auth, FactoryConfig{}, &publisher);
+  }
+};
+
 }  // namespace
+
+TEST(FactoryServiceOutbox, DispatchesAdmissionOnlyAfterLabelProjectionIsConfirmed) {
+  FactoryOutboxEnv env;
+  const std::string issue_key = "HomericIntelligence/Odysseus#27";
+  env.gh->issue_labels[issue_key] = {"state:needs-research", "bug"};
+  const auto id = create_id(env);
+  const auto admitted = env.service->admit(id, json::object());
+  ASSERT_EQ(admitted.status, 200) << admitted.body.dump();
+  EXPECT_EQ(admitted.body["labelProjection"]["status"], "applied");
+  EXPECT_EQ(admitted.body["outbox"].size(), 1u);
+  EXPECT_EQ(admitted.body["outbox"][0]["kind"], "admission");
+  EXPECT_EQ(admitted.body["outbox"][0]["status"], "dispatched");
+  EXPECT_EQ(admitted.body["outbox"][0]["attempts"], 1);
+  EXPECT_EQ(admitted.body["admission"]["id"], admitted.body["outbox"][0]["id"]);
+
+  ASSERT_EQ(env.publisher.durable_calls.size(), 1u);
+  const auto& call = env.publisher.durable_calls[0];
+  EXPECT_EQ(call.subject, "hi.myrmidon.pipeline.research.task." + id);
+  EXPECT_TRUE(call.delivered);
+  EXPECT_EQ(call.messageId,
+            "factory-outbox-" + admitted.body["outbox"][0]["id"].get<std::string>());
+  const auto payload = json::parse(call.payload);
+  EXPECT_EQ(payload["schema"], "hi/agamemnon/factory-dispatch/v1");
+  EXPECT_EQ(payload["taskId"], id);
+  EXPECT_EQ(payload["repository"], "HomericIntelligence/Odysseus");
+  EXPECT_EQ(payload["issue"], 27);
+  EXPECT_EQ(payload["state"], "state:needs-research");
+  EXPECT_EQ(payload["generation"], 2);
+  EXPECT_EQ(payload["attempt"], 1);
+  EXPECT_EQ(payload["role"], "research");
+  EXPECT_EQ(payload["rework"], false);
+  EXPECT_EQ(payload["outboxId"], admitted.body["outbox"][0]["id"]);
+  EXPECT_FALSE(call.payload.find("factory-outbox-key") != std::string::npos);
+
+  const auto persisted = env.service->get_task(id);
+  ASSERT_EQ(persisted.status, 200);
+  EXPECT_EQ(persisted.body["outbox"][0]["status"], "dispatched");
+  EXPECT_EQ(persisted.body["outbox"][0]["subject"], call.subject);
+
+  env.publisher.durable_calls.clear();
+  const auto reconciled = env.service->reconcile_outbox();
+  ASSERT_EQ(reconciled.status, 200) << reconciled.body.dump();
+  EXPECT_EQ(reconciled.body["checked"], 1);
+  EXPECT_EQ(reconciled.body["dispatched"], 0);
+  EXPECT_EQ(reconciled.body["pending"], 0);
+  EXPECT_TRUE(env.publisher.durable_calls.empty());
+}
+
+TEST(FactoryServiceOutbox, PendingProjectionBlocksDispatchUntilReconcileAppliesLabels) {
+  FactoryOutboxEnv env;
+  env.gh->fail_label_projection = true;
+  const auto id = create_id(env);
+  const auto admitted = env.service->admit(id, json::object());
+  ASSERT_EQ(admitted.status, 200) << admitted.body.dump();
+  EXPECT_EQ(admitted.body["labelProjection"]["status"], "pending");
+  EXPECT_EQ(admitted.body["outbox"][0]["status"], "pending");
+  EXPECT_TRUE(env.publisher.durable_calls.empty());
+
+  env.gh->fail_label_projection = false;
+  const auto reconciled = env.service->reconcile_labels();
+  ASSERT_EQ(reconciled.status, 200) << reconciled.body.dump();
+  EXPECT_EQ(reconciled.body["applied"], 1);
+  EXPECT_EQ(env.publisher.durable_calls.size(), 1u);
+  EXPECT_EQ(env.publisher.durable_calls[0].subject, "hi.myrmidon.pipeline.research.task." + id);
+  const auto task = env.service->get_task(id);
+  ASSERT_EQ(task.status, 200);
+  EXPECT_EQ(task.body["outbox"][0]["status"], "dispatched");
+
+  const auto repeated = env.service->reconcile_labels();
+  ASSERT_EQ(repeated.status, 200);
+  const auto outbox = env.service->reconcile_outbox();
+  ASSERT_EQ(outbox.status, 200);
+  EXPECT_EQ(outbox.body["dispatched"], 0);
+  EXPECT_EQ(outbox.body["pending"], 0);
+  EXPECT_EQ(env.publisher.durable_calls.size(), 1u);
+}
+
+TEST(FactoryServiceOutbox, PublishFailureRemainsPendingAndRetriesIdenticalMessage) {
+  FactoryOutboxEnv env;
+  env.publisher.fail_durable = true;
+  const auto id = create_id(env);
+  const auto admitted = env.service->admit(id, json::object());
+  ASSERT_EQ(admitted.status, 200) << admitted.body.dump();
+  EXPECT_EQ(admitted.body["outbox"][0]["status"], "pending");
+  EXPECT_EQ(admitted.body["outbox"][0]["attempts"], 1);
+  EXPECT_EQ(admitted.body["outbox"][0]["lastError"], "publish_failed");
+  ASSERT_EQ(env.publisher.durable_calls.size(), 1u);
+  EXPECT_FALSE(env.publisher.durable_calls[0].delivered);
+
+  const auto failed_reconcile = env.service->reconcile_outbox();
+  ASSERT_EQ(failed_reconcile.status, 200) << failed_reconcile.body.dump();
+  EXPECT_EQ(failed_reconcile.body["dispatched"], 0);
+  EXPECT_EQ(failed_reconcile.body["pending"], 1);
+  EXPECT_EQ(env.publisher.durable_calls.size(), 2u);
+  EXPECT_EQ(env.publisher.durable_calls[1].payload, env.publisher.durable_calls[0].payload);
+  EXPECT_EQ(env.publisher.durable_calls[1].messageId, env.publisher.durable_calls[0].messageId);
+
+  env.publisher.fail_durable = false;
+  const auto reconciled = env.service->reconcile_outbox();
+  ASSERT_EQ(reconciled.status, 200) << reconciled.body.dump();
+  EXPECT_EQ(reconciled.body["dispatched"], 1);
+  EXPECT_EQ(reconciled.body["pending"], 0);
+  ASSERT_EQ(env.publisher.durable_calls.size(), 3u);
+  EXPECT_TRUE(env.publisher.durable_calls[2].delivered);
+  EXPECT_EQ(env.publisher.durable_calls[2].payload, env.publisher.durable_calls[0].payload);
+  EXPECT_EQ(env.publisher.durable_calls[2].messageId, env.publisher.durable_calls[0].messageId);
+  const auto task = env.service->get_task(id);
+  ASSERT_EQ(task.status, 200);
+  EXPECT_EQ(task.body["outbox"][0]["status"], "dispatched");
+  EXPECT_EQ(task.body["outbox"][0]["attempts"], 3);
+  EXPECT_FALSE(task.body["outbox"][0].contains("lastError"));
+}
+
+TEST(FactoryServiceOutbox, PauseAndVerdictSupersedeStalePendingAdmissions) {
+  FactoryOutboxEnv env;
+  env.gh->fail_label_projection = true;
+  const auto id = create_id(env);
+  const auto admitted = env.service->admit(id, json::object());
+  ASSERT_EQ(admitted.status, 200);
+  const std::string stale_id = admitted.body["outbox"][0]["id"].get<std::string>();
+  EXPECT_EQ(admitted.body["outbox"][0]["status"], "pending");
+
+  const auto asked = env.service->ask_clarification(
+      id, {{"questionId", "Q-1"}, {"scopeRevision", "rev-1"}, {"question", "Scope?"}});
+  ASSERT_EQ(asked.status, 201) << asked.body.dump();
+  EXPECT_EQ(asked.body["outbox"][0]["status"], "superseded");
+  EXPECT_EQ(asked.body["outbox"][0]["supersededReason"], "clarification_asked");
+
+  env.gh->fail_label_projection = false;
+  const auto answered = env.service->answer_clarification(id, "Q-1", {{"scopeRevision", "rev-1"}});
+  ASSERT_EQ(answered.status, 200) << answered.body.dump();
+  const auto reconciled = env.service->reconcile_labels();
+  ASSERT_EQ(reconciled.status, 200) << reconciled.body.dump();
+  EXPECT_TRUE(env.publisher.durable_calls.empty());
+
+  const auto readmitted = env.service->admit(id, json::object());
+  ASSERT_EQ(readmitted.status, 200) << readmitted.body.dump();
+  EXPECT_EQ(readmitted.body["generation"], 3);
+  ASSERT_EQ(env.publisher.durable_calls.size(), 1u);
+  const auto payload = json::parse(env.publisher.durable_calls[0].payload);
+  EXPECT_EQ(payload["generation"], 3);
+  EXPECT_NE(payload["outboxId"], stale_id);
+  EXPECT_EQ(readmitted.body["outbox"].size(), 2u);
+  EXPECT_EQ(readmitted.body["outbox"][0]["status"], "superseded");
+  EXPECT_EQ(readmitted.body["outbox"][1]["status"], "dispatched");
+
+  const auto artifact = env.service->record_artifact(
+      id, {{"artifactKind", "research-digest"}, {"artifact", "sha256:r"}, {"generation", 3}});
+  ASSERT_EQ(artifact.status, 200) << artifact.body.dump();
+  const auto verdict = env.service->record_verdict(id, {{"kind", "research-go"},
+                                                        {"artifact", "sha256:r"},
+                                                        {"reviewer", "reviewer-1"},
+                                                        {"author", "research-worker"}});
+  ASSERT_EQ(verdict.status, 200) << verdict.body.dump();
+  EXPECT_TRUE(verdict.body["pendingAdmission"].get<bool>());
+  EXPECT_TRUE(verdict.body["claim"].is_null());
+}
+
+TEST(FactoryServiceOutbox, VerdictSupersedesPendingAdmissionBeforeNextStage) {
+  FactoryOutboxEnv env;
+  env.gh->fail_label_projection = true;
+  const auto id = create_id(env);
+  const auto admitted = env.service->admit(id, json::object());
+  ASSERT_EQ(admitted.status, 200);
+  ASSERT_EQ(admitted.body["outbox"][0]["status"], "pending");
+  const auto artifact = env.service->record_artifact(
+      id, {{"artifactKind", "research-digest"}, {"artifact", "sha256:r"}, {"generation", 2}});
+  ASSERT_EQ(artifact.status, 200);
+  const auto verdict = env.service->record_verdict(id, {{"kind", "research-go"},
+                                                        {"artifact", "sha256:r"},
+                                                        {"reviewer", "reviewer-1"},
+                                                        {"author", "research-worker"}});
+  ASSERT_EQ(verdict.status, 200) << verdict.body.dump();
+  EXPECT_EQ(verdict.body["outbox"][0]["status"], "superseded");
+  EXPECT_EQ(verdict.body["outbox"][0]["supersededReason"], "verdict");
+  env.gh->fail_label_projection = false;
+  env.service->reconcile_labels();
+  env.service->reconcile_outbox();
+  EXPECT_TRUE(env.publisher.durable_calls.empty());
+  const auto next = env.service->admit(id, json::object());
+  ASSERT_EQ(next.status, 200) << next.body.dump();
+  EXPECT_EQ(next.body["state"], "state:needs-plan");
+  ASSERT_EQ(env.publisher.durable_calls.size(), 1u);
+  EXPECT_EQ(env.publisher.durable_calls[0].subject, "hi.myrmidon.pipeline.plan.task." + id);
+  EXPECT_EQ(json::parse(env.publisher.durable_calls[0].payload)["role"], "plan");
+}
 
 TEST(FactoryServiceAuth, RequiresGitHubPersistenceAndConfiguredAuthentication) {
   AuthMiddleware open_auth{""};
@@ -1023,6 +1242,19 @@ TEST_F(FactoryRoutesTest, ExercisesTaskLifecycleAndRejectsUnauthorizedAndMalform
   EXPECT_EQ(json::parse(reconciled->body)["checked"], 1);
   EXPECT_EQ(json::parse(reconciled->body)["applied"], 1);
   EXPECT_EQ(json::parse(reconciled->body)["pending"], 0);
+
+  const auto outbox = Post("/v1/factory/reconcile-outbox", json::object());
+  ASSERT_TRUE(outbox);
+  ASSERT_EQ(outbox->status, 200) << outbox->body;
+  EXPECT_EQ(json::parse(outbox->body)["checked"], 1);
+  EXPECT_EQ(json::parse(outbox->body)["dispatched"], 0);
+  EXPECT_EQ(json::parse(outbox->body)["pending"], 0);
+
+  const auto combined = Post("/v1/factory/reconcile", json::object());
+  ASSERT_TRUE(combined);
+  ASSERT_EQ(combined->status, 200) << combined->body;
+  EXPECT_EQ(json::parse(combined->body)["labels"]["applied"], 1);
+  EXPECT_EQ(json::parse(combined->body)["outbox"]["checked"], 1);
 }
 
 TEST(FactoryWebhookRoute, AppliesSignedFactoryIntakeAndRejectsInvalidSignature) {

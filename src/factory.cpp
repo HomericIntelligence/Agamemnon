@@ -3,6 +3,8 @@
 #include "agamemnon/auth.hpp"
 #include "agamemnon/factory_pipeline.hpp"
 #include "agamemnon/github_webhook.hpp"
+#include "agamemnon/hmas_types.hpp"
+#include "agamemnon/nats_publisher.hpp"
 #include "agamemnon/store.hpp"
 #include "agamemnon/version.hpp"
 
@@ -144,6 +146,37 @@ FactoryResponse persist_update(Store& store, const std::string& id, const json& 
   }
 }
 
+bool is_admission_outbox(const json& entry) {
+  if (!entry.is_object() || entry.value("status", "") != "pending") return false;
+  return !entry.contains("kind") || entry["kind"] == "admission";
+}
+
+bool label_projection_applied(const json& task) {
+  if (!task.contains("labelProjection") || !task["labelProjection"].is_object()) return false;
+  const auto& projection = task["labelProjection"];
+  return projection.value("status", "") == "applied" &&
+         projection.value("state", "") == task.value("state", "") &&
+         projection.value("clarification", false) == task.value("paused", false);
+}
+
+void supersede_pending_outbox(json& task, const std::string& reason, const std::string& now) {
+  if (!task.contains("outbox") || !task["outbox"].is_array()) return;
+  for (auto& entry : task["outbox"]) {
+    if (!is_admission_outbox(entry)) continue;
+    entry["status"] = "superseded";
+    entry["supersededAt"] = now;
+    entry["supersededReason"] = reason;
+  }
+}
+
+int pending_admission_count(const json& task) {
+  if (!task.contains("outbox") || !task["outbox"].is_array()) return 0;
+  int count = 0;
+  for (const auto& entry : task["outbox"])
+    if (is_admission_outbox(entry)) ++count;
+  return count;
+}
+
 ArtifactKind expected_kind_for_role(const std::string& role, bool* allowed) {
   if (role == "research") {
     *allowed = true;
@@ -163,8 +196,9 @@ ArtifactKind expected_kind_for_role(const std::string& role, bool* allowed) {
 
 }  // namespace
 
-FactoryService::FactoryService(Store& store, const AuthMiddleware& auth, FactoryConfig config)
-    : store_(store), config_(std::move(config)) {
+FactoryService::FactoryService(Store& store, const AuthMiddleware& auth, FactoryConfig config,
+                               NatsPublisher* publisher)
+    : store_(store), config_(std::move(config)), publisher_(publisher) {
   httplib::Request unauthenticated;
   unauthenticated.path = "/v1/factory/tasks";
   if (!store_.github_client() || auth.validate(unauthenticated))
@@ -210,6 +244,80 @@ FactoryResponse FactoryService::finalize_label_projection_(const std::string& id
   }
   response.body["labelProjection"] = projection;
   return response;
+}
+
+FactoryResponse FactoryService::dispatch_outbox_(const std::string& id, json& task,
+                                                 FactoryResponse response) {
+  if (!publisher_ || !task.contains("outbox") || !task["outbox"].is_array()) return response;
+  if (!label_projection_applied(task)) return response;
+  const auto now = now_iso8601();
+  bool changed = false;
+  for (auto& entry : task["outbox"]) {
+    if (!is_admission_outbox(entry)) continue;
+    if (entry.value("id", std::string{}).empty()) {
+      entry["status"] = "superseded";
+      entry["supersededAt"] = now;
+      entry["supersededReason"] = "missing_id";
+      changed = true;
+      continue;
+    }
+    const int generation = entry.value("generation", 0);
+    const bool stale = generation != task.value("generation", 0) || task["claim"].is_null() ||
+                       task["claim"].value("generation", 0) != generation ||
+                       entry.value("role", "") != task["claim"].value("role", "") ||
+                       task.value("paused", false);
+    if (stale) {
+      entry["status"] = "superseded";
+      entry["supersededAt"] = now;
+      entry["supersededReason"] = "stale_admission";
+      changed = true;
+      continue;
+    }
+    const std::string role = entry.value("role", "");
+    const std::string subject = mesh_dispatch_subject("pipeline", role, task.value("id", id));
+    const json payload = {
+        {"schema", "hi/agamemnon/factory-dispatch/v1"},
+        {"taskId", task.value("id", id)},
+        {"repository", task.value("repository", "")},
+        {"issue", task.value("issue", 0)},
+        {"state", task.value("state", "")},
+        {"generation", generation},
+        {"attempt", task.value("attempt", 1)},
+        {"role", role},
+        {"rework", entry.value("rework", false)},
+        {"artifact", task.value("artifact", "")},
+        {"artifacts", task.value("artifacts", json::object())},
+        {"approvals", task.value("approvals", json::object())},
+        {"outboxId", entry.value("id", "")},
+    };
+    const std::string message_id = "factory-outbox-" + entry.value("id", "");
+    const bool published = publisher_->publish_durable(subject, payload.dump(), message_id);
+    entry["attempts"] = entry.value("attempts", 0) + 1;
+    entry["lastAttemptAt"] = now;
+    if (published) {
+      entry["status"] = "dispatched";
+      entry["dispatchedAt"] = now;
+      entry["subject"] = subject;
+      entry.erase("lastError");
+    } else {
+      entry["lastError"] = "publish_failed";
+    }
+    changed = true;
+    if (published) break;
+  }
+  if (!changed) return response;
+  task["updatedAt"] = now;
+  const auto admitted = response.body.is_object() && response.body.contains("admission")
+                            ? response.body["admission"]
+                            : json();
+  const auto labels = response.body.is_object() && response.body.contains("labelProjection")
+                          ? response.body["labelProjection"]
+                          : json();
+  auto updated = persist_update(store_, id, task);
+  if (updated.status != 200) return updated;
+  if (!admitted.is_null()) updated.body["admission"] = admitted;
+  if (!labels.is_null()) updated.body["labelProjection"] = labels;
+  return updated;
 }
 
 FactoryResponse FactoryService::create_task(const json& request) {
@@ -443,6 +551,7 @@ FactoryResponse FactoryService::record_verdict(const std::string& id, const json
       {{"from", previous_state}, {"to", label}, {"reason", "verdict"}, {"at", now}});
   task["pendingAdmission"] = true;
   task["claim"] = nullptr;
+  supersede_pending_outbox(task, "verdict", now);
   task["updatedAt"] = now;
   auto response = persist_update(store_, id, task);
   if (response.status == 200) return finalize_label_projection_(id, task, std::move(response));
@@ -472,12 +581,15 @@ FactoryResponse FactoryService::admit(const std::string& id, const json& /*reque
                    {"state", work_state},
                    {"at", now}};
   task["pendingAdmission"] = false;
+  supersede_pending_outbox(task, "new_admission", now);
   json admission_record = {{"id", "adm-" + generate_uuid()},
+                           {"kind", "admission"},
                            {"generation", generation},
                            {"role", role_name(route->role)},
                            {"state", work_state},
                            {"rework", route->is_rework},
                            {"status", "pending"},
+                           {"attempts", 0},
                            {"createdAt", now}};
   task["outbox"].push_back(admission_record);
   task["transitions"].push_back({{"from", previous_label},
@@ -488,7 +600,8 @@ FactoryResponse FactoryService::admit(const std::string& id, const json& /*reque
   auto response = persist_update(store_, id, task);
   if (response.status != 200) return response;
   response.body["admission"] = admission_record;
-  return finalize_label_projection_(id, task, std::move(response));
+  response = finalize_label_projection_(id, task, std::move(response));
+  return dispatch_outbox_(id, task, std::move(response));
 }
 
 FactoryResponse FactoryService::submit_work_request(const std::string& id, const json& request) {
@@ -593,6 +706,7 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
           {{"from", previous_state}, {"to", label}, {"reason", "rework_requested"}, {"at", now}});
       task["pendingAdmission"] = true;
       task["claim"] = nullptr;
+      supersede_pending_outbox(task, "rework_requested", now);
       break;
     }
     case WorkRequestType::Clarification: {
@@ -665,6 +779,7 @@ FactoryResponse FactoryService::ask_clarification(const std::string& id, const j
   task["paused"] = true;
   task["pendingAdmission"] = false;
   task["claim"] = nullptr;
+  supersede_pending_outbox(task, "clarification_asked", now);
   task["transitions"].push_back({{"from", task["state"]},
                                  {"to", task["state"]},
                                  {"reason", "clarification_asked"},
@@ -737,6 +852,7 @@ FactoryResponse FactoryService::answer_clarification(const std::string& id,
   }
   task["pendingAdmission"] = true;
   task["claim"] = nullptr;
+  supersede_pending_outbox(task, "clarification_answered", now);
   task["updatedAt"] = now;
   auto response = persist_update(store_, id, task);
   if (response.status == 200) return finalize_label_projection_(id, task, std::move(response));
@@ -823,19 +939,54 @@ FactoryResponse FactoryService::reconcile_labels() {
           task["labelProjection"].value("clarification", false) == clarification;
       if (already_applied) {
         ++applied;
-        continue;
+      } else {
+        const auto result = finalize_label_projection_(id, task, {200, projection(task)});
+        if (result.body.contains("labelProjection") &&
+            result.body["labelProjection"].value("status", "") == "applied")
+          ++applied;
+        else
+          ++pending;
       }
-      const auto result = finalize_label_projection_(id, task, {200, projection(task)});
-      if (result.body.contains("labelProjection") &&
-          result.body["labelProjection"].value("status", "") == "applied")
-        ++applied;
-      else
-        ++pending;
+      if (publisher_) {
+        const auto dispatched = dispatch_outbox_(id, task, {200, projection(task)});
+        if (dispatched.status != 200) return dispatched;
+      }
     }
   } catch (const std::exception&) {
     return failure(503, "factory_unavailable");
   }
   return {200, {{"checked", checked}, {"applied", applied}, {"pending", pending}}};
+}
+
+FactoryResponse FactoryService::reconcile_outbox() {
+  std::lock_guard<std::mutex> lk(mutex_);
+  int checked = 0;
+  int dispatched_count = 0;
+  int pending = 0;
+  try {
+    auto listed = store_.list_factory_tasks();
+    for (auto task : listed["tasks"]) {
+      ++checked;
+      const auto id = task.value("id", std::string{});
+      int before = 0;
+      if (task.contains("outbox") && task["outbox"].is_array()) {
+        for (const auto& entry : task["outbox"])
+          if (entry.is_object() && entry.value("status", "") == "dispatched") ++before;
+      }
+      const auto result = dispatch_outbox_(id, task, {200, projection(task)});
+      if (result.status != 200) return result;
+      int after = 0;
+      if (task.contains("outbox") && task["outbox"].is_array()) {
+        for (const auto& entry : task["outbox"])
+          if (entry.is_object() && entry.value("status", "") == "dispatched") ++after;
+      }
+      if (after > before) dispatched_count += after - before;
+      pending += pending_admission_count(task);
+    }
+  } catch (const std::exception&) {
+    return failure(503, "factory_unavailable");
+  }
+  return {200, {{"checked", checked}, {"dispatched", dispatched_count}, {"pending", pending}}};
 }
 
 void register_factory_routes(httplib::Server& server, std::shared_ptr<FactoryService> service) {
@@ -897,6 +1048,35 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
                 }
                 const auto result = service->reconcile_labels();
                 reply(response, result.status, result.body);
+              });
+
+  server.Post("/v1/factory/reconcile-outbox",
+              [service, reply](const httplib::Request&, httplib::Response& response) {
+                if (!service) {
+                  reply(response, 503, {{"error", "factory_unavailable"}});
+                  return;
+                }
+                const auto result = service->reconcile_outbox();
+                reply(response, result.status, result.body);
+              });
+
+  server.Post("/v1/factory/reconcile",
+              [service, reply](const httplib::Request&, httplib::Response& response) {
+                if (!service) {
+                  reply(response, 503, {{"error", "factory_unavailable"}});
+                  return;
+                }
+                const auto labels = service->reconcile_labels();
+                if (labels.status != 200) {
+                  reply(response, labels.status, labels.body);
+                  return;
+                }
+                const auto outbox = service->reconcile_outbox();
+                if (outbox.status != 200) {
+                  reply(response, outbox.status, outbox.body);
+                  return;
+                }
+                reply(response, 200, {{"labels", labels.body}, {"outbox", outbox.body}});
               });
 
   server.Get(R"(/v1/factory/tasks/([^/]+))",

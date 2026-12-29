@@ -16,6 +16,7 @@ namespace agamemnon {
 
 class Store;
 class AuthMiddleware;
+class NatsPublisher;
 
 /// Intake gate for GitHub-triggered factory work (Odysseus ADR-027).
 struct FactoryConfig {
@@ -32,8 +33,11 @@ struct FactoryResponse {
 /// (Odysseus ADR-027). Records persist as agamemnon-factory-task issues.
 class FactoryService {
  public:
-  /// Requires GitHub persistence and an active auth middleware.
-  FactoryService(Store& store, const AuthMiddleware& auth, FactoryConfig config = {});
+  /// Requires GitHub persistence and an active auth middleware. The optional
+  /// publisher dispatches label-confirmed admission outbox entries to the
+  /// role-addressed mesh subjects.
+  FactoryService(Store& store, const AuthMiddleware& auth, FactoryConfig config = {},
+                 NatsPublisher* publisher = nullptr);
 
   FactoryResponse create_task(const nlohmann::json& request);
   FactoryResponse get_task(const std::string& id);
@@ -52,13 +56,19 @@ class FactoryService {
   FactoryResponse handle_github_issue_event(const nlohmann::json& payload);
   /// Retries pending GitHub label projections from durable task state.
   FactoryResponse reconcile_labels();
+  /// Retries dispatching pending admission outbox entries whose labels are
+  /// already confirmed. Stale entries are superseded instead of dispatched.
+  FactoryResponse reconcile_outbox();
 
  private:
   FactoryResponse finalize_label_projection_(const std::string& id, nlohmann::json& task,
                                              FactoryResponse response);
+  FactoryResponse dispatch_outbox_(const std::string& id, nlohmann::json& task,
+                                   FactoryResponse response);
 
   Store& store_;
   FactoryConfig config_;
+  NatsPublisher* publisher_ = nullptr;
   std::mutex mutex_;
 };
 
