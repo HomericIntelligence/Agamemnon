@@ -616,6 +616,102 @@ TEST(FactoryServiceWorkerLease, ReleaseClearsLeaseForAnotherWorker) {
   EXPECT_NE(next.body["claim"]["leaseId"], lease_id);
 }
 
+TEST(FactoryServiceOutbox, ReconcileAdmissionsAdvancesConfirmedVerdictAndDispatchesNextRole) {
+  FactoryOutboxEnv env;
+  const auto id = create_id(env);
+  const auto admitted = env.service->admit(id, json::object());
+  ASSERT_EQ(admitted.status, 200) << admitted.body.dump();
+  const auto artifact = env.service->record_artifact(
+      id, {{"artifactKind", "research-digest"}, {"artifact", "sha256:r1"}, {"generation", 2}});
+  ASSERT_EQ(artifact.status, 200) << artifact.body.dump();
+  const auto verdict = env.service->record_verdict(id, {{"kind", "research-go"},
+                                                        {"artifact", "sha256:r1"},
+                                                        {"reviewer", "reviewer-1"},
+                                                        {"author", "research-worker"},
+                                                        {"findingsRef", "reviews/r1"},
+                                                        {"findings", {{"summary", "approved"}}}});
+  ASSERT_EQ(verdict.status, 200) << verdict.body.dump();
+  EXPECT_EQ(verdict.body["state"], "state:research-go");
+  EXPECT_TRUE(verdict.body["pendingAdmission"].get<bool>());
+  ASSERT_EQ(verdict.body["verdicts"].size(), 1u);
+  EXPECT_EQ(verdict.body["verdicts"][0]["findingsRef"], "reviews/r1");
+  EXPECT_EQ(verdict.body["verdicts"][0]["findings"]["summary"], "approved");
+  ASSERT_EQ(env.publisher.durable_calls.size(), 1u);
+
+  const auto advanced = env.service->reconcile_admissions();
+  ASSERT_EQ(advanced.status, 200) << advanced.body.dump();
+  EXPECT_EQ(advanced.body["checked"], 1);
+  EXPECT_EQ(advanced.body["admitted"], 1);
+  EXPECT_EQ(advanced.body["pending"], 0);
+  const auto task = env.service->get_task(id);
+  ASSERT_EQ(task.status, 200);
+  EXPECT_EQ(task.body["state"], "state:needs-plan");
+  EXPECT_EQ(task.body["generation"], 3);
+  EXPECT_EQ(task.body["claim"]["role"], "plan");
+  EXPECT_EQ(task.body["labelProjection"]["state"], "state:needs-plan");
+  EXPECT_EQ(task.body["labelProjection"]["status"], "applied");
+  EXPECT_FALSE(task.body["pendingAdmission"].get<bool>());
+  ASSERT_EQ(env.publisher.durable_calls.size(), 2u);
+  EXPECT_EQ(env.publisher.durable_calls[1].subject, "hi.myrmidon.pipeline.plan.task." + id);
+  const auto payload = json::parse(env.publisher.durable_calls[1].payload);
+  EXPECT_EQ(payload["generation"], 3);
+  EXPECT_EQ(payload["role"], "plan");
+  EXPECT_EQ(payload["lastVerdict"]["kind"], "research-go");
+  EXPECT_EQ(payload["lastVerdict"]["findingsRef"], "reviews/r1");
+
+  const auto repeated = env.service->reconcile_admissions();
+  ASSERT_EQ(repeated.status, 200);
+  EXPECT_EQ(repeated.body["admitted"], 0);
+  EXPECT_EQ(env.publisher.durable_calls.size(), 2u);
+}
+
+TEST(FactoryServiceOutbox, ReconcileAdmissionsWaitsForConfirmedLabelsAndRoutesNoGoFindings) {
+  FactoryOutboxEnv env;
+  const auto id = create_id(env);
+  const auto admitted = env.service->admit(id, json::object());
+  ASSERT_EQ(admitted.status, 200) << admitted.body.dump();
+  const auto artifact = env.service->record_artifact(
+      id, {{"artifactKind", "research-digest"}, {"artifact", "sha256:r1"}, {"generation", 2}});
+  ASSERT_EQ(artifact.status, 200);
+
+  env.gh->fail_label_projection = true;
+  const auto no_go =
+      env.service->record_verdict(id, {{"kind", "research-no-go"},
+                                       {"artifact", "sha256:r1"},
+                                       {"reviewer", "reviewer-1"},
+                                       {"author", "research-worker"},
+                                       {"findingsRef", "reviews/r1-no-go"},
+                                       {"findings", {{"summary", "missing evidence"}}}});
+  ASSERT_EQ(no_go.status, 200) << no_go.body.dump();
+  EXPECT_EQ(no_go.body["labelProjection"]["status"], "pending");
+  const auto blocked = env.service->reconcile_admissions();
+  ASSERT_EQ(blocked.status, 200) << blocked.body.dump();
+  EXPECT_EQ(blocked.body["admitted"], 0);
+  EXPECT_EQ(blocked.body["pending"], 1);
+  ASSERT_EQ(env.publisher.durable_calls.size(), 1u);
+
+  env.gh->fail_label_projection = false;
+  const auto labels = env.service->reconcile_labels();
+  ASSERT_EQ(labels.status, 200) << labels.body.dump();
+  EXPECT_EQ(labels.body["applied"], 1);
+  const auto advanced = env.service->reconcile_admissions();
+  ASSERT_EQ(advanced.status, 200) << advanced.body.dump();
+  EXPECT_EQ(advanced.body["admitted"], 1);
+  EXPECT_EQ(advanced.body["pending"], 0);
+  const auto task = env.service->get_task(id);
+  ASSERT_EQ(task.status, 200);
+  EXPECT_EQ(task.body["state"], "state:needs-research");
+  EXPECT_EQ(task.body["claim"]["role"], "research");
+  EXPECT_EQ(task.body["generation"], 3);
+  EXPECT_EQ(task.body["attempt"], 2);
+  ASSERT_EQ(env.publisher.durable_calls.size(), 2u);
+  const auto payload = json::parse(env.publisher.durable_calls[1].payload);
+  EXPECT_EQ(payload["rework"], true);
+  EXPECT_EQ(payload["attempt"], 2);
+  EXPECT_EQ(payload["lastVerdict"]["kind"], "research-no-go");
+  EXPECT_EQ(payload["lastVerdict"]["findingsRef"], "reviews/r1-no-go");
+}
+
 TEST(FactoryServiceAuth, RequiresGitHubPersistenceAndConfiguredAuthentication) {
   AuthMiddleware open_auth{""};
   Store memory_only;
@@ -1497,10 +1593,23 @@ TEST_F(FactoryRoutesTest, ExercisesTaskLifecycleAndRejectsUnauthorizedAndMalform
   EXPECT_EQ(json::parse(outbox->body)["dispatched"], 0);
   EXPECT_EQ(json::parse(outbox->body)["pending"], 0);
 
+  const auto admissions = Post("/v1/factory/reconcile-admissions", json::object());
+  ASSERT_TRUE(admissions);
+  ASSERT_EQ(admissions->status, 200) << admissions->body;
+  EXPECT_EQ(json::parse(admissions->body)["checked"], 1);
+  EXPECT_EQ(json::parse(admissions->body)["admitted"], 1);
+  const auto readmitted = client_->Get("/v1/factory/tasks/" + id, auth_headers());
+  ASSERT_TRUE(readmitted);
+  EXPECT_EQ(json::parse(readmitted->body)["state"], "state:needs-research");
+  EXPECT_EQ(json::parse(readmitted->body)["generation"], 3);
+  EXPECT_EQ(json::parse(readmitted->body)["claim"]["role"], "research");
+
   const auto combined = Post("/v1/factory/reconcile", json::object());
   ASSERT_TRUE(combined);
   ASSERT_EQ(combined->status, 200) << combined->body;
   EXPECT_EQ(json::parse(combined->body)["labels"]["applied"], 1);
+  EXPECT_EQ(json::parse(combined->body)["admissions"]["checked"], 1);
+  EXPECT_EQ(json::parse(combined->body)["admissions"]["admitted"], 0);
   EXPECT_EQ(json::parse(combined->body)["outbox"]["checked"], 1);
 }
 

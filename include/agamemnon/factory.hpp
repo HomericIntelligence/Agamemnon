@@ -60,11 +60,16 @@ class FactoryService {
   FactoryResponse handle_github_issue_event(const nlohmann::json& payload);
   /// Retries pending GitHub label projections from durable task state.
   FactoryResponse reconcile_labels();
+  /// Admits tasks whose verdict/clarification transition is durably pending
+  /// and whose label projection is confirmed. Returns counts of examined,
+  /// admitted, and still-pending tasks.
+  FactoryResponse reconcile_admissions();
   /// Retries dispatching pending admission outbox entries whose labels are
   /// already confirmed. Stale entries are superseded instead of dispatched.
   FactoryResponse reconcile_outbox();
 
  private:
+  FactoryResponse admit_locked_(const std::string& id, nlohmann::json& task);
   FactoryResponse finalize_label_projection_(const std::string& id, nlohmann::json& task,
                                              FactoryResponse response);
   FactoryResponse dispatch_outbox_(const std::string& id, nlohmann::json& task,

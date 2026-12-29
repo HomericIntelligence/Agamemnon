@@ -395,10 +395,14 @@ int main() {
       while (!stop.stop_requested()) {
         try {
           const auto labels = factory->reconcile_labels();
+          const auto admissions = factory->reconcile_admissions();
           const auto outbox = factory->reconcile_outbox();
           if (labels.status == 200 && labels.body.value("applied", 0) > 0)
             std::cout << "[agamemnon] factory label reconcile applied "
                       << labels.body.value("applied", 0) << "\n";
+          if (admissions.status == 200 && admissions.body.value("admitted", 0) > 0)
+            std::cout << "[agamemnon] factory admission reconcile admitted "
+                      << admissions.body.value("admitted", 0) << "\n";
           if (outbox.status == 200 && outbox.body.value("dispatched", 0) > 0)
             std::cout << "[agamemnon] factory outbox dispatched "
                       << outbox.body.value("dispatched", 0) << "\n";

@@ -339,6 +339,10 @@ FactoryResponse FactoryService::dispatch_outbox_(const std::string& id, json& ta
         {"artifact", task.value("artifact", "")},
         {"artifacts", task.value("artifacts", json::object())},
         {"approvals", task.value("approvals", json::object())},
+        {"lastVerdict",
+         task.contains("verdicts") && task["verdicts"].is_array() && !task["verdicts"].empty()
+             ? task["verdicts"].back()
+             : json(nullptr)},
         {"outboxId", entry.value("id", "")},
     };
     const std::string message_id = "factory-outbox-" + entry.value("id", "");
@@ -593,13 +597,18 @@ FactoryResponse FactoryService::record_verdict(const std::string& id, const json
       break;
   }
   task["artifacts"][artifact_field(artifact_kind)] = verdict.artifact;
-  task["verdicts"].push_back({{"kind", verdict_kind_name(*kind)},
-                              {"state", label},
-                              {"artifactKind", artifact_kind_name(artifact_kind)},
-                              {"artifact", verdict.artifact},
-                              {"reviewer", verdict.reviewer},
-                              {"author", verdict.author},
-                              {"at", now}});
+  json verdict_record = {{"kind", verdict_kind_name(*kind)},
+                         {"state", label},
+                         {"artifactKind", artifact_kind_name(artifact_kind)},
+                         {"artifact", verdict.artifact},
+                         {"reviewer", verdict.reviewer},
+                         {"author", verdict.author},
+                         {"at", now}};
+  if (request.contains("findingsRef") && request["findingsRef"].is_string())
+    verdict_record["findingsRef"] = request["findingsRef"];
+  if (request.contains("findings") && !request["findings"].is_null())
+    verdict_record["findings"] = request["findings"];
+  task["verdicts"].push_back(std::move(verdict_record));
   task["transitions"].push_back(
       {{"from", previous_state}, {"to", label}, {"reason", "verdict"}, {"at", now}});
   task["pendingAdmission"] = true;
@@ -611,10 +620,7 @@ FactoryResponse FactoryService::record_verdict(const std::string& id, const json
   return response;
 }
 
-FactoryResponse FactoryService::admit(const std::string& id, const json& /*request*/) {
-  std::lock_guard<std::mutex> lk(mutex_);
-  auto task = store_.get_factory_task(id);
-  if (task.is_null()) return failure(404, "task_not_found");
+FactoryResponse FactoryService::admit_locked_(const std::string& id, json& task) {
   if (task.value("paused", false)) return failure(409, "clarification_pending");
   if (!task.value("pendingAdmission", false)) return failure(409, "already_admitted");
   const auto state = parse_factory_state(task.value("state", ""));
@@ -655,6 +661,13 @@ FactoryResponse FactoryService::admit(const std::string& id, const json& /*reque
   response.body["admission"] = admission_record;
   response = finalize_label_projection_(id, task, std::move(response));
   return dispatch_outbox_(id, task, std::move(response));
+}
+
+FactoryResponse FactoryService::admit(const std::string& id, const json& /*request*/) {
+  std::lock_guard<std::mutex> lk(mutex_);
+  auto task = store_.get_factory_task(id);
+  if (task.is_null()) return failure(404, "task_not_found");
+  return admit_locked_(id, task);
 }
 
 FactoryResponse FactoryService::submit_work_request(const std::string& id, const json& request) {
@@ -1156,6 +1169,36 @@ FactoryResponse FactoryService::reconcile_labels() {
   return {200, {{"checked", checked}, {"applied", applied}, {"pending", pending}}};
 }
 
+FactoryResponse FactoryService::reconcile_admissions() {
+  std::lock_guard<std::mutex> lk(mutex_);
+  int checked = 0;
+  int admitted_count = 0;
+  int pending = 0;
+  try {
+    auto listed = store_.list_factory_tasks();
+    for (auto task : listed["tasks"]) {
+      ++checked;
+      if (!task.value("pendingAdmission", false) || task.value("paused", false)) continue;
+      if (!label_projection_applied(task)) {
+        ++pending;
+        continue;
+      }
+      const auto state = parse_factory_state(task.value("state", ""));
+      if (!state || !admission_for_state(*state)) continue;
+      const auto id = task.value("id", std::string{});
+      const auto result = admit_locked_(id, task);
+      if (result.status == 200) {
+        ++admitted_count;
+      } else if (result.status != 409) {
+        return result;
+      }
+    }
+  } catch (const std::exception&) {
+    return failure(503, "factory_unavailable");
+  }
+  return {200, {{"checked", checked}, {"admitted", admitted_count}, {"pending", pending}}};
+}
+
 FactoryResponse FactoryService::reconcile_outbox() {
   std::lock_guard<std::mutex> lk(mutex_);
   int checked = 0;
@@ -1248,6 +1291,16 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
                 reply(response, result.status, result.body);
               });
 
+  server.Post("/v1/factory/reconcile-admissions",
+              [service, reply](const httplib::Request&, httplib::Response& response) {
+                if (!service) {
+                  reply(response, 503, {{"error", "factory_unavailable"}});
+                  return;
+                }
+                const auto result = service->reconcile_admissions();
+                reply(response, result.status, result.body);
+              });
+
   server.Post("/v1/factory/reconcile-outbox",
               [service, reply](const httplib::Request&, httplib::Response& response) {
                 if (!service) {
@@ -1258,24 +1311,30 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
                 reply(response, result.status, result.body);
               });
 
-  server.Post("/v1/factory/reconcile",
-              [service, reply](const httplib::Request&, httplib::Response& response) {
-                if (!service) {
-                  reply(response, 503, {{"error", "factory_unavailable"}});
-                  return;
-                }
-                const auto labels = service->reconcile_labels();
-                if (labels.status != 200) {
-                  reply(response, labels.status, labels.body);
-                  return;
-                }
-                const auto outbox = service->reconcile_outbox();
-                if (outbox.status != 200) {
-                  reply(response, outbox.status, outbox.body);
-                  return;
-                }
-                reply(response, 200, {{"labels", labels.body}, {"outbox", outbox.body}});
-              });
+  server.Post("/v1/factory/reconcile", [service, reply](const httplib::Request&,
+                                                        httplib::Response& response) {
+    if (!service) {
+      reply(response, 503, {{"error", "factory_unavailable"}});
+      return;
+    }
+    const auto labels = service->reconcile_labels();
+    if (labels.status != 200) {
+      reply(response, labels.status, labels.body);
+      return;
+    }
+    const auto admissions = service->reconcile_admissions();
+    if (admissions.status != 200) {
+      reply(response, admissions.status, admissions.body);
+      return;
+    }
+    const auto outbox = service->reconcile_outbox();
+    if (outbox.status != 200) {
+      reply(response, outbox.status, outbox.body);
+      return;
+    }
+    reply(response, 200,
+          {{"labels", labels.body}, {"admissions", admissions.body}, {"outbox", outbox.body}});
+  });
 
   server.Get(R"(/v1/factory/tasks/([^/]+))",
              [service, reply](const httplib::Request& request, httplib::Response& response) {
