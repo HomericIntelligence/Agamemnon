@@ -9,6 +9,9 @@
 #include "agamemnon/version.hpp"
 
 #include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <ctime>
 #include <limits>
 #include <optional>
 #include <regex>
@@ -167,6 +170,54 @@ void supersede_pending_outbox(json& task, const std::string& reason, const std::
     entry["supersededAt"] = now;
     entry["supersededReason"] = reason;
   }
+}
+
+int64_t epoch_seconds_now() {
+  return std::chrono::duration_cast<std::chrono::seconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+std::string iso8601_from_epoch(int64_t epoch) {
+  const std::time_t value = static_cast<std::time_t>(epoch);
+  std::tm tm_buf{};
+#ifdef _WIN32
+  gmtime_s(&tm_buf, &value);
+#else
+  gmtime_r(&value, &tm_buf);
+#endif
+  char buffer[32];
+  if (std::strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", &tm_buf) == 0) return "";
+  return std::string(buffer);
+}
+
+bool admission_dispatched_for_generation(const json& task, int generation) {
+  if (!task.contains("outbox") || !task["outbox"].is_array()) return false;
+  for (const auto& entry : task["outbox"]) {
+    if (!entry.is_object()) continue;
+    if (entry.contains("kind") && entry["kind"] != "admission") continue;
+    if (entry.value("generation", 0) == generation && entry.value("status", "") == "dispatched")
+      return true;
+  }
+  return false;
+}
+
+// Returns an error code when the request does not carry a live lease for a
+// worker-claimed task. Legacy claims without a lease ID remain usable by the
+// operator/API tests, while worker claims are fenced by lease and generation.
+const char* claim_lease_error(const json& task, const json& request, int64_t now_epoch) {
+  if (!task.contains("claim") || !task["claim"].is_object()) return "claim_inactive";
+  const auto& claim = task["claim"];
+  const auto lease_id = claim.value("leaseId", std::string{});
+  if (lease_id.empty()) return nullptr;
+  if (claim.value("leaseExpiresAtEpoch", int64_t{0}) <= now_epoch) return "claim_expired";
+  if (request.value("leaseId", std::string{}) != lease_id) return "claim_lease_mismatch";
+  if (request.contains("workerId") && request["workerId"].is_string()) {
+    const auto worker_id = claim.value("workerId", std::string{});
+    if (!worker_id.empty() && request["workerId"].get<std::string>() != worker_id)
+      return "claim_owner_mismatch";
+  }
+  return nullptr;
 }
 
 int pending_admission_count(const json& task) {
@@ -438,6 +489,8 @@ FactoryResponse FactoryService::record_artifact(const std::string& id, const jso
   if (task["claim"].value("generation", 0) != generation ||
       task.value("generation", 0) != generation)
     return failure(409, "stale_generation");
+  if (const char* lease_error = claim_lease_error(task, request, epoch_seconds_now()))
+    return failure(409, lease_error);
   bool allowed = false;
   const auto expected = expected_kind_for_role(task["claim"].value("role", ""), &allowed);
   if (!allowed || *kind != expected) return failure(409, "artifact_kind_mismatch");
@@ -765,6 +818,8 @@ FactoryResponse FactoryService::ask_clarification(const std::string& id, const j
     return failure(409, "clarification_pending");
   }
   if (task["claim"].is_null() || task.value("paused", false)) return failure(409, "claim_inactive");
+  if (const char* lease_error = claim_lease_error(task, request, epoch_seconds_now()))
+    return failure(409, lease_error);
 
   const auto now = now_iso8601();
   const std::string question_id = requested_id.empty() ? "Q-" + generate_uuid() : requested_id;
@@ -857,6 +912,149 @@ FactoryResponse FactoryService::answer_clarification(const std::string& id,
   auto response = persist_update(store_, id, task);
   if (response.status == 200) return finalize_label_projection_(id, task, std::move(response));
   return response;
+}
+
+FactoryResponse FactoryService::claim_task(const std::string& id, const json& request) {
+  if (!request.is_object()) return failure(400, "invalid_request");
+  if (!request.contains("generation") || !request["generation"].is_number_integer())
+    return failure(400, "missing_generation");
+  const int generation = request["generation"].get<int>();
+  const auto role = request.value("role", std::string{});
+  if (role.empty()) return failure(400, "missing_role");
+  const auto agent_id = request.value("agentId", std::string{});
+  const auto worker_id = request.value("workerId", std::string{});
+  const auto session_id = request.value("sessionId", std::string{});
+  if (!valid_identifier(agent_id) || !valid_identifier(worker_id) || !valid_identifier(session_id))
+    return failure(400, "missing_claim_identity");
+  int lease_seconds = 300;
+  if (request.contains("leaseSeconds")) {
+    if (!request["leaseSeconds"].is_number_integer()) return failure(400, "invalid_lease_seconds");
+    lease_seconds = request["leaseSeconds"].get<int>();
+  }
+  if (lease_seconds < 1 || lease_seconds > 3600) return failure(400, "invalid_lease_seconds");
+
+  std::lock_guard<std::mutex> lk(mutex_);
+  auto task = store_.get_factory_task(id);
+  if (task.is_null()) return failure(404, "task_not_found");
+  if (task.value("paused", false)) return failure(409, "clarification_pending");
+  if (task["claim"].is_null()) return failure(409, "claim_inactive");
+  if (task.value("generation", 0) != generation ||
+      task["claim"].value("generation", 0) != generation)
+    return failure(409, "stale_generation");
+  if (task["claim"].value("role", "") != role) return failure(409, "role_mismatch");
+  if (!label_projection_applied(task)) return failure(409, "label_projection_pending");
+  if (!admission_dispatched_for_generation(task, generation))
+    return failure(409, "admission_not_dispatched");
+
+  const auto now_epoch = epoch_seconds_now();
+  auto& claim = task["claim"];
+  const auto existing_lease = claim.value("leaseId", std::string{});
+  if (!existing_lease.empty() && claim.value("leaseExpiresAtEpoch", int64_t{0}) > now_epoch) {
+    const bool same_identity = claim.value("agentId", "") == agent_id &&
+                               claim.value("workerId", "") == worker_id &&
+                               claim.value("sessionId", "") == session_id;
+    if (!same_identity) return failure(409, "claim_leased");
+    return {200, projection(task)};
+  }
+
+  const auto now = now_iso8601();
+  const auto lease_id = "lease-" + generate_uuid();
+  const auto expires_epoch = now_epoch + lease_seconds;
+  claim["agentId"] = agent_id;
+  claim["workerId"] = worker_id;
+  claim["sessionId"] = session_id;
+  claim["leaseId"] = lease_id;
+  claim["leaseSeconds"] = lease_seconds;
+  claim["claimedAt"] = now;
+  claim["heartbeatAt"] = now;
+  claim["leaseExpiresAtEpoch"] = expires_epoch;
+  claim["leaseExpiresAt"] = iso8601_from_epoch(expires_epoch);
+  task["updatedAt"] = now;
+  task["transitions"].push_back(
+      {{"from", task["state"]},
+       {"to", task["state"]},
+       {"reason", existing_lease.empty() ? "worker_claimed" : "worker_claimed_after_expiry"},
+       {"at", now}});
+  return persist_update(store_, id, task);
+}
+
+FactoryResponse FactoryService::heartbeat_task(const std::string& id, const json& request) {
+  if (!request.is_object()) return failure(400, "invalid_request");
+  if (!request.contains("generation") || !request["generation"].is_number_integer())
+    return failure(400, "missing_generation");
+  const int generation = request["generation"].get<int>();
+  const auto lease_id = request.value("leaseId", std::string{});
+  if (lease_id.empty()) return failure(400, "missing_lease_id");
+
+  std::lock_guard<std::mutex> lk(mutex_);
+  auto task = store_.get_factory_task(id);
+  if (task.is_null()) return failure(404, "task_not_found");
+  if (task.value("paused", false)) return failure(409, "clarification_pending");
+  if (task["claim"].is_null()) return failure(409, "claim_inactive");
+  if (task.value("generation", 0) != generation ||
+      task["claim"].value("generation", 0) != generation)
+    return failure(409, "stale_generation");
+  if (task["claim"].value("leaseId", "") != lease_id) return failure(409, "claim_lease_mismatch");
+  if (request.contains("workerId") &&
+      (!request["workerId"].is_string() ||
+       request["workerId"].get<std::string>() != task["claim"].value("workerId", "")))
+    return failure(409, "claim_owner_mismatch");
+  const auto now_epoch = epoch_seconds_now();
+  if (task["claim"].value("leaseExpiresAtEpoch", int64_t{0}) <= now_epoch)
+    return failure(409, "claim_expired");
+
+  const int lease_seconds = task["claim"].value("leaseSeconds", 300);
+  const auto now = now_iso8601();
+  const auto expires_epoch = now_epoch + lease_seconds;
+  task["claim"]["heartbeatAt"] = now;
+  task["claim"]["leaseExpiresAtEpoch"] = expires_epoch;
+  task["claim"]["leaseExpiresAt"] = iso8601_from_epoch(expires_epoch);
+  task["updatedAt"] = now;
+  return persist_update(store_, id, task);
+}
+
+FactoryResponse FactoryService::release_task(const std::string& id, const json& request) {
+  if (!request.is_object()) return failure(400, "invalid_request");
+  if (!request.contains("generation") || !request["generation"].is_number_integer())
+    return failure(400, "missing_generation");
+  const int generation = request["generation"].get<int>();
+  const auto lease_id = request.value("leaseId", std::string{});
+  if (lease_id.empty()) return failure(400, "missing_lease_id");
+
+  std::lock_guard<std::mutex> lk(mutex_);
+  auto task = store_.get_factory_task(id);
+  if (task.is_null()) return failure(404, "task_not_found");
+  if (task.value("paused", false)) return failure(409, "clarification_pending");
+  if (task["claim"].is_null()) return failure(409, "claim_inactive");
+  if (task.value("generation", 0) != generation ||
+      task["claim"].value("generation", 0) != generation)
+    return failure(409, "stale_generation");
+  if (task["claim"].value("leaseId", "") != lease_id) return failure(409, "claim_lease_mismatch");
+  if (request.contains("workerId") &&
+      (!request["workerId"].is_string() ||
+       request["workerId"].get<std::string>() != task["claim"].value("workerId", "")))
+    return failure(409, "claim_owner_mismatch");
+  const auto now_epoch = epoch_seconds_now();
+  if (task["claim"].value("leaseExpiresAtEpoch", int64_t{0}) <= now_epoch)
+    return failure(409, "claim_expired");
+
+  const auto now = now_iso8601();
+  task["claim"].erase("agentId");
+  task["claim"].erase("workerId");
+  task["claim"].erase("sessionId");
+  task["claim"].erase("leaseId");
+  task["claim"].erase("leaseSeconds");
+  task["claim"].erase("claimedAt");
+  task["claim"].erase("heartbeatAt");
+  task["claim"].erase("leaseExpiresAtEpoch");
+  task["claim"].erase("leaseExpiresAt");
+  task["claim"]["releasedAt"] = now;
+  if (request.contains("reason") && request["reason"].is_string())
+    task["claim"]["releasedReason"] = request["reason"].get<std::string>();
+  task["transitions"].push_back(
+      {{"from", task["state"]}, {"to", task["state"]}, {"reason", "worker_released"}, {"at", now}});
+  task["updatedAt"] = now;
+  return persist_update(store_, id, task);
 }
 
 FactoryResponse FactoryService::handle_github_issue_event(const json& payload) {
@@ -1150,6 +1348,54 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
           return;
         }
         const auto result = service->submit_work_request(request.matches[1], *body);
+        reply(response, result.status, result.body);
+      });
+
+  server.Post(
+      R"(/v1/factory/tasks/([^/]+)/claim)",
+      [service, reply, parse_body](const httplib::Request& request, httplib::Response& response) {
+        if (!service) {
+          reply(response, 503, {{"error", "factory_unavailable"}});
+          return;
+        }
+        const auto body = parse_body(request);
+        if (!body) {
+          reply(response, 400, {{"error", "invalid_json"}});
+          return;
+        }
+        const auto result = service->claim_task(request.matches[1], *body);
+        reply(response, result.status, result.body);
+      });
+
+  server.Post(
+      R"(/v1/factory/tasks/([^/]+)/heartbeat)",
+      [service, reply, parse_body](const httplib::Request& request, httplib::Response& response) {
+        if (!service) {
+          reply(response, 503, {{"error", "factory_unavailable"}});
+          return;
+        }
+        const auto body = parse_body(request);
+        if (!body) {
+          reply(response, 400, {{"error", "invalid_json"}});
+          return;
+        }
+        const auto result = service->heartbeat_task(request.matches[1], *body);
+        reply(response, result.status, result.body);
+      });
+
+  server.Post(
+      R"(/v1/factory/tasks/([^/]+)/release)",
+      [service, reply, parse_body](const httplib::Request& request, httplib::Response& response) {
+        if (!service) {
+          reply(response, 503, {{"error", "factory_unavailable"}});
+          return;
+        }
+        const auto body = parse_body(request);
+        if (!body) {
+          reply(response, 400, {{"error", "invalid_json"}});
+          return;
+        }
+        const auto result = service->release_task(request.matches[1], *body);
         reply(response, result.status, result.body);
       });
 

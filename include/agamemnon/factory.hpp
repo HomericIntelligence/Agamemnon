@@ -49,6 +49,10 @@ class FactoryService {
   FactoryResponse ask_clarification(const std::string& id, const nlohmann::json& request);
   FactoryResponse answer_clarification(const std::string& id, const std::string& question_id,
                                        const nlohmann::json& request);
+  /// Worker lease acquisition, renewal, and release for an admitted generation.
+  FactoryResponse claim_task(const std::string& id, const nlohmann::json& request);
+  FactoryResponse heartbeat_task(const std::string& id, const nlohmann::json& request);
+  FactoryResponse release_task(const std::string& id, const nlohmann::json& request);
 
   /// Applies an issues webhook payload to factory intake. Only an allowlisted
   /// repository assigned to the configured factory identity with an eligible

@@ -10,6 +10,7 @@
 #include "agamemnon/store.hpp"
 
 #include <algorithm>
+#include <chrono>
 #include <cstdlib>
 #include <iomanip>
 #include <memory>
@@ -368,6 +369,251 @@ TEST(FactoryServiceOutbox, VerdictSupersedesPendingAdmissionBeforeNextStage) {
   ASSERT_EQ(env.publisher.durable_calls.size(), 1u);
   EXPECT_EQ(env.publisher.durable_calls[0].subject, "hi.myrmidon.pipeline.plan.task." + id);
   EXPECT_EQ(json::parse(env.publisher.durable_calls[0].payload)["role"], "plan");
+}
+
+TEST(FactoryServiceWorkerLease, ClaimRequiresDispatchedAdmissionAndFencesOwners) {
+  FactoryOutboxEnv env;
+  const auto id = create_id(env);
+  const auto claim_body = [](int generation, const std::string& role, const std::string& suffix) {
+    return json{{"generation", generation},         {"role", role},
+                {"agentId", "agent-" + suffix},     {"workerId", "worker-" + suffix},
+                {"sessionId", "session-" + suffix}, {"leaseSeconds", 60}};
+  };
+
+  const auto inactive = env.service->claim_task(id, claim_body(1, "research", "1"));
+  ASSERT_EQ(inactive.status, 409);
+  EXPECT_EQ(inactive.body["error"], "claim_inactive");
+
+  const auto admitted = env.service->admit(id, json::object());
+  ASSERT_EQ(admitted.status, 200) << admitted.body.dump();
+  const int generation = admitted.body.value("generation", 0);
+  ASSERT_EQ(generation, 2);
+
+  const auto wrong_role = env.service->claim_task(id, claim_body(generation, "plan", "1"));
+  ASSERT_EQ(wrong_role.status, 409);
+  EXPECT_EQ(wrong_role.body["error"], "role_mismatch");
+  const auto stale = env.service->claim_task(id, claim_body(generation - 1, "research", "1"));
+  ASSERT_EQ(stale.status, 409);
+  EXPECT_EQ(stale.body["error"], "stale_generation");
+  const auto bad_lease = env.service->claim_task(id, {{"generation", generation},
+                                                      {"role", "research"},
+                                                      {"agentId", "agent-1"},
+                                                      {"workerId", "worker-1"},
+                                                      {"sessionId", "session-1"},
+                                                      {"leaseSeconds", 0}});
+  ASSERT_EQ(bad_lease.status, 400);
+  EXPECT_EQ(bad_lease.body["error"], "invalid_lease_seconds");
+  const auto missing_identity = env.service->claim_task(
+      id, {{"generation", generation}, {"role", "research"}, {"agentId", "agent-1"}});
+  ASSERT_EQ(missing_identity.status, 400);
+  EXPECT_EQ(missing_identity.body["error"], "missing_claim_identity");
+
+  const auto claimed = env.service->claim_task(id, claim_body(generation, "research", "1"));
+  ASSERT_EQ(claimed.status, 200) << claimed.body.dump();
+  const auto lease_id = claimed.body["claim"].value("leaseId", "");
+  ASSERT_FALSE(lease_id.empty());
+  EXPECT_EQ(claimed.body["claim"]["agentId"], "agent-1");
+  EXPECT_EQ(claimed.body["claim"]["workerId"], "worker-1");
+  EXPECT_EQ(claimed.body["claim"]["sessionId"], "session-1");
+  EXPECT_EQ(claimed.body["claim"]["leaseSeconds"], 60);
+  EXPECT_EQ(claimed.body["claim"]["generation"], generation);
+  EXPECT_EQ(claimed.body["claim"]["role"], "research");
+  EXPECT_TRUE(claimed.body["claim"].contains("leaseExpiresAt"));
+  EXPECT_TRUE(claimed.body["claim"].contains("heartbeatAt"));
+
+  const auto other = env.service->claim_task(id, claim_body(generation, "research", "2"));
+  ASSERT_EQ(other.status, 409);
+  EXPECT_EQ(other.body["error"], "claim_leased");
+  const auto repeated = env.service->claim_task(id, claim_body(generation, "research", "1"));
+  ASSERT_EQ(repeated.status, 200) << repeated.body.dump();
+  EXPECT_EQ(repeated.body["claim"]["leaseId"], lease_id);
+
+  const auto stale_artifact = env.service->record_artifact(id, {{"artifactKind", "research-digest"},
+                                                                {"artifact", "sha256:r"},
+                                                                {"generation", generation},
+                                                                {"leaseId", "lease-wrong"}});
+  ASSERT_EQ(stale_artifact.status, 409);
+  EXPECT_EQ(stale_artifact.body["error"], "claim_lease_mismatch");
+  const auto artifact = env.service->record_artifact(id, {{"artifactKind", "research-digest"},
+                                                          {"artifact", "sha256:r"},
+                                                          {"generation", generation},
+                                                          {"leaseId", lease_id}});
+  ASSERT_EQ(artifact.status, 200) << artifact.body.dump();
+
+  const auto stale_question = env.service->ask_clarification(id, {{"questionId", "Q-lease"},
+                                                                  {"scopeRevision", "rev-lease"},
+                                                                  {"question", "Scope?"},
+                                                                  {"leaseId", "lease-wrong"}});
+  ASSERT_EQ(stale_question.status, 409);
+  EXPECT_EQ(stale_question.body["error"], "claim_lease_mismatch");
+  const auto question = env.service->ask_clarification(id, {{"questionId", "Q-lease"},
+                                                            {"scopeRevision", "rev-lease"},
+                                                            {"question", "Scope?"},
+                                                            {"leaseId", lease_id}});
+  ASSERT_EQ(question.status, 201) << question.body.dump();
+}
+
+TEST(FactoryServiceWorkerLease, ClaimRequiresConfirmedLabelsAndDispatchedAdmission) {
+  FactoryOutboxEnv env;
+  env.gh->fail_label_projection = true;
+  const auto id = create_id(env);
+  const auto admitted = env.service->admit(id, json::object());
+  ASSERT_EQ(admitted.status, 200);
+  const int generation = admitted.body.value("generation", 0);
+  const auto pending = env.service->claim_task(id, {{"generation", generation},
+                                                    {"role", "research"},
+                                                    {"agentId", "agent"},
+                                                    {"workerId", "worker"},
+                                                    {"sessionId", "session"}});
+  ASSERT_EQ(pending.status, 409);
+  EXPECT_EQ(pending.body["error"], "label_projection_pending");
+
+  env.gh->fail_label_projection = true;
+  env.publisher.fail_durable = true;
+  env.gh->fail_label_projection = false;
+  env.service->reconcile_labels();
+  const auto undispatched = env.service->get_task(id);
+  ASSERT_EQ(undispatched.status, 200);
+  EXPECT_EQ(undispatched.body["outbox"][0]["status"], "pending");
+  const auto not_dispatched = env.service->claim_task(id, {{"generation", generation},
+                                                           {"role", "research"},
+                                                           {"agentId", "agent"},
+                                                           {"workerId", "worker"},
+                                                           {"sessionId", "session"}});
+  ASSERT_EQ(not_dispatched.status, 409);
+  EXPECT_EQ(not_dispatched.body["error"], "admission_not_dispatched");
+}
+
+TEST(FactoryServiceWorkerLease, HeartbeatAndExpiryFenceStaleWorkerTakeover) {
+  FactoryOutboxEnv env;
+  const auto id = create_id(env);
+  const auto admitted = env.service->admit(id, json::object());
+  ASSERT_EQ(admitted.status, 200);
+  const int generation = admitted.body.value("generation", 0);
+  const auto claimed = env.service->claim_task(id, {{"generation", generation},
+                                                    {"role", "research"},
+                                                    {"agentId", "agent-1"},
+                                                    {"workerId", "worker-1"},
+                                                    {"sessionId", "session-1"},
+                                                    {"leaseSeconds", 1}});
+  ASSERT_EQ(claimed.status, 200) << claimed.body.dump();
+  const auto lease_id = claimed.body["claim"].value("leaseId", "");
+  ASSERT_FALSE(lease_id.empty());
+
+  const auto missing = env.service->heartbeat_task(id, {{"generation", generation}});
+  ASSERT_EQ(missing.status, 400);
+  EXPECT_EQ(missing.body["error"], "missing_lease_id");
+  const auto wrong_lease = env.service->heartbeat_task(
+      id, {{"generation", generation}, {"leaseId", "lease-wrong"}, {"workerId", "worker-1"}});
+  ASSERT_EQ(wrong_lease.status, 409);
+  EXPECT_EQ(wrong_lease.body["error"], "claim_lease_mismatch");
+  const auto wrong_worker = env.service->heartbeat_task(
+      id, {{"generation", generation}, {"leaseId", lease_id}, {"workerId", "worker-9"}});
+  ASSERT_EQ(wrong_worker.status, 409);
+  EXPECT_EQ(wrong_worker.body["error"], "claim_owner_mismatch");
+  const auto beat = env.service->heartbeat_task(
+      id, {{"generation", generation}, {"leaseId", lease_id}, {"workerId", "worker-1"}});
+  ASSERT_EQ(beat.status, 200) << beat.body.dump();
+  EXPECT_TRUE(beat.body["claim"].contains("heartbeatAt"));
+  EXPECT_TRUE(beat.body["claim"].contains("leaseExpiresAt"));
+
+  std::this_thread::sleep_for(std::chrono::milliseconds(1200));
+  const auto expired_beat = env.service->heartbeat_task(
+      id, {{"generation", generation}, {"leaseId", lease_id}, {"workerId", "worker-1"}});
+  ASSERT_EQ(expired_beat.status, 409);
+  EXPECT_EQ(expired_beat.body["error"], "claim_expired");
+  const auto expired_artifact =
+      env.service->record_artifact(id, {{"artifactKind", "research-digest"},
+                                        {"artifact", "sha256:r"},
+                                        {"generation", generation},
+                                        {"leaseId", lease_id}});
+  ASSERT_EQ(expired_artifact.status, 409);
+  EXPECT_EQ(expired_artifact.body["error"], "claim_expired");
+  const auto expired_question =
+      env.service->ask_clarification(id, {{"questionId", "Q-expired"},
+                                          {"scopeRevision", "rev-expired"},
+                                          {"question", "Scope?"},
+                                          {"leaseId", lease_id}});
+  ASSERT_EQ(expired_question.status, 409);
+  EXPECT_EQ(expired_question.body["error"], "claim_expired");
+  const auto expired_release = env.service->release_task(
+      id, {{"generation", generation}, {"leaseId", lease_id}, {"workerId", "worker-1"}});
+  ASSERT_EQ(expired_release.status, 409);
+  EXPECT_EQ(expired_release.body["error"], "claim_expired");
+
+  const auto reclaimed = env.service->claim_task(id, {{"generation", generation},
+                                                      {"role", "research"},
+                                                      {"agentId", "agent-2"},
+                                                      {"workerId", "worker-2"},
+                                                      {"sessionId", "session-2"},
+                                                      {"leaseSeconds", 60}});
+  ASSERT_EQ(reclaimed.status, 200) << reclaimed.body.dump();
+  const auto new_lease_id = reclaimed.body["claim"].value("leaseId", "");
+  ASSERT_FALSE(new_lease_id.empty());
+  EXPECT_NE(new_lease_id, lease_id);
+  EXPECT_EQ(reclaimed.body["claim"]["generation"], generation);
+
+  const auto old_beat = env.service->heartbeat_task(
+      id, {{"generation", generation}, {"leaseId", lease_id}, {"workerId", "worker-1"}});
+  ASSERT_EQ(old_beat.status, 409);
+  EXPECT_EQ(old_beat.body["error"], "claim_lease_mismatch");
+  const auto old_artifact = env.service->record_artifact(id, {{"artifactKind", "research-digest"},
+                                                              {"artifact", "sha256:old"},
+                                                              {"generation", generation},
+                                                              {"leaseId", lease_id}});
+  ASSERT_EQ(old_artifact.status, 409);
+  EXPECT_EQ(old_artifact.body["error"], "claim_lease_mismatch");
+  const auto new_artifact = env.service->record_artifact(id, {{"artifactKind", "research-digest"},
+                                                              {"artifact", "sha256:new"},
+                                                              {"generation", generation},
+                                                              {"leaseId", new_lease_id}});
+  ASSERT_EQ(new_artifact.status, 200) << new_artifact.body.dump();
+}
+
+TEST(FactoryServiceWorkerLease, ReleaseClearsLeaseForAnotherWorker) {
+  FactoryOutboxEnv env;
+  const auto id = create_id(env);
+  const auto admitted = env.service->admit(id, json::object());
+  ASSERT_EQ(admitted.status, 200);
+  const int generation = admitted.body.value("generation", 0);
+  const auto claimed = env.service->claim_task(id, {{"generation", generation},
+                                                    {"role", "research"},
+                                                    {"agentId", "agent-1"},
+                                                    {"workerId", "worker-1"},
+                                                    {"sessionId", "session-1"},
+                                                    {"leaseSeconds", 60}});
+  ASSERT_EQ(claimed.status, 200) << claimed.body.dump();
+  const auto lease_id = claimed.body["claim"].value("leaseId", "");
+
+  const auto wrong =
+      env.service->release_task(id, {{"generation", generation}, {"leaseId", "lease-wrong"}});
+  ASSERT_EQ(wrong.status, 409);
+  EXPECT_EQ(wrong.body["error"], "claim_lease_mismatch");
+  const auto released = env.service->release_task(id, {{"generation", generation},
+                                                       {"leaseId", lease_id},
+                                                       {"workerId", "worker-1"},
+                                                       {"reason", "handoff"}});
+  ASSERT_EQ(released.status, 200) << released.body.dump();
+  EXPECT_FALSE(released.body["claim"].contains("leaseId"));
+  EXPECT_FALSE(released.body["claim"].contains("workerId"));
+  EXPECT_EQ(released.body["claim"]["releasedAt"].is_string(), true);
+  EXPECT_EQ(released.body["claim"]["releasedReason"], "handoff");
+  EXPECT_EQ(released.body["claim"]["generation"], generation);
+  EXPECT_EQ(released.body["claim"]["role"], "research");
+
+  const auto old_artifact = env.service->record_artifact(id, {{"artifactKind", "research-digest"},
+                                                              {"artifact", "sha256:r"},
+                                                              {"generation", generation},
+                                                              {"leaseId", lease_id}});
+  ASSERT_EQ(old_artifact.status, 200) << old_artifact.body.dump();
+  const auto next = env.service->claim_task(id, {{"generation", generation},
+                                                 {"role", "research"},
+                                                 {"agentId", "agent-2"},
+                                                 {"workerId", "worker-2"},
+                                                 {"sessionId", "session-2"},
+                                                 {"leaseSeconds", 60}});
+  ASSERT_EQ(next.status, 200) << next.body.dump();
+  EXPECT_NE(next.body["claim"]["leaseId"], lease_id);
 }
 
 TEST(FactoryServiceAuth, RequiresGitHubPersistenceAndConfiguredAuthentication) {
@@ -1131,7 +1377,7 @@ class FactoryRoutesTest : public ::testing::Test {
     gh_ = std::make_shared<MockGitHubClient>();
     store_ = std::make_unique<Store>(gh_);
     auth_ = std::make_unique<AuthMiddleware>("route-key");
-    service_ = std::make_shared<FactoryService>(*store_, *auth_);
+    service_ = std::make_shared<FactoryService>(*store_, *auth_, FactoryConfig{}, &publisher_);
     server_ = std::make_unique<httplib::Server>();
     server_->set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
       if (!auth_->validate(req)) {
@@ -1170,6 +1416,7 @@ class FactoryRoutesTest : public ::testing::Test {
   std::shared_ptr<MockGitHubClient> gh_;
   std::unique_ptr<Store> store_;
   std::unique_ptr<AuthMiddleware> auth_;
+  FakeNatsPublisher publisher_;
   std::shared_ptr<FactoryService> service_;
   std::unique_ptr<httplib::Server> server_;
   std::unique_ptr<httplib::Client> client_;
@@ -1255,6 +1502,45 @@ TEST_F(FactoryRoutesTest, ExercisesTaskLifecycleAndRejectsUnauthorizedAndMalform
   ASSERT_EQ(combined->status, 200) << combined->body;
   EXPECT_EQ(json::parse(combined->body)["labels"]["applied"], 1);
   EXPECT_EQ(json::parse(combined->body)["outbox"]["checked"], 1);
+}
+
+TEST_F(FactoryRoutesTest, ClaimsHeartbeatsAndReleasesWorkerLeaseThroughHttp) {
+  const auto created = Post("/v1/factory/tasks", task_request());
+  ASSERT_TRUE(created);
+  ASSERT_EQ(created->status, 201) << created->body;
+  const auto id = json::parse(created->body).value("id", "");
+  const auto admitted = Post("/v1/factory/tasks/" + id + "/admit", json::object());
+  ASSERT_TRUE(admitted);
+  ASSERT_EQ(admitted->status, 200) << admitted->body;
+  const int generation = json::parse(admitted->body).value("generation", 0);
+
+  const auto claim = Post("/v1/factory/tasks/" + id + "/claim", json{{"generation", generation},
+                                                                     {"role", "research"},
+                                                                     {"agentId", "agent-http"},
+                                                                     {"workerId", "worker-http"},
+                                                                     {"sessionId", "session-http"},
+                                                                     {"leaseSeconds", 120}});
+  ASSERT_TRUE(claim);
+  ASSERT_EQ(claim->status, 200) << claim->body;
+  const auto lease_id = json::parse(claim->body)["claim"].value("leaseId", "");
+  ASSERT_FALSE(lease_id.empty());
+
+  const auto heartbeat = Post("/v1/factory/tasks/" + id + "/heartbeat",
+                              json{{"generation", generation}, {"leaseId", lease_id}});
+  ASSERT_TRUE(heartbeat);
+  ASSERT_EQ(heartbeat->status, 200) << heartbeat->body;
+  EXPECT_EQ(json::parse(heartbeat->body)["claim"]["leaseId"], lease_id);
+
+  const auto bad_json = client_->Post("/v1/factory/tasks/" + id + "/heartbeat", auth_headers(), "{",
+                                      "application/json");
+  ASSERT_TRUE(bad_json);
+  EXPECT_EQ(bad_json->status, 400);
+
+  const auto release = Post("/v1/factory/tasks/" + id + "/release",
+                            json{{"generation", generation}, {"leaseId", lease_id}});
+  ASSERT_TRUE(release);
+  ASSERT_EQ(release->status, 200) << release->body;
+  EXPECT_FALSE(json::parse(release->body)["claim"].contains("leaseId"));
 }
 
 TEST(FactoryWebhookRoute, AppliesSignedFactoryIntakeAndRejectsInvalidSignature) {
