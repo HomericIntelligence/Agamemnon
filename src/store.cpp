@@ -1,11 +1,11 @@
 #include "agamemnon/store.hpp"
 
+#include "agamemnon/fleet_database.hpp"
 #include "agamemnon/fleet_issue.hpp"
 #include "agamemnon/fleet_research.hpp"
 #include "agamemnon/metrics.hpp"
 
 #include <algorithm>
-#include <charconv>
 #include <chrono>
 #include <ctime>
 #include <iomanip>
@@ -123,14 +123,7 @@ void validate_import_entity(const json& raw) {
                                         raw["repo"].get<std::string>(), raw["issue"].get<int>());
 }
 
-bool backing_number(const std::string& value) {
-  int number = 0;
-  const auto [end, error] = std::from_chars(value.data(), value.data() + value.size(), number);
-  return error == std::errc{} && end == value.data() + value.size() && number > 0 &&
-         std::to_string(number) == value;
-}
 }  // namespace
-
 // ── Helpers ──────────────────────────────────────────────────────────────────
 
 std::string generate_uuid() {
@@ -356,23 +349,23 @@ void Store::ensure_hmas_tasks_loaded_() {
   if (hmas_tasks_loaded_.load(std::memory_order_acquire)) return;
   std::unique_lock<std::shared_timed_mutex> lk(hmas_mutex_);
   if (hmas_tasks_loaded_.load(std::memory_order_acquire)) return;
-  if (gh_) {
+  if (fleet_database_) {
     std::unordered_map<std::string, HmasTask> tasks;
-    std::unordered_map<std::string, std::string> numbers;
+    std::unordered_map<std::string, std::string> refs;
     std::unordered_map<std::string, std::vector<std::string>> briefs;
-    for (const auto& issue : gh_->list_issues_including_closed("agamemnon-hmas-task")) {
-      auto entity = parse_issue_entity_(issue, true);
-      if (!entity.is_object() || !entity.contains("id") || !issue.contains("number"))
-        throw std::runtime_error("Malformed HMAS backing issue; reconciliation required");
+    for (const auto& row : fleet_database_->load_hmas_tasks()) {
+      const auto& entity = row.document;
+      if (!entity.is_object() || !entity.contains("id"))
+        throw std::runtime_error("Malformed HMAS task packet; reconciliation required");
       validate_import_entity(entity);
       auto task = hmas_task_from_json(entity);
       if (task.id.empty() || !tasks.emplace(task.id, task).second)
         throw std::runtime_error("Duplicate or empty HMAS task identity");
-      numbers[task.id] = std::to_string(issue.at("number").get<int>());
+      refs[task.id] = row.record_ref;
       if (!task.brief_id.empty()) briefs[task.brief_id].push_back(task.id);
     }
     hmas_tasks_ = std::move(tasks);
-    hmas_task_issue_numbers_ = std::move(numbers);
+    hmas_task_record_refs_ = std::move(refs);
     hmas_tasks_by_brief_ = std::move(briefs);
   }
   hmas_tasks_loaded_.store(true, std::memory_order_release);
@@ -388,18 +381,17 @@ void Store::persist_hmas_task_(const HmasTask& task) {
     if (existing == hmas_tasks_.end() || !same_import_identity(existing->second, task))
       throw std::invalid_argument("Imported identity is immutable");
   }
-  if (!gh_) return;
+  if (!fleet_database_) return;
   if (existing == hmas_tasks_.end() || existing->second.repo != task.repo ||
       existing->second.issue != task.issue ||
       (std::string(import_kind(task)).empty() &&
        existing->second.delivery.dump() != task.delivery.dump()))
     guard_work_acquisition_(task, existing != hmas_tasks_.end());
-  auto number = hmas_task_issue_numbers_.find(task.id);
-  if (number == hmas_task_issue_numbers_.end())
-    throw std::runtime_error("HMAS task has no durable backing issue: " + task.id);
+  auto record = hmas_task_record_refs_.find(task.id);
+  if (record == hmas_task_record_refs_.end())
+    throw std::runtime_error("HMAS task has no durable record: " + task.id);
   try {
-    gh_->update_issue_body(number->second,
-                           make_issue_body_("hmas-tasks/" + task.id, hmas_task_to_json(task)));
+    fleet_database_->update_hmas_task(record->second, hmas_task_to_json(task));
   } catch (...) {
     hmas_tasks_loaded_.store(false, std::memory_order_release);
     throw;
@@ -419,21 +411,24 @@ std::optional<std::string> Store::guard_work_acquisition_(const HmasTask& task,
   // phase is owned by the import operation; generic writes cannot adopt it.
   if (gh_->import_read_fence(import_configuration_->state_branch, key, context))
     throw std::runtime_error("work_identity_reserved");
-  for (const auto& issue : gh_->import_list_issues(context)) {
-    context.checkpoint();
-    const auto raw = parse_issue_entity_(issue, true);
-    if (!raw.is_object() || !raw.value("id", json()).is_string() ||
-        !raw.value("repo", json()).is_string() || !raw.value("issue", json()).is_number_integer() ||
-        raw["issue"] < 0 || raw["issue"] > std::numeric_limits<int>::max())
-      throw std::runtime_error("work_identity_reconciliation_required");
-    validate_import_entity(raw);
-    if (raw["issue"] == 0) continue;
-    const auto other =
-        resolve_work_issue(*import_configuration_, *gh_, raw["repo"].get<std::string>(),
-                           raw["issue"].get<int>(), context);
-    if (other.repository_id == work.repository_id && other.issue_id == work.issue_id &&
-        !(existing_identity && raw["id"].get<std::string>() == task.id))
-      throw std::runtime_error("work_issue_already_imported");
+  // Work identities are held by durable packets, not by GitHub issues.
+  if (fleet_database_) {
+    for (const auto& row : fleet_database_->load_hmas_tasks()) {
+      const auto& raw = row.document;
+      if (!raw.is_object() || !raw.value("id", json()).is_string() ||
+          !raw.value("repo", json()).is_string() ||
+          !raw.value("issue", json()).is_number_integer() || raw["issue"] < 0 ||
+          raw["issue"] > std::numeric_limits<int>::max())
+        throw std::runtime_error("work_identity_reconciliation_required");
+      validate_import_entity(raw);
+      if (raw["issue"] == 0) continue;
+      const auto other =
+          resolve_work_issue(*import_configuration_, *gh_, raw["repo"].get<std::string>(),
+                             raw["issue"].get<int>(), context);
+      if (other.repository_id == work.repository_id && other.issue_id == work.issue_id &&
+          !(existing_identity && raw["id"].get<std::string>() == task.id))
+        throw std::runtime_error("work_issue_already_imported");
+    }
   }
   return key;
 }
@@ -964,16 +959,12 @@ void Store::create_hmas_task(const HmasTask& task) {
   if (!task.fleet_claim.is_null())
     throw std::runtime_error("Use the canonical Fleet claim operation");
   guard_work_acquisition_(task);
-  if (gh_) {
-    const std::string title = "hmas-task: " + task.id;
+  if (fleet_database_) {
     try {
-      if (task.delivery.contains("registration")) reserve_epic_creation("hmas-tasks/" + task.id);
-      std::string issue_num = gh_->create_issue(
-          title, make_issue_body_("hmas-tasks/" + task.id, hmas_task_to_json(task)),
-          "agamemnon-hmas-task");
-      if (issue_num.empty())
-        throw std::runtime_error("GitHub did not acknowledge HMAS task creation");
-      hmas_task_issue_numbers_[task.id] = issue_num;
+      const auto ref = fleet_database_->create_hmas_task(task.id, hmas_task_to_json(task));
+      if (ref.empty())
+        throw std::runtime_error("Fleet database did not acknowledge HMAS task creation");
+      hmas_task_record_refs_[task.id] = ref;
     } catch (...) {
       hmas_tasks_loaded_.store(false, std::memory_order_release);
       throw;
@@ -1006,7 +997,7 @@ std::pair<HmasTask, bool> Store::import_issue_task(const HmasTask& proposed,
 std::pair<HmasTask, bool> Store::import_task_(const HmasTask& proposed,
                                               const CanonicalWorkIssue& work,
                                               ImportContext& context) {
-  if (!gh_ || !import_configuration_)
+  if (!gh_ || !import_configuration_ || !fleet_database_)
     throw std::runtime_error("Import requires shared persistence configuration");
   validate_issue_import_configuration(*import_configuration_);
   const std::string kind = import_kind(proposed);
@@ -1026,27 +1017,23 @@ std::pair<HmasTask, bool> Store::import_task_(const HmasTask& proposed,
   context.checkpoint();
   // An import never uses a warm cache as evidence that a durable identity is absent.
   hmas_tasks_loaded_.store(false, std::memory_order_release);
-  const auto issues = gh_->import_list_issues(context);
+  const auto rows = fleet_database_->load_hmas_tasks();
   std::unordered_map<std::string, HmasTask> tasks;
-  std::unordered_map<std::string, std::string> numbers;
+  std::unordered_map<std::string, std::string> refs;
   std::unordered_map<std::string, std::vector<std::string>> briefs;
-  std::unordered_map<std::string, std::string> issue_owners;
+  std::unordered_map<std::string, std::string> record_owners;
   std::size_t matching_owners = 0;
   json canonical_owner = nullptr;
   bool replay_matches = false;
-  for (const auto& issue : issues) {
+  for (const auto& row : rows) {
     context.checkpoint();
     try {
-      const auto entity = parse_issue_entity_(issue, true);
-      if (!entity.is_object() || !entity.contains("id") || !issue.is_object() ||
-          !issue.value("number", json()).is_number_integer() || issue["number"] <= 0 ||
-          issue["number"] > std::numeric_limits<int>::max() ||
-          (issue.value("state", json()) != "open" && issue.value("state", json()) != "closed"))
+      const auto& entity = row.document;
+      if (!entity.is_object() || !entity.contains("id"))
         throw std::invalid_argument("Malformed HMAS backing record");
-      const auto number = std::to_string(issue["number"].get<int>());
+      const auto& ref = row.record_ref;
+      if (ref.empty()) throw std::invalid_argument("Invalid HMAS backing reference");
       validate_import_entity(entity);
-      if (!backing_number(number) || issue["number"] != std::stoi(number))
-        throw std::invalid_argument("Invalid HMAS backing number");
       if (!entity.value("id", json()).is_string() || !entity.value("layer", json()).is_string() ||
           !entity.value("state", json()).is_string() || !entity.value("repo", json()).is_string() ||
           !entity.value("issue", json()).is_number_integer() || entity["issue"] < 0 ||
@@ -1075,9 +1062,9 @@ std::pair<HmasTask, bool> Store::import_task_(const HmasTask& proposed,
       }
       auto task = hmas_task_from_json(entity);
       if (task.id.empty() || !tasks.emplace(task.id, task).second ||
-          !issue_owners.emplace(number, task.id).second)
+          !record_owners.emplace(ref, task.id).second)
         throw std::invalid_argument("Ambiguous HMAS backing identity");
-      numbers[task.id] = number;
+      refs[task.id] = ref;
       if (!task.brief_id.empty()) briefs[task.brief_id].push_back(task.id);
       bool same_work = task.issue == work.number &&
                        lower_work_name(task.repo) == lower_work_name(work.repository);
@@ -1103,14 +1090,13 @@ std::pair<HmasTask, bool> Store::import_task_(const HmasTask& proposed,
             {"issueId", work.issue_id},
             {"issue",
              {{"repository", work.repository}, {"number", work.number}, {"url", work.url}}},
-            {"backingState", issue["state"]}};
+            {"backingState", task_state_to_string(task.state)}};
       }
       if (task.id == proposed.id) {
         for (const auto* field : {"state", "delivery"})
           if (!entity.contains(field))
             throw std::invalid_argument("Incomplete research backing record");
-        replay_matches =
-            issue["state"] == "open" && same_work && same_import_identity(task, proposed, true);
+        replay_matches = same_work && same_import_identity(task, proposed, true);
       }
     } catch (const std::invalid_argument&) {
       throw std::invalid_argument("Import backing record requires reconciliation");
@@ -1152,7 +1138,7 @@ std::pair<HmasTask, bool> Store::import_task_(const HmasTask& proposed,
                      {"provenance", proposed.delivery[kind]},
                      {"phase", "prepared"},
                      {"attemptId", generate_uuid()},
-                     {"backingIssue", nullptr}},
+                     {"backingRef", nullptr}},
                     std::nullopt);
       prepared_here = true;
     }
@@ -1160,7 +1146,7 @@ std::pair<HmasTask, bool> Store::import_task_(const HmasTask& proposed,
     if (!retained.is_object() || retained.size() != 8 ||
         retained.value("schema", json()) != "hi/agamemnon/import-attempt/v1" ||
         retained.value("work", json()).dump() != identity.dump() ||
-        !retained.contains("backingIssue") || !retained.value("attemptId", json()).is_string() ||
+        !retained.contains("backingRef") || !retained.value("attemptId", json()).is_string() ||
         !std::regex_match(
             retained["attemptId"].get<std::string>(),
             std::regex("[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}")))
@@ -1180,23 +1166,22 @@ std::pair<HmasTask, bool> Store::import_task_(const HmasTask& proposed,
     // prepared record can include a lost write acknowledgement; observing it
     // does not authorize a new grant. V1 has no recovery/reset transition.
     if (!prepared_here || retained.value("phase", json()) != "prepared" ||
-        !retained.value("backingIssue", json()).is_null())
+        !retained.value("backingRef", json()).is_null())
       throw std::runtime_error("Import creation requires reconciliation");
     auto creating = retained;
     creating["phase"] = "creating";
     fence = write(creating, fence->sha);
     // Do not retry this mutation. Even an empty or invalid acknowledgement is uncertain.
-    const auto number = gh_->import_create_issue(
-        "hmas-task: " + proposed.id,
-        make_issue_body_("hmas-tasks/" + proposed.id, hmas_task_to_json(original)), context);
-    if (!backing_number(number) || issue_owners.contains(number))
-      throw std::runtime_error("Research creation was not acknowledged");
+    const auto packet_ref =
+        fleet_database_->create_hmas_task(proposed.id, hmas_task_to_json(original));
+    if (packet_ref.empty() || record_owners.contains(packet_ref))
+      throw std::runtime_error("Import creation was not acknowledged");
     tasks.emplace(proposed.id, original);
-    numbers[proposed.id] = number;
+    refs[proposed.id] = packet_ref;
     created = true;
     auto linked = creating;
     linked["phase"] = "linked";
-    linked["backingIssue"] = number;
+    linked["backingRef"] = packet_ref;
     try {
       (void)write(linked, fence->sha);
     } catch (const std::exception&) { /* The acknowledged task remains canonical. */
@@ -1204,7 +1189,7 @@ std::pair<HmasTask, bool> Store::import_task_(const HmasTask& proposed,
   }
   const auto result = tasks.at(proposed.id);
   hmas_tasks_ = std::move(tasks);
-  hmas_task_issue_numbers_ = std::move(numbers);
+  hmas_task_record_refs_ = std::move(refs);
   hmas_tasks_by_brief_ = std::move(briefs);
   hmas_tasks_loaded_.store(true, std::memory_order_release);
   return {result, created};
@@ -1299,14 +1284,11 @@ bool Store::append_hmas_children(const HmasTask& expected, const std::vector<Hma
   persist_hmas_task_(parent);
   found->second = parent;
   for (const auto& child : children) {
-    if (gh_) {
+    if (fleet_database_) {
       try {
-        const auto number =
-            gh_->create_issue("hmas-task: " + child.id,
-                              make_issue_body_("hmas-tasks/" + child.id, hmas_task_to_json(child)),
-                              "agamemnon-hmas-task");
-        if (number.empty()) throw std::runtime_error("GitHub did not acknowledge split child");
-        hmas_task_issue_numbers_[child.id] = number;
+        const auto ref = fleet_database_->create_hmas_task(child.id, hmas_task_to_json(child));
+        if (ref.empty()) throw std::runtime_error("Fleet database did not acknowledge split child");
+        hmas_task_record_refs_[child.id] = ref;
       } catch (...) {
         hmas_tasks_loaded_.store(false, std::memory_order_release);
         throw;
@@ -1319,7 +1301,7 @@ bool Store::append_hmas_children(const HmasTask& expected, const std::vector<Hma
 }
 
 bool Store::reserve_hmas_fleet_claim(const std::string& id, const json& claim) {
-  if (!gh_) throw std::runtime_error("Fleet claims require GitHub persistence");
+  if (!fleet_database_) throw std::runtime_error("Fleet claims require fleet database persistence");
   ensure_hmas_tasks_loaded_();
   std::unique_lock<std::shared_timed_mutex> lk(hmas_mutex_);
   if (!hmas_tasks_loaded_.load(std::memory_order_acquire))
@@ -1352,7 +1334,8 @@ bool Store::reserve_hmas_fleet_claim(const std::string& id, const json& claim) {
 
 bool Store::update_hmas_delivery(const std::string& id, const json& expected,
                                  const json& delivery) {
-  if (!gh_) throw std::runtime_error("Durable delivery requires GitHub persistence");
+  if (!fleet_database_)
+    throw std::runtime_error("Durable delivery requires fleet database persistence");
   ensure_hmas_tasks_loaded_();
   std::unique_lock<std::shared_timed_mutex> lk(hmas_mutex_);
   auto it = hmas_tasks_.find(id);
@@ -1366,7 +1349,8 @@ bool Store::update_hmas_delivery(const std::string& id, const json& expected,
 
 bool Store::publish_hmas_parent_wakeup(const HmasTask& child, const HmasTask& parent,
                                        const std::function<void()>& publish) {
-  if (!gh_) throw std::runtime_error("Parent wakeup requires GitHub persistence");
+  if (!fleet_database_)
+    throw std::runtime_error("Parent wakeup requires fleet database persistence");
   ensure_hmas_tasks_loaded_();
   std::shared_lock<std::shared_timed_mutex> lk(hmas_mutex_);
   if (!hmas_tasks_loaded_.load(std::memory_order_acquire))

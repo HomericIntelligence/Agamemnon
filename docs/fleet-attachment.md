@@ -2,7 +2,10 @@
 
 `python -m agamemnon.fleetd` connects one already-provisioned Keystone binding to
 an existing Hephaestus worker. It does not create workers, claims, provider logins,
-issues, or follow-up tasks. Agamemnon remains the orchestration authority.
+issues, or follow-up tasks. Agamemnon remains the orchestration authority: the
+durable record for every control plane resource is the fleet database, while the
+`homeric-myrmidon` stream remains the durable notification and acknowledgement
+spine this bridge publishes and consumes.
 
 The package exposes the installed `agamemnon-fleetd` entry point. From this
 checkout, `just fleet-attachment-run --help` invokes the same implementation
@@ -82,6 +85,41 @@ The private file has this shape:
 `promptRef` uses `kind: "prompt"` with the same fields. The body must match the
 delivered command ID, runtime worker, generation, and target session exactly.
 Unknown fields, duplicate JSON keys, empty text, and bodies above 128 KiB fail.
+
+For `run-stage`, the command carries `promptRef` and `promptSha256`. The private
+spool object uses `schema: "hi/fleet/private-input/v1"`, `kind: "stage"`, and
+the admitted stage name:
+
+```json
+{
+  "schema": "hi/fleet/private-input/v1",
+  "commandId": "stage-1",
+  "workerId": "worker-1",
+  "generation": 1,
+  "kind": "stage",
+  "stage": "planning",
+  "text": "Private stage prompt"
+}
+```
+
+The body fields must match the delivered command ID, runtime worker, generation,
+and stage. Its UTF-8 `text` SHA-256 must match the command `promptSha256`.
+Resolve it before the worker request, so an unsafe or changed spool object
+sends nothing. The bridge sends the nested `run-stage` message with the stage
+command, the resolved `prompt`, and the admitted `reservationPaths`,
+`pullRequest`, `testsCommand`, and `targetId` from the durable command state over
+the worker's existing Unix socket. It never logs or journals the prompt body.
+
+The worker returns one `hi/fleet/stage-result/v1` document. The bridge binds it
+to the command, verifies its canonical SHA-256 digest, and retains a
+`hi/fleet/v1` `kind: "stage-result"` confirmation fact in the journal. It
+publishes a compact `hi/fleet/stage-receipt/v1` event to
+`hi.fleet.events.{workerId}`, confirms the full result fact through
+`POST /v1/fleet/events`, and acknowledges the Keystone delivery only after the
+controller confirms it. A replay uses the journaled result and does not call the
+worker again or require the prompt object to remain present. An unsafe spool
+reference or missing worker receipt leaves the delivery uncertain and
+unacknowledged; the bridge never resends it.
 
 For `respond`, the durable payload contains `responseRef` and a string `requestId`.
 The private body uses `kind: "response"` and replaces `text` with `requestId` and
@@ -173,11 +211,13 @@ supplies that exact value, and preserves `waitingReason:
 allow Agamemnon to apply its release gate; the bridge never infers cleanup from
 an idle activity or a completed command acknowledgment.
 
-The configured command deadline is at most 300 seconds and defaults to 60.
-Worker waits renew delivery progress every five seconds by default. Provision
-the consumer's acknowledgment wait above the renewal interval, and leave enough
-headroom for controller validation and attachment latency. A timeout preserves
-uncertainty; it does not prove that a provider turn stopped.
+The configured command deadline is at most 86460 seconds and defaults to 60.
+The maximum covers one maximum `stage` budget (`deadlineSeconds` up to 86400)
+plus the 60-second nested worker exchange margin. Worker waits renew delivery
+progress every five seconds by default. Provision the consumer's acknowledgment
+wait above the renewal interval, and leave enough headroom for controller
+validation and attachment latency. A timeout preserves uncertainty; it does not
+prove that a provider turn stopped.
 
 Durable authority HTTP calls use one monotonic operation deadline through name
 resolution, each TCP connection attempt, TLS handshake, request writes, response
@@ -198,9 +238,11 @@ fixtures do not qualify remote transport or production scheduling.
 
 Run the bridge where its private spool and worker socket are accessible. Remote
 SSH/Slurm staging, credential provisioning, and compute-node reachability remain
-deployment responsibilities. The bridge does not submit a Slurm job or open a
-worker listener. Its gateway argv comes from the trusted operator, never from a
-work item.
+deployment responsibilities. The bridge delivery loop does not submit a Slurm
+job or open a worker listener. Its gateway argv comes from the trusted operator,
+never from a work item. The companion `agamemnon.fleetd.slurm` helper constructs
+an operator-configured sbatch submission and an explicit SSH+srun gateway
+attachment for an existing allocation.
 
 ```sh
 python -m agamemnon.fleetd \
@@ -318,6 +360,124 @@ sequence can produce a visible gap; a lost final tail may have no later sequence
 to expose it. `historyComplete` therefore always remains false. Shutdown can
 leave a truncated final JSON line, which the reader must mark uncertain rather
 than combine with a future attachment's output.
+
+## Slurm/Pyxis launch and gateway attachment
+
+`agamemnon.fleetd.slurm` is an operator tool for one fixed allocation. It does
+not discover pools, choose tasks, resolve credentials, or imply admission. Put
+the closed `hi/fleet/slurm-allocation/v1` descriptor in an owner-only regular
+file (mode `0600` or `0400`, no symlinks, at most 64 KiB):
+
+```json
+{
+  "schema": "hi/fleet/slurm-allocation/v1",
+  "sshHost": "m1-1",
+  "partition": "main",
+  "jobName": "fleet-m1-agents-01",
+  "workerId": "m1-agents-01",
+  "poolId": "m1-agents",
+  "generation": 1,
+  "platform": "linux/amd64",
+  "transport": "ssh-attach",
+  "containerPlugin": "pyxis",
+  "cpus": 72,
+  "memoryMib": 294912,
+  "wallMinutes": 480,
+  "gatewayCpus": 1,
+  "gatewayMemoryMib": 1024,
+  "containerImage": "ghcr.io/homericintelligence/fleet-worker@sha256:0000000000000000000000000000000000000000000000000000000000000000",
+  "containerMounts": ["/shared/fleet:/fleet:ro", "/shared/work:/fleet/work:rw"],
+  "containerWorkdir": "/fleet/workspaces/agent-1",
+  "workerArgv": ["/opt/fleet/bin/hephaestus-fleet-worker", "serve"],
+  "gatewayArgv": ["keystone-fleet-gateway", "--worker-id", "m1-agents-01"],
+  "environmentFile": "/fleet/private/worker.env",
+  "logPath": "/shared/fleet/logs/m1-agents-01-%j.log",
+  "account": "llm360",
+  "qos": "cpuonly",
+  "clearSlurmConf": true,
+  "connectTimeout": 15
+}
+```
+
+The image placeholder is illustrative; use an actual build-observed digest.
+A registry reference must include `@sha256:`. For temporary local Pyxis
+staging, `containerImage` may instead be an absolute `.sqsh` path on the
+cluster and must then include the separate 64-hex `containerImageSha256` file
+digest. Supplying that digest for a registry reference is rejected. Mutable
+tags, non-`linux/amd64` platforms, non-Pyxis backends, nonzero GPU requests,
+overlapping gateway budgets, duplicate container destinations, and inline
+secret values in argv are rejected. `environmentFile` is an optional private
+path on the compute host sourced by the batch script; keep credential values
+out of the descriptor, argv, logs, and evidence. Optional `qos` adds
+`--qos=<value>` to `sbatch` for clusters that require an explicit QoS. Optional
+`clearSlurmConf` (boolean, default false) adds `unset SLURM_CONF` before `srun`
+in the batch body for clusters whose cached Slurm configuration omits the Pyxis
+plugstack. Optional `nodeList` (up to 64 exact node names) adds `--nodelist=` to
+`sbatch` when a heterogeneous partition contains nodes without the required
+Pyxis plugin. Before starting the step, the batch body checks the selected node's
+`srun --help` for `--container-image` and exits nonzero when Pyxis is unavailable,
+so a Pyxis-less node cannot silently execute the worker command on the host. The
+worker command runs under `unshare --pid --fork --mount-proc` inside the container
+so the nested containment supervisor observes a bounded private PID namespace.
+The batch script is sent to remote `sbatch` on standard input with
+`--export=NONE`; its body uses `exec srun --container-image=<image>` and never
+passes `--overlap`.
+
+1. Submit the allocation and retain the returned numeric job ID:
+
+   ```sh
+   PYTHONPATH=agamemnon/src python -m agamemnon.fleetd.slurm \
+     --spec /private/fleet/m1-agents-01.json submit
+   ```
+
+2. Inspect the scheduler state and wait for the allocation to reach `RUNNING`.
+   Worker/socket readiness is a separate check; controller registration must
+   retain the non-empty job ID returned by the scheduler:
+
+   ```sh
+   PYTHONPATH=agamemnon/src python -m agamemnon.fleetd.slurm \
+     --spec /private/fleet/m1-agents-01.json inspect --job-id 12345
+   ```
+
+3. Attach the existing bridge through a resource-accounted gateway step. Pass
+   `--slurm-spec` and `--slurm-job-id` instead of a local `-- gateway argv`:
+
+   ```sh
+   python -m agamemnon.fleetd \
+     --worker-id m1-agents-01 --generation 1 \
+     --spool-dir /private/fleet/spool \
+     --journal-dir /private/fleet/attachment \
+     --worker-state-dir /private/fleet/worker \
+     --agamemnon-url https://agamemnon.example \
+     --slurm-spec /private/fleet/m1-agents-01.json \
+     --slurm-job-id 12345
+   ```
+
+   The attachment argv is `ssh -T ... <host> srun --jobid=12345 ...` with
+   explicit `--cpus-per-task` and `--mem` from `gatewayCpus`/`gatewayMemoryMib`,
+   the same pinned Pyxis image and mounts, and `--quiet` so the gateway JSONL
+   stream is the stdio protocol. It does not use `--overlap`. Reject a
+   conflicting explicit gateway argv or a missing/extra job ID.
+
+4. Cancel only the named allocation, then inspect until a terminal state is
+   reported:
+
+   ```sh
+   PYTHONPATH=agamemnon/src python -m agamemnon.fleetd.slurm \
+     --spec /private/fleet/m1-agents-01.json cancel --job-id 12345
+   ```
+
+   Cancellation is a request. Retain worker journals, receipts, and any
+   uncertain execution facts for reconciliation; this helper does not perform
+   Slurm requeue recovery, generation replacement, or allocation lifecycle
+   reconciliation.
+
+Unit tests cover closed descriptor validation, owner-only file handling, shell
+quoting, fixed error codes, sbatch script rendering, job parsing, cancellation,
+and SSH+srun argument construction. They do not establish login-node or
+compute-node reachability, Pyxis/Enroot enforcement, cgroup limits, credentials,
+NATS connectivity, or a live worker canary on M1/M2. Those remain separate
+deployment qualification gates.
 
 ## Verification and limits
 

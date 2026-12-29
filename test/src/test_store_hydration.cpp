@@ -1,3 +1,4 @@
+#include "agamemnon/fake_fleet_database.hpp"
 #include "agamemnon/github_client.hpp"
 #include "agamemnon/store.hpp"
 
@@ -297,19 +298,7 @@ TEST(WriteThroughTest, CreateTaskPublishesToGitHub) {
   EXPECT_EQ(creates, 1);
 }
 
-// ── HMAS Task and TaskBrief Hydration Tests ────────────────────────────────────
-
-static json make_hmas_task_issue(int number, const HmasTask& task) {
-  std::string body = "## AgamemnonEntity: hmas-tasks/" + task.id + "\n\n```json\n" +
-                     hmas_task_to_json(task).dump(2) + "\n```\n";
-  return {{"number", number}, {"body", body}};
-}
-
-static json make_brief_issue(int number, const TaskBrief& brief) {
-  std::string body = "## AgamemnonEntity: briefs/" + brief.id + "\n\n```json\n" +
-                     task_brief_to_json(brief).dump(2) + "\n```\n";
-  return {{"number", number}, {"body", body}};
-}
+// ── HMAS Task and TaskBrief Hydration Tests ────────────────────────────────
 
 static HmasTask sample_hmas_task(const std::string& id, const std::string& brief_id) {
   HmasTask t;
@@ -328,6 +317,12 @@ static HmasTask sample_hmas_task(const std::string& id, const std::string& brief
   return t;
 }
 
+static json make_brief_issue(int number, const TaskBrief& brief) {
+  std::string body = "## AgamemnonEntity: briefs/" + brief.id + "\n\n```json\n" +
+                     task_brief_to_json(brief).dump(2) + "\n```\n";
+  return {{"number", number}, {"body", body}};
+}
+
 static TaskBrief sample_brief(const std::string& id) {
   TaskBrief b;
   b.id = id;
@@ -338,15 +333,16 @@ static TaskBrief sample_brief(const std::string& id) {
   return b;
 }
 
-TEST(HydrationTest, LoadsHmasTasksFromGitHub) {
-  auto mock = std::make_shared<MockGitHubClient>();
+TEST(HydrationTest, LoadsHmasTasksFromFleetDatabase) {
+  auto db = std::make_shared<FakeFleetDatabase>();
   HmasTask t1 = sample_hmas_task("task-1", "brief-1");
   HmasTask t2 = sample_hmas_task("task-2", "brief-1");
   t2.layer = HmasLayer::L1_ComponentLead;
-  mock->seed_issues["agamemnon-hmas-task"] = {make_hmas_task_issue(50, t1),
-                                              make_hmas_task_issue(51, t2)};
+  (void)db->seed_hmas(t1.id, hmas_task_to_json(t1));
+  (void)db->seed_hmas(t2.id, hmas_task_to_json(t2));
 
-  Store store(mock);
+  Store store;
+  store.set_fleet_database(db);
   auto tasks = store.list_hmas_tasks_by_brief("brief-1");
 
   EXPECT_EQ(tasks.size(), 2u);
@@ -369,16 +365,74 @@ TEST(HydrationTest, LoadsBriefsFromGitHub) {
   EXPECT_EQ(brief_opt->title, "test-brief");
 }
 
-TEST(HydrationTest, HmasTaskHydrationStoresGitHubIssueNumber) {
-  auto mock = std::make_shared<MockGitHubClient>();
-  HmasTask t = sample_hmas_task("task-hn", "brief-1");
-  mock->seed_issues["agamemnon-hmas-task"] = {make_hmas_task_issue(70, t)};
+TEST(HydrationTest, HmasTaskPacketRoundTripsThroughTheDatabase) {
+  auto db = std::make_shared<FakeFleetDatabase>();
+  Store store;
+  store.set_fleet_database(db);
 
-  Store store(mock);
-  auto task = store.get_hmas_task("task-hn");
+  HmasTask task = sample_hmas_task("task-rt", "brief-1");
+  store.create_hmas_task(task);
+  ASSERT_TRUE(db->hmas_refs.contains("task-rt"));
+  // Round trip: the durable packet document is byte-identical.
+  const auto& packet = db->hmas_records.at(db->hmas_refs.at("task-rt"));
+  EXPECT_EQ(packet, hmas_task_to_json(task));
 
-  ASSERT_TRUE(task.has_value());
-  EXPECT_EQ(task->id, "task-hn");
+  auto state = task.state;
+  state = TaskState::InProgress;
+  task.state = state;
+  EXPECT_TRUE(store.update_hmas_task_state("task-rt", TaskState::InProgress));
+  const auto& persisted = db->hmas_records.at(db->hmas_refs.at("task-rt"));
+  EXPECT_EQ(persisted.at("state"), "InProgress");
+
+  auto fetched = store.get_hmas_task("task-rt");
+  ASSERT_TRUE(fetched.has_value());
+  EXPECT_EQ(fetched->state, TaskState::InProgress);
+}
+
+TEST(HydrationTest, HmasTaskPacketHydratesOnBootAndSurvivesRestart) {
+  auto db = std::make_shared<FakeFleetDatabase>();
+  HmasTask seeded = sample_hmas_task("task-boot", "brief-1");
+  seeded.state = TaskState::InProgress;
+  (void)db->seed_hmas(seeded.id, hmas_task_to_json(seeded));
+
+  // A fresh Store hydrates the packet on boot ("restart").
+  Store store;
+  store.set_fleet_database(db);
+  auto hydrated = store.get_hmas_task("task-boot");
+  ASSERT_TRUE(hydrated.has_value());
+  EXPECT_EQ(hmas_task_to_json(*hydrated), hmas_task_to_json(seeded));
+
+  // An acknowledged state write persists across another restart.
+  EXPECT_TRUE(store.update_hmas_task_state("task-boot", TaskState::Completed));
+  Store restarted;
+  restarted.set_fleet_database(db);
+  const auto after = restarted.get_hmas_task("task-boot");
+  ASSERT_TRUE(after.has_value());
+  EXPECT_EQ(after->state, TaskState::Completed);
+}
+
+TEST(HydrationTest, HmasTaskCleanStartHasNoPackets) {
+  auto db = std::make_shared<FakeFleetDatabase>();
+  Store store;
+  store.set_fleet_database(db);
+
+  EXPECT_FALSE(store.get_hmas_task("absent").has_value());
+  EXPECT_TRUE(store.list_hmas_tasks_by_brief("brief-1").empty());
+  EXPECT_EQ(db->hmas_records.size(), 0u);
+}
+
+TEST(HydrationTest, HmasTaskPacketRejectsDuplicateIdentity) {
+  auto db = std::make_shared<FakeFleetDatabase>();
+  Store store;
+  store.set_fleet_database(db);
+
+  HmasTask task = sample_hmas_task("task-dup", "brief-1");
+  store.create_hmas_task(task);
+  // The store refuses a duplicate before touching the database...
+  EXPECT_THROW(store.create_hmas_task(task), std::runtime_error);
+  EXPECT_EQ(db->hmas_create_attempts, 1);
+  // ...and the database itself enforces the unique packet identity.
+  EXPECT_THROW(db->create_hmas_task("task-dup", hmas_task_to_json(task)), std::runtime_error);
 }
 
 TEST(HydrationTest, TaskBriefHydrationStoresGitHubIssueNumber) {

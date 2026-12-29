@@ -26,7 +26,7 @@ MUST set this variable.
 |--------|------|---------|----------|
 | GET | `/health` | Root health check | `{"status":"ok","service":"Agamemnon"}` |
 | GET | `/v1/health` | Versioned health check | `{"status":"ok"}` |
-| GET | `/v1/version` | Service version | `{"version":"0.1.0","name":"Agamemnon"}` |
+| GET | `/v1/version` | Service version | `{"version":"0.2.0","name":"Agamemnon"}` |
 | GET | `/metrics` | Prometheus metrics — see [`docs/metrics.md`](../metrics.md) | `text/plain` exposition format |
 
 ---

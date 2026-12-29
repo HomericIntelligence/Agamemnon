@@ -1,4 +1,5 @@
 #include "agamemnon/auth.hpp"
+#include "agamemnon/env_parse.hpp"
 #include "agamemnon/factory.hpp"
 #include "agamemnon/fleet.hpp"
 #include "agamemnon/fleet_build_config.hpp"
@@ -8,9 +9,11 @@
 #include "agamemnon/nats_client.hpp"
 #include "agamemnon/orchestrator.hpp"
 #include "agamemnon/peer_discovery.hpp"
+#include "agamemnon/pg_fleet_database.hpp"
 #include "agamemnon/port_parse.hpp"
 #include "agamemnon/projects.hpp"
 #include "agamemnon/rate_limiter.hpp"
+#include "agamemnon/route_limits.hpp"
 #include "agamemnon/routes.hpp"
 #include "agamemnon/store.hpp"
 #include "agamemnon/version.hpp"
@@ -93,9 +96,9 @@ int main() {
   agamemnon::BuildConfiguration build_config;
   nlohmann::json build_artifacts;
   try {
-    build_config = agamemnon::load_build_configuration(
-        optional_env("AGAMEMNON_FLEET_BUILD_CONFIG"), gh_token && *gh_token,
-        api_key_env && *api_key_env, optional_env("AGAMEMNON_FLEET_BUILD_STATE_BRANCH"));
+    build_config =
+        agamemnon::load_build_configuration(optional_env("AGAMEMNON_FLEET_BUILD_CONFIG"),
+                                            gh_token && *gh_token, api_key_env && *api_key_env);
     build_artifacts = agamemnon::load_build_artifact_configuration(
         optional_env("AGAMEMNON_FLEET_BUILD_ARTIFACTS"), gh_token && *gh_token,
         api_key_env && *api_key_env);
@@ -104,11 +107,23 @@ int main() {
     return 1;
   }
 
-  // ── Rate limiter ──────────────────────────────────────────────────────────
-  const char* rps_env = std::getenv("RATE_LIMIT_RPS");
-  const char* burst_env = std::getenv("RATE_LIMIT_BURST");
-  double rate_limit_rps = rps_env ? std::stod(rps_env) : 60.0;
-  double rate_limit_burst = burst_env ? std::stod(burst_env) : 120.0;
+  // ── Rate limiter (#359) ───────────────────────────────────────────────────
+  // AGAMEMNON_-prefixed names; legacy RATE_LIMIT_* honoured with a warning.
+  auto read_rate_env = [](const char* name, const char* legacy, double fallback) {
+    if (auto v = agamemnon::parse_env_double(std::getenv(name))) return *v;
+    if (auto v = agamemnon::parse_env_double(std::getenv(legacy))) {
+      std::cerr << "[agamemnon] WARNING: " << legacy << " is deprecated; use " << name << "\n";
+      return *v;
+    }
+    if (std::getenv(name) != nullptr || std::getenv(legacy) != nullptr) {
+      std::cerr << "[agamemnon] WARNING: invalid " << name << " value; using default " << fallback
+                << "\n";
+    }
+    return fallback;
+  };
+  const double rate_limit_rps = read_rate_env("AGAMEMNON_RATE_LIMIT_RPS", "RATE_LIMIT_RPS", 100.0);
+  const double rate_limit_burst =
+      read_rate_env("AGAMEMNON_RATE_LIMIT_BURST", "RATE_LIMIT_BURST", 2.0 * rate_limit_rps);
   agamemnon::RateLimiter rate_limiter(rate_limit_rps, rate_limit_burst);
   std::cout << "[agamemnon] rate limiting: " << rate_limit_rps << " req/s, burst "
             << rate_limit_burst << "\n";
@@ -135,7 +150,6 @@ int main() {
   const int server_threads = env_int("SERVER_THREAD_COUNT", 8);
   const int read_timeout = env_int("SERVER_READ_TIMEOUT_SEC", 10);
   const int write_timeout = env_int("SERVER_WRITE_TIMEOUT_SEC", 10);
-  const int request_limit_mb = env_int("SERVER_REQUEST_SIZE_LIMIT_MB", 4);
 
   // ── Metrics registry ─────────────────────────────────────────────────────
   agamemnon::MetricsRegistry metrics;
@@ -227,6 +241,26 @@ int main() {
   // ── HMAS Orchestrator ────────────────────────────────────────────────────
   agamemnon::Orchestrator orchestrator(store, nats);
   const char* resolution_key = std::getenv("AGAMEMNON_FLEET_RESOLUTION_KEY");
+  // ── Fleet database ────────────────────────────────────────────────────────
+  // Fleet control records persist in PostgreSQL (Refs #530). The durable
+  // record is the database; the NATS homeric-myrmidon stream remains only the
+  // durable notification and acknowledgement spine. Without
+  // AGAMEMNON_DATABASE_URL the Fleet routes report unavailability (503) just
+  // as they did when GitHub persistence was absent.
+  std::shared_ptr<agamemnon::FleetDatabase> fleet_database;
+  if (const char* database_url = std::getenv("AGAMEMNON_DATABASE_URL");
+      database_url && *database_url) {
+    try {
+      fleet_database = std::make_shared<agamemnon::PgFleetDatabase>(database_url);
+    } catch (const std::exception& error) {
+      std::cerr << "[agamemnon] FATAL: fleet database is unavailable: " << error.what() << "\n";
+      return 1;
+    }
+  }
+  // HMAS task packets are execution state: their durable record is this
+  // database and no GitHub issue is created to carry one.
+  store.set_fleet_database(fleet_database);
+
   // Explicit configuration enables only a derived ProjectV2 view. Failure here
   // is exposed through Fleet health and never substitutes for durable task state.
   nlohmann::json project_config = nullptr;
@@ -240,7 +274,8 @@ int main() {
       project_config = nlohmann::json::object();
     }
   }
-  auto projects = std::make_shared<agamemnon::ProjectProjection>(gh_client, project_config);
+  auto projects =
+      std::make_shared<agamemnon::ProjectProjection>(gh_client, project_config, fleet_database);
   std::jthread project_reconciler;
   if (projects->health()["state"] == "pending") {
     project_reconciler = std::jthread([projects](std::stop_token stop) {
@@ -253,7 +288,7 @@ int main() {
   }
   auto fleet = std::make_shared<agamemnon::FleetService>(
       store, nats, &orchestrator, resolution_key ? resolution_key : "", projects,
-      build_config.catalog, build_config.authorities, build_artifacts, build_config.state_branch);
+      build_config.catalog, build_config.authorities, build_artifacts, fleet_database);
   // GitHub-backed Fleet must not silently use Core epic delivery. Explicit
   // durable mode without GitHub is rejected before attaching a consumer.
   const char* durable_env = std::getenv("AGAMEMNON_DURABLE_EPICS");
@@ -340,10 +375,20 @@ int main() {
   server->new_task_queue = [server_threads]() { return new httplib::ThreadPool(server_threads); };
   server->set_read_timeout(read_timeout);
   server->set_write_timeout(write_timeout);
-  server->set_payload_max_length(static_cast<size_t>(request_limit_mb) * 1024UL * 1024UL);
+
+  // ── Input length limits (#275) ─────────────────────────────────────────────
+  // Built from AGAMEMNON_* env vars (with SERVER_REQUEST_SIZE_LIMIT_MB
+  // back-compat for the body cap). Applied inside register_routes — both the
+  // transport-layer payload cap and the per-field length checks read it, so
+  // there is a single source of truth.
+  const agamemnon::RouteLimits limits = agamemnon::RouteLimits::from_env();
+  std::cout << "[agamemnon] input limits: name=" << limits.max_name_len
+            << " label=" << limits.max_label_len << " description=" << limits.max_description_len
+            << " subject=" << limits.max_subject_len << " program=" << limits.max_program_len
+            << " body_bytes=" << limits.max_body_bytes << "\n";
 
   agamemnon::register_routes(*server, store, nats, rate_limiter, auth, metrics, orchestrator, fleet,
-                             research, issue, factory);
+                             research, issue, factory, limits);
 
   // ── Signal handling ───────────────────────────────────────────────────────
   // Heap-allocated so the signal trampoline's g_shutdown_flag pointer never
