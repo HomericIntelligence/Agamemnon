@@ -288,7 +288,7 @@ void register_routes(httplib::Server& server, Store& store, NatsPublisher& nats,
   register_fleet_routes(server, std::move(fleet));
   register_fleet_research_routes(server, std::move(research));
   register_fleet_issue_routes(server, std::move(issue));
-  register_factory_routes(server, std::move(factory));
+  register_factory_routes(server, factory);
 
   // ── Health / version ────────────────────────────────────────────────────
   server.Get("/health", [](const httplib::Request&, httplib::Response& res) {
@@ -880,8 +880,8 @@ void register_routes(httplib::Server& server, Store& store, NatsPublisher& nats,
   if (!secret_env || std::string(secret_env).empty()) {
     std::cerr << "[agamemnon] warning: GITHUB_WEBHOOK_SECRET not set; webhook disabled\n";
   }
-  server.Post("/v1/github/webhook", [secret_env, sp, mp](const httplib::Request& req,
-                                                         httplib::Response& res) {
+  server.Post("/v1/github/webhook", [secret_env, sp, mp, factory](const httplib::Request& req,
+                                                                  httplib::Response& res) {
     if (!secret_env || std::string(secret_env).empty()) {
       reply_json(res, 503, {{"error", "webhook not configured"}});
       return;
@@ -903,14 +903,27 @@ void register_routes(httplib::Server& server, Store& store, NatsPublisher& nats,
     }
     json payload;
     if (!parse_body(req, res, payload)) return;
+    json response = json::object();
+    if (factory) {
+      const auto factory_result = factory->handle_github_issue_event(payload);
+      if (factory_result.status >= 500) {
+        reply_json(res, factory_result.status, factory_result.body);
+        return;
+      }
+      response["factory"] = factory_result.body;
+      response["factoryStatus"] = factory_result.status;
+    }
     auto normalized = normalize_issues_event(payload);
-    if (!normalized) {
+    if (normalized) {
+      bool changed = sp->apply_github_event(normalized->entity_label, normalized->action,
+                                            normalized->issue_shape, normalized->updated_at);
+      response["applied"] = changed;
+      response["action"] = normalized->action;
+    } else if (!factory) {
       reply_json(res, 200, {{"ignored", "no-op action or label"}});
       return;
     }
-    bool changed = sp->apply_github_event(normalized->entity_label, normalized->action,
-                                          normalized->issue_shape, normalized->updated_at);
-    reply_json(res, 200, {{"applied", changed}, {"action", normalized->action}});
+    reply_json(res, 200, response);
   });
 
   std::cout << "[agamemnon] routes registered\n";

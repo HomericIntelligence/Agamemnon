@@ -4,6 +4,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "nlohmann/json.hpp"
 
@@ -16,6 +17,12 @@ namespace agamemnon {
 class Store;
 class AuthMiddleware;
 
+/// Intake gate for GitHub-triggered factory work (Odysseus ADR-027).
+struct FactoryConfig {
+  std::string factory_assignee;
+  std::vector<std::string> allowed_repositories;
+};
+
 struct FactoryResponse {
   int status;
   nlohmann::json body;
@@ -26,7 +33,7 @@ struct FactoryResponse {
 class FactoryService {
  public:
   /// Requires GitHub persistence and an active auth middleware.
-  FactoryService(Store& store, const AuthMiddleware& auth);
+  FactoryService(Store& store, const AuthMiddleware& auth, FactoryConfig config = {});
 
   FactoryResponse create_task(const nlohmann::json& request);
   FactoryResponse get_task(const std::string& id);
@@ -39,8 +46,19 @@ class FactoryService {
   FactoryResponse answer_clarification(const std::string& id, const std::string& question_id,
                                        const nlohmann::json& request);
 
+  /// Applies an issues webhook payload to factory intake. Only an allowlisted
+  /// repository assigned to the configured factory identity with an eligible
+  /// state label admits work; duplicate events are idempotent.
+  FactoryResponse handle_github_issue_event(const nlohmann::json& payload);
+  /// Retries pending GitHub label projections from durable task state.
+  FactoryResponse reconcile_labels();
+
  private:
+  FactoryResponse finalize_label_projection_(const std::string& id, nlohmann::json& task,
+                                             FactoryResponse response);
+
   Store& store_;
+  FactoryConfig config_;
   std::mutex mutex_;
 };
 

@@ -1,10 +1,22 @@
 #include "agamemnon/auth.hpp"
 #include "agamemnon/factory.hpp"
+#include "agamemnon/fake_nats_publisher.hpp"
 #include "agamemnon/github_client.hpp"
+#include "agamemnon/github_webhook.hpp"
+#include "agamemnon/metrics.hpp"
+#include "agamemnon/orchestrator.hpp"
+#include "agamemnon/rate_limiter.hpp"
+#include "agamemnon/routes.hpp"
 #include "agamemnon/store.hpp"
 
 #include <algorithm>
+#include <cstdlib>
+#include <iomanip>
 #include <memory>
+#include <openssl/evp.h>
+#include <openssl/hmac.h>
+#include <optional>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <thread>
@@ -94,6 +106,33 @@ json drive_to_pr_head(FactoryEnv& env, const json& request = task_request()) {
   EXPECT_EQ(artifact.status, 200) << artifact.body.dump();
 
   return {{"id", id}, {"generation", 4}, {"head", "abc123def456"}};
+}
+
+json issue_payload(const std::vector<std::string>& labels,
+                   const std::vector<std::string>& assignees, const std::string& action = "opened",
+                   int issue = 27) {
+  json label_objects = json::array();
+  for (const auto& label : labels) label_objects.push_back({{"name", label}});
+  json assignee_objects = json::array();
+  for (const auto& assignee : assignees) assignee_objects.push_back({{"login", assignee}});
+  return {{"action", action},
+          {"repository", {{"full_name", "HomericIntelligence/Odysseus"}}},
+          {"issue",
+           {{"number", issue},
+            {"labels", label_objects},
+            {"assignees", assignee_objects},
+            {"updated_at", "2026-12-29T00:00:00Z"}}}};
+}
+
+std::string signed_body_hmac(std::string_view secret, std::string_view body) {
+  unsigned int length = 0;
+  unsigned char digest[EVP_MAX_MD_SIZE];
+  HMAC(EVP_sha256(), secret.data(), static_cast<int>(secret.size()),
+       reinterpret_cast<const unsigned char*>(body.data()), body.size(), digest, &length);
+  std::ostringstream out;
+  for (unsigned int i = 0; i < length; ++i)
+    out << std::hex << std::setw(2) << std::setfill('0') << static_cast<int>(digest[i]);
+  return "sha256=" + out.str();
 }
 
 json rework_request(const std::string& id, const std::string& request_id, const std::string& scope,
@@ -658,6 +697,215 @@ TEST(FactoryServiceFailure, CreateReportsUncertainPersistenceWhenGitHubFails) {
   EXPECT_EQ(response.body["error"], "factory_persistence_uncertain");
 }
 
+TEST(FactoryServiceLabelProjection, WritesSingleStateAndClarificationWithReadback) {
+  FactoryEnv env;
+  const std::string key = "HomericIntelligence/Odysseus#27";
+  env.gh->issue_labels[key] = {"bug", "state:needs-research", "factory"};
+  const auto id = create_id(env);
+  EXPECT_EQ(env.service->get_task(id).body["labelProjection"]["status"], "pending");
+
+  const auto admitted = env.service->admit(id, json::object());
+  ASSERT_EQ(admitted.status, 200) << admitted.body.dump();
+  EXPECT_EQ(admitted.body["labelProjection"]["status"], "applied");
+  EXPECT_EQ(admitted.body["labelProjection"]["state"], "state:needs-research");
+  EXPECT_FALSE(admitted.body["labelProjection"]["clarification"].get<bool>());
+  const auto after_admit = env.gh->issue_labels[key];
+  EXPECT_EQ(std::count(after_admit.begin(), after_admit.end(), "state:needs-research"), 1);
+  EXPECT_EQ(std::count(after_admit.begin(), after_admit.end(), "bug"), 1);
+  EXPECT_EQ(std::count(after_admit.begin(), after_admit.end(), "factory"), 1);
+
+  const auto recorded = env.service->record_artifact(
+      id, {{"artifactKind", "research-digest"}, {"artifact", "sha256:r"}, {"generation", 2}});
+  ASSERT_EQ(recorded.status, 200);
+  const auto asked = env.service->ask_clarification(
+      id, {{"questionId", "Q-1"}, {"scopeRevision", "rev-1"}, {"question", "Which scope?"}});
+  ASSERT_EQ(asked.status, 201) << asked.body.dump();
+  EXPECT_EQ(asked.body["labelProjection"]["status"], "applied");
+  const auto paused_labels = env.gh->issue_labels[key];
+  EXPECT_NE(std::find(paused_labels.begin(), paused_labels.end(), "attention:clarification"),
+            paused_labels.end());
+  EXPECT_NE(std::find(paused_labels.begin(), paused_labels.end(), "state:needs-research"),
+            paused_labels.end());
+
+  const auto answered = env.service->answer_clarification(id, "Q-1", {{"scopeRevision", "rev-1"}});
+  ASSERT_EQ(answered.status, 200) << answered.body.dump();
+  const auto resumed_labels = env.gh->issue_labels[key];
+  EXPECT_EQ(std::find(resumed_labels.begin(), resumed_labels.end(), "attention:clarification"),
+            resumed_labels.end());
+  EXPECT_NE(std::find(resumed_labels.begin(), resumed_labels.end(), "state:needs-research"),
+            resumed_labels.end());
+
+  const auto readmitted = env.service->admit(id, json::object());
+  ASSERT_EQ(readmitted.status, 200) << readmitted.body.dump();
+  const int generation = readmitted.body.value("generation", 0);
+  ASSERT_EQ(env.service
+                ->record_artifact(id, {{"artifactKind", "research-digest"},
+                                       {"artifact", "sha256:r"},
+                                       {"generation", generation}})
+                .status,
+            200);
+  const auto verdict = env.service->record_verdict(id, {{"kind", "research-go"},
+                                                        {"artifact", "sha256:r"},
+                                                        {"reviewer", "reviewer-1"},
+                                                        {"author", "research-worker"}});
+  ASSERT_EQ(verdict.status, 200) << verdict.body.dump();
+  auto labels = env.gh->issue_labels[key];
+  EXPECT_NE(std::find(labels.begin(), labels.end(), "state:research-go"), labels.end());
+  EXPECT_EQ(std::count_if(labels.begin(), labels.end(),
+                          [](const std::string& l) { return l.starts_with("state:"); }),
+            1);
+
+  const auto admitted_plan = env.service->admit(id, json::object());
+  ASSERT_EQ(admitted_plan.status, 200) << admitted_plan.body.dump();
+  labels = env.gh->issue_labels[key];
+  EXPECT_NE(std::find(labels.begin(), labels.end(), "state:needs-plan"), labels.end());
+  EXPECT_EQ(std::count_if(labels.begin(), labels.end(),
+                          [](const std::string& l) { return l.starts_with("state:"); }),
+            1);
+  EXPECT_EQ(std::find(labels.begin(), labels.end(), "bug") != labels.end(), true);
+}
+
+TEST(FactoryServiceLabelProjection, FailureAndReadbackMismatchStayPendingUntilReconciled) {
+  {
+    FactoryEnv env;
+    env.gh->fail_label_projection = true;
+    const auto id = create_id(env);
+    const auto admitted = env.service->admit(id, json::object());
+    ASSERT_EQ(admitted.status, 200) << admitted.body.dump();
+    EXPECT_EQ(admitted.body["labelProjection"]["status"], "pending");
+    EXPECT_EQ(env.service->get_task(id).body["state"], "state:needs-research");
+
+    env.gh->fail_label_projection = false;
+    const auto reconciled = env.service->reconcile_labels();
+    ASSERT_EQ(reconciled.status, 200) << reconciled.body.dump();
+    EXPECT_EQ(reconciled.body["checked"], 1);
+    EXPECT_EQ(reconciled.body["applied"], 1);
+    EXPECT_EQ(reconciled.body["pending"], 0);
+    EXPECT_EQ(env.service->get_task(id).body["labelProjection"]["status"], "applied");
+
+    const auto repeated = env.service->reconcile_labels();
+    ASSERT_EQ(repeated.status, 200);
+    EXPECT_EQ(repeated.body["applied"], 1);
+  }
+  {
+    FactoryEnv env;
+    env.gh->label_readback_override = std::vector<std::string>{"state:somewhere-else"};
+    const auto id = create_id(env);
+    const auto admitted = env.service->admit(id, json::object());
+    ASSERT_EQ(admitted.status, 200) << admitted.body.dump();
+    EXPECT_EQ(admitted.body["labelProjection"]["status"], "pending");
+    env.gh->label_readback_override.reset();
+    const auto reconciled = env.service->reconcile_labels();
+    ASSERT_EQ(reconciled.status, 200);
+    EXPECT_EQ(reconciled.body["applied"], 1);
+    EXPECT_EQ(env.service->get_task(id).body["labelProjection"]["status"], "applied");
+  }
+}
+
+TEST(FactoryServiceIntakeEvent, RequiresAllowlistedRepositoryAndFactoryAssignment) {
+  FactoryEnv env;
+  FactoryConfig config{"factory-bot", {"HomericIntelligence/Odysseus"}};
+  FactoryService service(*env.store, env.auth, config);
+
+  auto other_repo = issue_payload({"state:needs-research"}, {"factory-bot"});
+  other_repo["repository"]["full_name"] = "homeric/other";
+  const auto rejected_repo = service.handle_github_issue_event(other_repo);
+  ASSERT_EQ(rejected_repo.status, 200);
+  EXPECT_EQ(rejected_repo.body["ignored"], "repository_not_allowed");
+
+  const auto unassigned =
+      service.handle_github_issue_event(issue_payload({"state:needs-research"}, {"someone-else"}));
+  ASSERT_EQ(unassigned.status, 200);
+  EXPECT_EQ(unassigned.body["ignored"], "not_assigned_to_factory");
+  EXPECT_TRUE(env.gh->created_issues.empty());
+
+  FactoryService unconfigured(*env.store, env.auth);
+  const auto no_config = unconfigured.handle_github_issue_event(
+      issue_payload({"state:needs-research"}, {"factory-bot"}));
+  ASSERT_EQ(no_config.status, 200);
+  EXPECT_EQ(no_config.body["ignored"], "repository_not_allowed");
+}
+
+TEST(FactoryServiceIntakeEvent, AdmitsEligibleWorkOnceAndRejectsInvalidLabels) {
+  FactoryEnv env;
+  env.gh->issue_labels["HomericIntelligence/Odysseus#27"] = {"state:needs-research"};
+  FactoryConfig config{"factory-bot", {"HomericIntelligence/Odysseus"}};
+  FactoryService service(*env.store, env.auth, config);
+
+  const auto payload = issue_payload({"state:needs-research"}, {"factory-bot"});
+  const auto admitted = service.handle_github_issue_event(payload);
+  ASSERT_EQ(admitted.status, 200) << admitted.body.dump();
+  const auto id = admitted.body.value("taskId", "");
+  ASSERT_FALSE(id.empty());
+  EXPECT_TRUE(admitted.body["admitted"].get<bool>());
+  EXPECT_EQ(admitted.body["labelProjection"]["status"], "applied");
+  EXPECT_EQ(env.gh->created_issues.size(), 1u);
+  const auto fetched = service.get_task(id);
+  ASSERT_EQ(fetched.status, 200);
+  EXPECT_EQ(fetched.body["state"], "state:needs-research");
+  EXPECT_EQ(fetched.body["claim"]["role"], "research");
+  EXPECT_EQ(fetched.body["outbox"].size(), 1u);
+
+  const auto duplicate = service.handle_github_issue_event(payload);
+  ASSERT_EQ(duplicate.status, 200) << duplicate.body.dump();
+  EXPECT_EQ(duplicate.body["taskId"], id);
+  EXPECT_EQ(duplicate.body["ignored"], "already_current");
+  EXPECT_EQ(env.gh->created_issues.size(), 1u);
+  EXPECT_EQ(service.get_task(id).body["outbox"].size(), 1u);
+
+  auto drift = issue_payload({"state:research-go"}, {"factory-bot"}, "labeled");
+  const auto drifted = service.handle_github_issue_event(drift);
+  ASSERT_EQ(drifted.status, 200);
+  EXPECT_EQ(drifted.body["ignored"], "label_drift");
+  EXPECT_EQ(service.get_task(id).body["state"], "state:needs-research");
+
+  auto bypass = issue_payload({"state:needs-plan"}, {"factory-bot"}, "assigned", 88);
+  const auto planned = service.handle_github_issue_event(bypass);
+  ASSERT_EQ(planned.status, 200) << planned.body.dump();
+  const auto plan_task = service.get_task(planned.body.value("taskId", ""));
+  ASSERT_EQ(plan_task.status, 200);
+  EXPECT_EQ(plan_task.body["state"], "state:needs-plan");
+  EXPECT_EQ(plan_task.body["claim"]["role"], "plan");
+
+  EXPECT_EQ(service.handle_github_issue_event(issue_payload({}, {"factory-bot"})).body["error"],
+            "missing_state_label");
+  EXPECT_EQ(service
+                .handle_github_issue_event(
+                    issue_payload({"state:needs-research", "state:needs-plan"}, {"factory-bot"}))
+                .body["error"],
+            "duplicate_state_label");
+  EXPECT_EQ(service.handle_github_issue_event(issue_payload({"state:bogus"}, {"factory-bot"}))
+                .body["error"],
+            "unknown_state_label");
+  auto skipped = issue_payload({"state:skip"}, {"factory-bot"}, "labeled", 99);
+  const auto skip_response = service.handle_github_issue_event(skipped);
+  EXPECT_EQ(skip_response.status, 409);
+  EXPECT_EQ(skip_response.body["error"], "ineligible_state");
+  EXPECT_EQ(service
+                .handle_github_issue_event(
+                    issue_payload({"state:needs-research"}, {"factory-bot"}, "closed", 5))
+                .body["ignored"],
+            "closed");
+}
+
+TEST(FactoryWebhookNormalizer, ExtractsRepositoryIssueLabelsAndAssignees) {
+  const auto payload = issue_payload({"state:needs-research", "attention:clarification"},
+                                     {"factory-bot", "reviewer"}, "assigned", 42);
+  const auto event = normalize_factory_issue_event(payload);
+  ASSERT_TRUE(event.has_value());
+  EXPECT_EQ(event->action, "assigned");
+  EXPECT_EQ(event->repository, "HomericIntelligence/Odysseus");
+  EXPECT_EQ(event->issue, 42);
+  EXPECT_EQ(event->labels,
+            (std::vector<std::string>{"state:needs-research", "attention:clarification"}));
+  EXPECT_EQ(event->assignees, (std::vector<std::string>{"factory-bot", "reviewer"}));
+  EXPECT_EQ(event->updated_at, "2026-12-29T00:00:00Z");
+
+  EXPECT_FALSE(normalize_factory_issue_event({{"action", "milestoned"}}).has_value());
+  EXPECT_FALSE(
+      normalize_factory_issue_event({{"action", "opened"}, {"issue", json::object()}}).has_value());
+}
+
 class FactoryRoutesTest : public ::testing::Test {
  protected:
   void SetUp() override {
@@ -768,6 +1016,76 @@ TEST_F(FactoryRoutesTest, ExercisesTaskLifecycleAndRejectsUnauthorizedAndMalform
   const auto missing = client_->Get("/v1/factory/tasks/nope", auth_headers());
   ASSERT_TRUE(missing);
   EXPECT_EQ(missing->status, 404);
+
+  const auto reconciled = Post("/v1/factory/reconcile-labels", json::object());
+  ASSERT_TRUE(reconciled);
+  ASSERT_EQ(reconciled->status, 200) << reconciled->body;
+  EXPECT_EQ(json::parse(reconciled->body)["checked"], 1);
+  EXPECT_EQ(json::parse(reconciled->body)["applied"], 1);
+  EXPECT_EQ(json::parse(reconciled->body)["pending"], 0);
+}
+
+TEST(FactoryWebhookRoute, AppliesSignedFactoryIntakeAndRejectsInvalidSignature) {
+  auto gh = std::make_shared<MockGitHubClient>();
+  Store store(gh);
+  FakeNatsPublisher publisher;
+  RateLimiter limiter{100000, 100000};
+  AuthMiddleware auth{"route-key"};
+  MetricsRegistry metrics;
+  Orchestrator orchestrator(store, publisher);
+  FactoryConfig config{"factory-bot", {"HomericIntelligence/Odysseus"}};
+  auto factory = std::make_shared<FactoryService>(store, auth, config);
+
+  const char* previous_secret = std::getenv("GITHUB_WEBHOOK_SECRET");
+  const std::optional<std::string> saved_secret =
+      previous_secret ? std::optional<std::string>(previous_secret) : std::nullopt;
+  ASSERT_EQ(setenv("GITHUB_WEBHOOK_SECRET", "webhook-secret", 1), 0);
+
+  httplib::Server server;
+  register_routes(server, store, publisher, limiter, auth, metrics, orchestrator, nullptr, nullptr,
+                  nullptr, factory);
+  const int port = server.bind_to_any_port("127.0.0.1");
+  ASSERT_GT(port, 0);
+  std::thread thread([&server] { server.listen_after_bind(); });
+  server.wait_until_ready();
+  httplib::Client client("127.0.0.1", port);
+  client.set_connection_timeout(5);
+  client.set_read_timeout(5);
+
+  const std::string payload = issue_payload({"state:needs-research"}, {"factory-bot"}).dump();
+  const auto unsigned_response = client.Post("/v1/github/webhook", {{"X-GitHub-Event", "issues"}},
+                                             payload, "application/json");
+  ASSERT_TRUE(unsigned_response);
+  EXPECT_EQ(unsigned_response->status, 401);
+
+  const auto response =
+      client.Post("/v1/github/webhook",
+                  {{"X-GitHub-Event", "issues"},
+                   {"X-Hub-Signature-256", signed_body_hmac("webhook-secret", payload)}},
+                  payload, "application/json");
+  ASSERT_TRUE(response);
+  ASSERT_EQ(response->status, 200) << response->body;
+  const auto body = json::parse(response->body);
+  EXPECT_EQ(body["factoryStatus"], 200);
+  EXPECT_TRUE(body["factory"]["admitted"].get<bool>());
+  EXPECT_EQ(gh->created_issues.size(), 1u);
+
+  const auto duplicate =
+      client.Post("/v1/github/webhook",
+                  {{"X-GitHub-Event", "issues"},
+                   {"X-Hub-Signature-256", signed_body_hmac("webhook-secret", payload)}},
+                  payload, "application/json");
+  ASSERT_TRUE(duplicate);
+  ASSERT_EQ(duplicate->status, 200) << duplicate->body;
+  EXPECT_EQ(json::parse(duplicate->body)["factory"]["ignored"], "already_current");
+  EXPECT_EQ(gh->created_issues.size(), 1u);
+
+  server.stop();
+  thread.join();
+  if (saved_secret)
+    setenv("GITHUB_WEBHOOK_SECRET", saved_secret->c_str(), 1);
+  else
+    unsetenv("GITHUB_WEBHOOK_SECRET");
 }
 
 TEST_F(FactoryRoutesTest, WorkRequestRouteAcceptsReworkAndReturnsTypedErrors) {

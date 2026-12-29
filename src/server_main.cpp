@@ -24,6 +24,7 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
 
@@ -178,8 +179,21 @@ int main() {
   }
   std::shared_ptr<agamemnon::FactoryService> factory;
   if (gh_client) {
+    agamemnon::FactoryConfig factory_config;
+    if (const char* assignee = std::getenv("AGAMEMNON_FACTORY_ASSIGNEE"))
+      factory_config.factory_assignee = assignee;
+    if (const char* repos = std::getenv("AGAMEMNON_FACTORY_REPOS")) {
+      std::stringstream stream(repos);
+      std::string repository;
+      while (std::getline(stream, repository, ',')) {
+        const auto start = repository.find_first_not_of(" \t");
+        const auto end = repository.find_last_not_of(" \t");
+        if (start == std::string::npos) continue;
+        factory_config.allowed_repositories.push_back(repository.substr(start, end - start + 1));
+      }
+    }
     try {
-      factory = std::make_shared<agamemnon::FactoryService>(store, auth);
+      factory = std::make_shared<agamemnon::FactoryService>(store, auth, std::move(factory_config));
     } catch (const std::exception&) {
       std::cerr << "[agamemnon] FATAL: factory service initialization failed\n";
       return 1;
