@@ -1,0 +1,235 @@
+#pragma once
+
+#include <cstdint>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace agamemnon {
+
+// Canonical GitHub state labels for the GitHub-triggered software factory
+// (Odysseus ADR-027). Exactly one state label is authoritative on an issue.
+enum class FactoryState : int {
+  NeedsResearch,
+  ResearchNoGo,
+  ResearchGo,
+  NeedsPlan,
+  PlanNoGo,
+  PlanGo,
+  ImplementationNoGo,
+  ImplementationGo,
+  Skip,
+};
+
+// Worker pool that consumes admitted work for a state.
+enum class FactoryRole : int {
+  Research,
+  Plan,
+  Implementation,
+  DriveGreen,
+};
+
+// Independent review verdicts bound to an immutable artifact.
+enum class VerdictKind : int {
+  ResearchGo,
+  ResearchNoGo,
+  PlanGo,
+  PlanNoGo,
+  ImplementationGo,
+  ImplementationNoGo,
+};
+
+// What a verdict binds to. Research and plan verdicts bind to artifact
+// digests; implementation verdicts bind to the exact PR head SHA.
+enum class ArtifactKind : int {
+  ResearchDigest,
+  PlanDigest,
+  PullRequestHead,
+};
+
+// Scope of a review finding. Determines the upstream rework route and which
+// downstream approvals are invalidated.
+enum class FindingScope : int {
+  Implementation,
+  Plan,
+  Requirements,
+};
+
+enum class WorkRequestType : int {
+  Rework,
+  Split,
+  Clarification,
+  Escalation,
+  Child,
+};
+
+// ── Label vocabulary ────────────────────────────────────────────────────────
+
+std::string factory_state_label(FactoryState state);
+std::optional<FactoryState> parse_factory_state(std::string_view label);
+
+enum class LabelSetError : int {
+  None,
+  MissingState,
+  DuplicateState,
+  UnknownState,
+};
+
+struct FactoryLabels {
+  FactoryState state = FactoryState::NeedsResearch;
+  bool clarification = false;
+};
+
+// Parse an issue's label list. Requires exactly one known state:* label and
+// rejects zero, duplicate, or unknown state labels. attention:clarification is
+// orthogonal and never replaces the saved state.
+std::optional<FactoryLabels> parse_factory_labels(const std::vector<std::string>& labels,
+                                                  LabelSetError* error = nullptr);
+
+// ── Admission routing ───────────────────────────────────────────────────────
+
+struct WorkRoute {
+  FactoryRole role = FactoryRole::Research;
+  // State label after admission consumes the verdict label.
+  FactoryState work_state = FactoryState::NeedsResearch;
+  bool is_rework = false;
+};
+
+// Returns the role and work-request state admitted for a label, or nullopt
+// when no work is admitted (Skip).
+std::optional<WorkRoute> admission_for_state(FactoryState state);
+
+// True while work is in flight without a new verdict label.
+bool is_active_work_state(FactoryState state);
+
+// ── Verdicts ────────────────────────────────────────────────────────────────
+
+FactoryState label_for_verdict(VerdictKind kind);
+ArtifactKind expected_artifact_kind(VerdictKind kind);
+
+struct Verdict {
+  VerdictKind kind = VerdictKind::ResearchGo;
+  ArtifactKind artifact_kind = ArtifactKind::ResearchDigest;
+  std::string artifact;
+  std::string reviewer;
+  std::string author;
+};
+
+enum class VerdictError : int {
+  None,
+  MissingBinding,
+  WrongArtifactKind,
+  StaleArtifact,
+  SelfReview,
+};
+
+// Validate a verdict against the current artifact binding (digest or PR head
+// SHA) and reviewer independence. A missing binding, mismatched artifact kind,
+// changed artifact, or self-review is rejected.
+std::optional<VerdictError> validate_verdict(const Verdict& verdict,
+                                             std::string_view current_artifact);
+
+// ── Finding routing and downstream invalidation ─────────────────────────────
+
+struct DefectRoute {
+  VerdictKind verdict = VerdictKind::ImplementationNoGo;
+  FactoryState verdict_state = FactoryState::ImplementationNoGo;
+  FactoryRole role = FactoryRole::Implementation;
+};
+
+// Map a finding scope to its verdict, state label, and rework pool. A worker
+// cannot choose an arbitrary upstream transition: the scope determines it.
+DefectRoute route_defect(FindingScope scope);
+
+struct Approvals {
+  bool research = false;
+  bool plan = false;
+  bool implementation = false;
+};
+
+// Invalidate every downstream approval affected by a finding scope.
+// Implementation findings keep research and plan approvals.
+// Plan findings keep research approval and invalidate plan and implementation.
+// Requirement findings invalidate all three.
+Approvals invalidate_downstream(FindingScope scope, Approvals current);
+
+// ── Worker-submitted WorkRequest admission (pure validation) ────────────────
+
+struct ClaimContext {
+  std::string generation;
+  std::string artifact;
+  bool claim_active = true;
+};
+
+struct WorkRequest {
+  std::string id;
+  std::string repository;
+  int issue = 0;
+  std::string parent_task;
+  std::string attempt_generation;
+  std::string requester_agent;
+  WorkRequestType type = WorkRequestType::Rework;
+  std::string requested_stage;
+  std::string artifact;
+  std::string findings_ref;
+  std::string clarification_id;
+};
+
+enum class WorkRequestError : int {
+  None,
+  MissingIdentity,
+  ClaimInactive,
+  StaleGeneration,
+  ArtifactMismatch,
+  UnknownStage,
+  MissingFindings,
+  MissingClarification,
+};
+
+// Validate that a worker may submit this WorkRequest against the current
+// claim. A stale generation, inactive claim, or changed artifact is rejected.
+std::optional<WorkRequestError> validate_work_request(const WorkRequest& request,
+                                                      const ClaimContext& claim);
+
+// ── Clarification pause/resume ──────────────────────────────────────────────
+
+struct ClarificationState {
+  std::string question_id;
+  std::string question_scope_revision;
+  FactoryState saved_state = FactoryState::NeedsResearch;
+  bool answered = false;
+  bool superseded = false;
+};
+
+struct ClarificationAnswer {
+  std::string question_id;
+  std::string question_scope_revision;
+  bool changes_requirements = false;
+};
+
+enum class ClarificationAnswerError : int {
+  None,
+  UnknownQuestion,
+  QuestionNotPending,
+  ScopeMismatch,
+};
+
+struct ClarificationOutcome {
+  bool resume = false;
+  bool reroute_to_research = false;
+  bool invalidate_research = false;
+  bool invalidate_plan = false;
+  bool invalidate_implementation = false;
+  FactoryState next_state = FactoryState::NeedsResearch;
+};
+
+// Resolve an answer against a pending clarification. Only an answer bound to
+// the same question ID and scope revision can resume work. An answered or
+// superseded question rejects late answers. A requirements change reroutes to
+// research and invalidates all approvals.
+std::optional<ClarificationOutcome> resolve_clarification_answer(
+    const ClarificationState& question, const ClarificationAnswer& answer,
+    ClarificationAnswerError* error = nullptr);
+
+}  // namespace agamemnon

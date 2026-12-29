@@ -1,0 +1,417 @@
+#include "agamemnon/factory_pipeline.hpp"
+
+#include <array>
+#include <string>
+#include <vector>
+
+#include <gtest/gtest.h>
+
+namespace agamemnon::test {
+
+namespace {
+
+constexpr std::array<FactoryState, 9> kAllStates = {
+    FactoryState::NeedsResearch,      FactoryState::ResearchNoGo,     FactoryState::ResearchGo,
+    FactoryState::NeedsPlan,          FactoryState::PlanNoGo,         FactoryState::PlanGo,
+    FactoryState::ImplementationNoGo, FactoryState::ImplementationGo, FactoryState::Skip,
+};
+
+Verdict make_verdict(VerdictKind kind, std::string artifact) {
+  Verdict v;
+  v.kind = kind;
+  v.artifact_kind = expected_artifact_kind(kind);
+  v.artifact = std::move(artifact);
+  v.reviewer = "reviewer-agent";
+  v.author = "author-agent";
+  return v;
+}
+
+ClarificationState make_clarification(std::string id, std::string scope, FactoryState saved) {
+  ClarificationState q;
+  q.question_id = std::move(id);
+  q.question_scope_revision = std::move(scope);
+  q.saved_state = saved;
+  return q;
+}
+
+}  // namespace
+
+// ── Label vocabulary ────────────────────────────────────────────────────────
+
+TEST(FactoryPipelineTest, EveryStateHasCanonicalLabelAndRoundTrips) {
+  for (FactoryState state : kAllStates) {
+    const std::string label = factory_state_label(state);
+    ASSERT_TRUE(label.starts_with("state:")) << label;
+    const auto parsed = parse_factory_state(label);
+    ASSERT_TRUE(parsed.has_value()) << label;
+    EXPECT_EQ(*parsed, state) << label;
+  }
+}
+
+TEST(FactoryPipelineTest, CanonicalLabelStringsMatchContract) {
+  EXPECT_EQ(factory_state_label(FactoryState::NeedsResearch), "state:needs-research");
+  EXPECT_EQ(factory_state_label(FactoryState::ResearchNoGo), "state:research-no-go");
+  EXPECT_EQ(factory_state_label(FactoryState::ResearchGo), "state:research-go");
+  EXPECT_EQ(factory_state_label(FactoryState::NeedsPlan), "state:needs-plan");
+  EXPECT_EQ(factory_state_label(FactoryState::PlanNoGo), "state:plan-no-go");
+  EXPECT_EQ(factory_state_label(FactoryState::PlanGo), "state:plan-go");
+  EXPECT_EQ(factory_state_label(FactoryState::ImplementationNoGo), "state:implementation-no-go");
+  EXPECT_EQ(factory_state_label(FactoryState::ImplementationGo), "state:implementation-go");
+  EXPECT_EQ(factory_state_label(FactoryState::Skip), "state:skip");
+}
+
+TEST(FactoryPipelineTest, UnknownStateLabelIsRejected) {
+  EXPECT_FALSE(parse_factory_state("state:needs-clarification").has_value());
+  EXPECT_FALSE(parse_factory_state("state:needs-review").has_value());
+  EXPECT_FALSE(parse_factory_state("factory:ready").has_value());
+  EXPECT_FALSE(parse_factory_state("").has_value());
+}
+
+TEST(FactoryPipelineTest, ParseLabelsRequiresExactlyOneKnownState) {
+  LabelSetError error = LabelSetError::None;
+  const auto ok = parse_factory_labels({"bug", "state:needs-research"}, &error);
+  ASSERT_TRUE(ok.has_value());
+  EXPECT_EQ(ok->state, FactoryState::NeedsResearch);
+  EXPECT_FALSE(ok->clarification);
+  EXPECT_EQ(error, LabelSetError::None);
+
+  EXPECT_FALSE(parse_factory_labels({"bug"}, &error).has_value());
+  EXPECT_EQ(error, LabelSetError::MissingState);
+
+  EXPECT_FALSE(
+      parse_factory_labels({"state:needs-research", "state:needs-plan"}, &error).has_value());
+  EXPECT_EQ(error, LabelSetError::DuplicateState);
+
+  EXPECT_FALSE(parse_factory_labels({"state:needs-research", "state:bogus"}, &error).has_value());
+  EXPECT_EQ(error, LabelSetError::UnknownState);
+}
+
+TEST(FactoryPipelineTest, ClarificationAttentionIsOrthogonalToSavedState) {
+  LabelSetError error = LabelSetError::None;
+  const auto labels = parse_factory_labels({"state:plan-go", "attention:clarification"}, &error);
+  ASSERT_TRUE(labels.has_value());
+  EXPECT_EQ(error, LabelSetError::None);
+  EXPECT_EQ(labels->state, FactoryState::PlanGo);
+  EXPECT_TRUE(labels->clarification);
+}
+
+// ── Admission routing and rework edges ──────────────────────────────────────
+
+TEST(FactoryPipelineTest, NeedsResearchAdmitsFreshResearch) {
+  const auto route = admission_for_state(FactoryState::NeedsResearch);
+  ASSERT_TRUE(route.has_value());
+  EXPECT_EQ(route->role, FactoryRole::Research);
+  EXPECT_EQ(route->work_state, FactoryState::NeedsResearch);
+  EXPECT_FALSE(route->is_rework);
+}
+
+TEST(FactoryPipelineTest, NeedsPlanAdmitsPlanningWithoutResearch) {
+  const auto route = admission_for_state(FactoryState::NeedsPlan);
+  ASSERT_TRUE(route.has_value());
+  EXPECT_EQ(route->role, FactoryRole::Plan);
+  EXPECT_EQ(route->work_state, FactoryState::NeedsPlan);
+  EXPECT_FALSE(route->is_rework);
+}
+
+TEST(FactoryPipelineTest, ResearchVerdictsRouteToResearchReworkOrPlanning) {
+  const auto rework = admission_for_state(FactoryState::ResearchNoGo);
+  ASSERT_TRUE(rework.has_value());
+  EXPECT_EQ(rework->role, FactoryRole::Research);
+  EXPECT_EQ(rework->work_state, FactoryState::NeedsResearch);
+  EXPECT_TRUE(rework->is_rework);
+
+  const auto next = admission_for_state(FactoryState::ResearchGo);
+  ASSERT_TRUE(next.has_value());
+  EXPECT_EQ(next->role, FactoryRole::Plan);
+  EXPECT_EQ(next->work_state, FactoryState::NeedsPlan);
+  EXPECT_FALSE(next->is_rework);
+}
+
+TEST(FactoryPipelineTest, PlanVerdictsRouteToPlanReworkOrImplementation) {
+  const auto rework = admission_for_state(FactoryState::PlanNoGo);
+  ASSERT_TRUE(rework.has_value());
+  EXPECT_EQ(rework->role, FactoryRole::Plan);
+  EXPECT_EQ(rework->work_state, FactoryState::NeedsPlan);
+  EXPECT_TRUE(rework->is_rework);
+
+  const auto next = admission_for_state(FactoryState::PlanGo);
+  ASSERT_TRUE(next.has_value());
+  EXPECT_EQ(next->role, FactoryRole::Implementation);
+  EXPECT_EQ(next->work_state, FactoryState::PlanGo);
+  EXPECT_FALSE(next->is_rework);
+}
+
+TEST(FactoryPipelineTest, ImplementationReworkReturnsToImplementationPoolUnderPlanGo) {
+  const auto rework = admission_for_state(FactoryState::ImplementationNoGo);
+  ASSERT_TRUE(rework.has_value());
+  EXPECT_EQ(rework->role, FactoryRole::Implementation);
+  EXPECT_EQ(rework->work_state, FactoryState::PlanGo);
+  EXPECT_TRUE(rework->is_rework);
+
+  const auto green = admission_for_state(FactoryState::ImplementationGo);
+  ASSERT_TRUE(green.has_value());
+  EXPECT_EQ(green->role, FactoryRole::DriveGreen);
+  EXPECT_EQ(green->work_state, FactoryState::ImplementationGo);
+  EXPECT_FALSE(green->is_rework);
+}
+
+TEST(FactoryPipelineTest, SkipAdmitsNoWork) {
+  EXPECT_FALSE(admission_for_state(FactoryState::Skip));
+}
+
+TEST(FactoryPipelineTest, GoStatesNeverRouteBackToPlanning) {
+  const auto plan_go = admission_for_state(FactoryState::PlanGo);
+  ASSERT_TRUE(plan_go.has_value());
+  EXPECT_NE(plan_go->role, FactoryRole::Plan);
+
+  const auto green = admission_for_state(FactoryState::ImplementationGo);
+  ASSERT_TRUE(green.has_value());
+  EXPECT_NE(green->role, FactoryRole::Plan);
+  EXPECT_NE(green->role, FactoryRole::Research);
+}
+
+TEST(FactoryPipelineTest, VerdictLabelsAreExactVerdictStates) {
+  EXPECT_EQ(label_for_verdict(VerdictKind::ResearchGo), FactoryState::ResearchGo);
+  EXPECT_EQ(label_for_verdict(VerdictKind::ResearchNoGo), FactoryState::ResearchNoGo);
+  EXPECT_EQ(label_for_verdict(VerdictKind::PlanGo), FactoryState::PlanGo);
+  EXPECT_EQ(label_for_verdict(VerdictKind::PlanNoGo), FactoryState::PlanNoGo);
+  EXPECT_EQ(label_for_verdict(VerdictKind::ImplementationGo), FactoryState::ImplementationGo);
+  EXPECT_EQ(label_for_verdict(VerdictKind::ImplementationNoGo), FactoryState::ImplementationNoGo);
+}
+
+TEST(FactoryPipelineTest, ActiveWorkStatesAreTheWorkRequestLabels) {
+  EXPECT_TRUE(is_active_work_state(FactoryState::NeedsResearch));
+  EXPECT_TRUE(is_active_work_state(FactoryState::NeedsPlan));
+  EXPECT_TRUE(is_active_work_state(FactoryState::PlanGo));
+  EXPECT_TRUE(is_active_work_state(FactoryState::ImplementationGo));
+  EXPECT_FALSE(is_active_work_state(FactoryState::ResearchNoGo));
+  EXPECT_FALSE(is_active_work_state(FactoryState::ResearchGo));
+  EXPECT_FALSE(is_active_work_state(FactoryState::PlanNoGo));
+  EXPECT_FALSE(is_active_work_state(FactoryState::ImplementationNoGo));
+  EXPECT_FALSE(is_active_work_state(FactoryState::Skip));
+}
+
+// ── Verdict binding and reviewer independence ───────────────────────────────
+
+TEST(FactoryPipelineTest, VerdictArtifactKindsAreBoundPerStage) {
+  EXPECT_EQ(expected_artifact_kind(VerdictKind::ResearchGo), ArtifactKind::ResearchDigest);
+  EXPECT_EQ(expected_artifact_kind(VerdictKind::ResearchNoGo), ArtifactKind::ResearchDigest);
+  EXPECT_EQ(expected_artifact_kind(VerdictKind::PlanGo), ArtifactKind::PlanDigest);
+  EXPECT_EQ(expected_artifact_kind(VerdictKind::PlanNoGo), ArtifactKind::PlanDigest);
+  EXPECT_EQ(expected_artifact_kind(VerdictKind::ImplementationGo), ArtifactKind::PullRequestHead);
+  EXPECT_EQ(expected_artifact_kind(VerdictKind::ImplementationNoGo), ArtifactKind::PullRequestHead);
+}
+
+TEST(FactoryPipelineTest, VerdictOnCurrentArtifactByIndependentReviewerIsAccepted) {
+  const auto error = validate_verdict(
+      make_verdict(VerdictKind::ImplementationGo, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),
+      "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+  ASSERT_TRUE(error.has_value());
+  EXPECT_EQ(*error, VerdictError::None);
+}
+
+TEST(FactoryPipelineTest, StaleDigestOrHeadRejectsVerdict) {
+  const auto stale = validate_verdict(make_verdict(VerdictKind::PlanGo, "digest-v1"), "digest-v2");
+  ASSERT_TRUE(stale.has_value());
+  EXPECT_EQ(*stale, VerdictError::StaleArtifact);
+
+  const auto stale_head =
+      validate_verdict(make_verdict(VerdictKind::ImplementationGo, "head-old"), "head-new");
+  ASSERT_TRUE(stale_head.has_value());
+  EXPECT_EQ(*stale_head, VerdictError::StaleArtifact);
+}
+
+TEST(FactoryPipelineTest, WrongArtifactKindRejectsVerdict) {
+  Verdict v = make_verdict(VerdictKind::ImplementationGo, "head-1");
+  v.artifact_kind = ArtifactKind::PlanDigest;
+  const auto error = validate_verdict(v, "head-1");
+  ASSERT_TRUE(error.has_value());
+  EXPECT_EQ(*error, VerdictError::WrongArtifactKind);
+}
+
+TEST(FactoryPipelineTest, SelfReviewIsRejected) {
+  Verdict v = make_verdict(VerdictKind::PlanGo, "digest-1");
+  v.reviewer = v.author;
+  const auto error = validate_verdict(v, "digest-1");
+  ASSERT_TRUE(error.has_value());
+  EXPECT_EQ(*error, VerdictError::SelfReview);
+}
+
+TEST(FactoryPipelineTest, VerdictWithMissingBindingIsRejected) {
+  Verdict v = make_verdict(VerdictKind::ResearchGo, "");
+  const auto error = validate_verdict(v, "digest-1");
+  ASSERT_TRUE(error.has_value());
+  EXPECT_EQ(*error, VerdictError::MissingBinding);
+}
+
+// ── Finding routing and downstream invalidation ─────────────────────────────
+
+TEST(FactoryPipelineTest, FindingScopeDeterminesUpstreamRoute) {
+  const auto implementation = route_defect(FindingScope::Implementation);
+  EXPECT_EQ(implementation.verdict, VerdictKind::ImplementationNoGo);
+  EXPECT_EQ(implementation.verdict_state, FactoryState::ImplementationNoGo);
+  EXPECT_EQ(implementation.role, FactoryRole::Implementation);
+
+  const auto plan = route_defect(FindingScope::Plan);
+  EXPECT_EQ(plan.verdict, VerdictKind::PlanNoGo);
+  EXPECT_EQ(plan.verdict_state, FactoryState::PlanNoGo);
+  EXPECT_EQ(plan.role, FactoryRole::Plan);
+
+  const auto requirements = route_defect(FindingScope::Requirements);
+  EXPECT_EQ(requirements.verdict, VerdictKind::ResearchNoGo);
+  EXPECT_EQ(requirements.verdict_state, FactoryState::ResearchNoGo);
+  EXPECT_EQ(requirements.role, FactoryRole::Research);
+}
+
+TEST(FactoryPipelineTest, InvalidationOnlyAffectsDownstreamApprovals) {
+  const Approvals all{true, true, true};
+
+  const auto impl = invalidate_downstream(FindingScope::Implementation, all);
+  EXPECT_TRUE(impl.research);
+  EXPECT_TRUE(impl.plan);
+  EXPECT_FALSE(impl.implementation);
+
+  const auto plan = invalidate_downstream(FindingScope::Plan, all);
+  EXPECT_TRUE(plan.research);
+  EXPECT_FALSE(plan.plan);
+  EXPECT_FALSE(plan.implementation);
+
+  const auto requirements = invalidate_downstream(FindingScope::Requirements, all);
+  EXPECT_FALSE(requirements.research);
+  EXPECT_FALSE(requirements.plan);
+  EXPECT_FALSE(requirements.implementation);
+}
+
+// ── WorkRequest admission ───────────────────────────────────────────────────
+
+namespace {
+WorkRequest make_request(WorkRequestType type = WorkRequestType::Rework) {
+  WorkRequest r;
+  r.id = "req-1";
+  r.repository = "HomericIntelligence/Odysseus";
+  r.issue = 42;
+  r.parent_task = "task-1";
+  r.attempt_generation = "gen-3";
+  r.requester_agent = "reviewer-agent";
+  r.type = type;
+  r.requested_stage = "state:plan-go";
+  r.artifact = "head-abc";
+  r.findings_ref = "review-7";
+  return r;
+}
+}  // namespace
+
+TEST(FactoryPipelineTest, ValidWorkRequestIsAdmitted) {
+  const ClaimContext claim{"gen-3", "head-abc", true};
+  const auto error = validate_work_request(make_request(), claim);
+  ASSERT_TRUE(error.has_value());
+  EXPECT_EQ(*error, WorkRequestError::None);
+}
+
+TEST(FactoryPipelineTest, StaleGenerationRejectsWorkRequest) {
+  const ClaimContext claim{"gen-4", "head-abc", true};
+  const auto error = validate_work_request(make_request(), claim);
+  ASSERT_TRUE(error.has_value());
+  EXPECT_EQ(*error, WorkRequestError::StaleGeneration);
+}
+
+TEST(FactoryPipelineTest, InactiveClaimRejectsWorkRequest) {
+  const ClaimContext claim{"gen-3", "head-abc", false};
+  const auto error = validate_work_request(make_request(), claim);
+  ASSERT_TRUE(error.has_value());
+  EXPECT_EQ(*error, WorkRequestError::ClaimInactive);
+}
+
+TEST(FactoryPipelineTest, ChangedArtifactRejectsWorkRequest) {
+  const ClaimContext claim{"gen-3", "head-new", true};
+  const auto error = validate_work_request(make_request(), claim);
+  ASSERT_TRUE(error.has_value());
+  EXPECT_EQ(*error, WorkRequestError::ArtifactMismatch);
+}
+
+TEST(FactoryPipelineTest, RequestIdentityAndTypeRequirementsAreEnforced) {
+  const ClaimContext claim{"gen-3", "head-abc", true};
+
+  WorkRequest no_id = make_request();
+  no_id.id.clear();
+  EXPECT_EQ(validate_work_request(no_id, claim), WorkRequestError::MissingIdentity);
+
+  WorkRequest bad_stage = make_request();
+  bad_stage.requested_stage = "state:bogus";
+  EXPECT_EQ(validate_work_request(bad_stage, claim), WorkRequestError::UnknownStage);
+
+  WorkRequest no_findings = make_request(WorkRequestType::Rework);
+  no_findings.findings_ref.clear();
+  EXPECT_EQ(validate_work_request(no_findings, claim), WorkRequestError::MissingFindings);
+
+  WorkRequest no_clarification = make_request(WorkRequestType::Clarification);
+  no_clarification.clarification_id.clear();
+  EXPECT_EQ(validate_work_request(no_clarification, claim), WorkRequestError::MissingClarification);
+
+  WorkRequest child = make_request(WorkRequestType::Child);
+  child.findings_ref.clear();
+  EXPECT_EQ(validate_work_request(child, claim), WorkRequestError::None);
+}
+
+// ── Clarification pause/resume ──────────────────────────────────────────────
+
+TEST(FactoryPipelineTest, ClarificationOnlyAnswerResumesSavedStage) {
+  const auto question = make_clarification("Q-42", "scope-digest-1", FactoryState::PlanGo);
+  ClarificationAnswerError error = ClarificationAnswerError::QuestionNotPending;
+  const auto outcome =
+      resolve_clarification_answer(question, {"Q-42", "scope-digest-1", false}, &error);
+  ASSERT_TRUE(outcome.has_value());
+  EXPECT_EQ(error, ClarificationAnswerError::None);
+  EXPECT_TRUE(outcome->resume);
+  EXPECT_FALSE(outcome->reroute_to_research);
+  EXPECT_FALSE(outcome->invalidate_research);
+  EXPECT_FALSE(outcome->invalidate_plan);
+  EXPECT_FALSE(outcome->invalidate_implementation);
+  EXPECT_EQ(outcome->next_state, FactoryState::PlanGo);
+}
+
+TEST(FactoryPipelineTest, AnswerThatChangesRequirementsReroutesAndInvalidatesAll) {
+  const auto question = make_clarification("Q-42", "scope-digest-1", FactoryState::PlanGo);
+  ClarificationAnswerError error = ClarificationAnswerError::QuestionNotPending;
+  const auto outcome =
+      resolve_clarification_answer(question, {"Q-42", "scope-digest-1", true}, &error);
+  ASSERT_TRUE(outcome.has_value());
+  EXPECT_EQ(error, ClarificationAnswerError::None);
+  EXPECT_FALSE(outcome->resume);
+  EXPECT_TRUE(outcome->reroute_to_research);
+  EXPECT_TRUE(outcome->invalidate_research);
+  EXPECT_TRUE(outcome->invalidate_plan);
+  EXPECT_TRUE(outcome->invalidate_implementation);
+  EXPECT_EQ(outcome->next_state, FactoryState::NeedsResearch);
+}
+
+TEST(FactoryPipelineTest, LateAnswerToSupersededOrAnsweredQuestionIsRejected) {
+  const auto answered = make_clarification("Q-42", "scope-digest-1", FactoryState::PlanGo);
+  ClarificationState already_answered = answered;
+  already_answered.answered = true;
+  ClarificationAnswerError error = ClarificationAnswerError::None;
+  EXPECT_FALSE(
+      resolve_clarification_answer(already_answered, {"Q-42", "scope-digest-1", false}, &error)
+          .has_value());
+  EXPECT_EQ(error, ClarificationAnswerError::QuestionNotPending);
+
+  ClarificationState superseded = answered;
+  superseded.superseded = true;
+  EXPECT_FALSE(resolve_clarification_answer(superseded, {"Q-42", "scope-digest-1", false}, &error)
+                   .has_value());
+  EXPECT_EQ(error, ClarificationAnswerError::QuestionNotPending);
+}
+
+TEST(FactoryPipelineTest, AnswerForDifferentQuestionOrScopeIsRejected) {
+  const auto question = make_clarification("Q-42", "scope-digest-1", FactoryState::PlanGo);
+  ClarificationAnswerError error = ClarificationAnswerError::None;
+  EXPECT_FALSE(resolve_clarification_answer(question, {"Q-99", "scope-digest-1", false}, &error)
+                   .has_value());
+  EXPECT_EQ(error, ClarificationAnswerError::UnknownQuestion);
+
+  EXPECT_FALSE(resolve_clarification_answer(question, {"Q-42", "scope-digest-2", false}, &error)
+                   .has_value());
+  EXPECT_EQ(error, ClarificationAnswerError::ScopeMismatch);
+}
+
+}  // namespace agamemnon::test
