@@ -27,6 +27,7 @@
 #include <iostream>
 #include <memory>
 #include <optional>
+#include <sstream>
 #include <string>
 #include <thread>
 
@@ -190,16 +191,6 @@ int main() {
       return 1;
     }
   }
-  std::shared_ptr<agamemnon::FactoryService> factory;
-  if (gh_client) {
-    try {
-      factory = std::make_shared<agamemnon::FactoryService>(store, auth);
-    } catch (const std::exception&) {
-      std::cerr << "[agamemnon] FATAL: factory service initialization failed\n";
-      return 1;
-    }
-  }
-
   // ── GitHub reconciliation (#165) ─────────────────────────────────────────
   // Heap-allocated so the signal trampoline's g_reconciler pointer never
   // holds a stack address (CodeQL cpp/stack-address-escape). Owned by main().
@@ -240,6 +231,31 @@ int main() {
 
   // ── HMAS Orchestrator ────────────────────────────────────────────────────
   agamemnon::Orchestrator orchestrator(store, nats);
+
+  // ── GitHub-triggered factory service ─────────────────────────────────────
+  std::shared_ptr<agamemnon::FactoryService> factory;
+  if (gh_client) {
+    agamemnon::FactoryConfig factory_config;
+    if (const char* assignee = std::getenv("AGAMEMNON_FACTORY_ASSIGNEE"))
+      factory_config.factory_assignee = assignee;
+    if (const char* repos = std::getenv("AGAMEMNON_FACTORY_REPOS")) {
+      std::stringstream stream(repos);
+      std::string repository;
+      while (std::getline(stream, repository, ',')) {
+        const auto start = repository.find_first_not_of(" \t");
+        const auto end = repository.find_last_not_of(" \t");
+        if (start == std::string::npos) continue;
+        factory_config.allowed_repositories.push_back(repository.substr(start, end - start + 1));
+      }
+    }
+    try {
+      factory = std::make_shared<agamemnon::FactoryService>(store, auth, std::move(factory_config),
+                                                            &nats);
+    } catch (const std::exception&) {
+      std::cerr << "[agamemnon] FATAL: factory service initialization failed\n";
+      return 1;
+    }
+  }
   const char* resolution_key = std::getenv("AGAMEMNON_FLEET_RESOLUTION_KEY");
   // ── Fleet database ────────────────────────────────────────────────────────
   // Fleet control records persist in PostgreSQL (Refs #530). The durable
@@ -368,6 +384,37 @@ int main() {
     std::cerr << "[agamemnon] WARNING: running without NATS — events will be skipped\n";
   }
 
+  // ── Factory label/outbox reconciliation ──────────────────────────────────
+  // Retries label projection after GitHub failures and dispatches durable
+  // outbox admissions once labels are confirmed. Crash-safe because both steps
+  // are idempotent against durable task state.
+  const int factory_reconcile_sec = env_int("AGAMEMNON_FACTORY_RECONCILE_SEC", 15);
+  std::jthread factory_reconciler;
+  if (factory && factory_reconcile_sec > 0) {
+    factory_reconciler = std::jthread([factory, factory_reconcile_sec](std::stop_token stop) {
+      while (!stop.stop_requested()) {
+        try {
+          const auto labels = factory->reconcile_labels();
+          const auto admissions = factory->reconcile_admissions();
+          const auto outbox = factory->reconcile_outbox();
+          if (labels.status == 200 && labels.body.value("applied", 0) > 0)
+            std::cout << "[agamemnon] factory label reconcile applied "
+                      << labels.body.value("applied", 0) << "\n";
+          if (admissions.status == 200 && admissions.body.value("admitted", 0) > 0)
+            std::cout << "[agamemnon] factory admission reconcile admitted "
+                      << admissions.body.value("admitted", 0) << "\n";
+          if (outbox.status == 200 && outbox.body.value("dispatched", 0) > 0)
+            std::cout << "[agamemnon] factory outbox dispatched "
+                      << outbox.body.value("dispatched", 0) << "\n";
+        } catch (const std::exception& error) {
+          std::cerr << "[agamemnon] factory reconcile failed: " << error.what() << "\n";
+        }
+        for (int tick = 0; tick < factory_reconcile_sec && !stop.stop_requested(); ++tick)
+          std::this_thread::sleep_for(std::chrono::seconds(1));
+      }
+    });
+  }
+
   // ── HTTP server ───────────────────────────────────────────────────────────
   // Heap-allocated so g_server never holds a stack address (CodeQL
   // cpp/stack-address-escape). Owned by main(); nulled before return.
@@ -418,6 +465,8 @@ int main() {
     std::cout << "[agamemnon] shutdown signal received — draining complete\n";
   }
 
+  factory_reconciler.request_stop();
+  if (factory_reconciler.joinable()) factory_reconciler.join();
   parent_reconciler.request_stop();
   if (parent_reconciler.joinable()) parent_reconciler.join();
   nats.close();

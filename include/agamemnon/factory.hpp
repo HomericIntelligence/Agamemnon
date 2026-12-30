@@ -4,6 +4,7 @@
 #include <memory>
 #include <mutex>
 #include <string>
+#include <vector>
 
 #include "nlohmann/json.hpp"
 
@@ -15,6 +16,13 @@ namespace agamemnon {
 
 class Store;
 class AuthMiddleware;
+class NatsPublisher;
+
+/// Intake gate for GitHub-triggered factory work (Odysseus ADR-027).
+struct FactoryConfig {
+  std::string factory_assignee;
+  std::vector<std::string> allowed_repositories;
+};
 
 struct FactoryResponse {
   int status;
@@ -25,8 +33,11 @@ struct FactoryResponse {
 /// (Odysseus ADR-027). Records persist as agamemnon-factory-task issues.
 class FactoryService {
  public:
-  /// Requires GitHub persistence and an active auth middleware.
-  FactoryService(Store& store, const AuthMiddleware& auth);
+  /// Requires GitHub persistence and an active auth middleware. The optional
+  /// publisher dispatches label-confirmed admission outbox entries to the
+  /// role-addressed mesh subjects.
+  FactoryService(Store& store, const AuthMiddleware& auth, FactoryConfig config = {},
+                 NatsPublisher* publisher = nullptr);
 
   FactoryResponse create_task(const nlohmann::json& request);
   FactoryResponse get_task(const std::string& id);
@@ -38,9 +49,35 @@ class FactoryService {
   FactoryResponse ask_clarification(const std::string& id, const nlohmann::json& request);
   FactoryResponse answer_clarification(const std::string& id, const std::string& question_id,
                                        const nlohmann::json& request);
+  /// Worker lease acquisition, renewal, and release for an admitted generation.
+  FactoryResponse claim_task(const std::string& id, const nlohmann::json& request);
+  FactoryResponse heartbeat_task(const std::string& id, const nlohmann::json& request);
+  FactoryResponse release_task(const std::string& id, const nlohmann::json& request);
+
+  /// Applies an issues webhook payload to factory intake. Only an allowlisted
+  /// repository assigned to the configured factory identity with an eligible
+  /// state label admits work; duplicate events are idempotent.
+  FactoryResponse handle_github_issue_event(const nlohmann::json& payload);
+  /// Retries pending GitHub label projections from durable task state.
+  FactoryResponse reconcile_labels();
+  /// Admits tasks whose verdict/clarification transition is durably pending
+  /// and whose label projection is confirmed. Returns counts of examined,
+  /// admitted, and still-pending tasks.
+  FactoryResponse reconcile_admissions();
+  /// Retries dispatching pending admission outbox entries whose labels are
+  /// already confirmed. Stale entries are superseded instead of dispatched.
+  FactoryResponse reconcile_outbox();
 
  private:
+  FactoryResponse admit_locked_(const std::string& id, nlohmann::json& task);
+  FactoryResponse finalize_label_projection_(const std::string& id, nlohmann::json& task,
+                                             FactoryResponse response);
+  FactoryResponse dispatch_outbox_(const std::string& id, nlohmann::json& task,
+                                   FactoryResponse response);
+
   Store& store_;
+  FactoryConfig config_;
+  NatsPublisher* publisher_ = nullptr;
   std::mutex mutex_;
 };
 

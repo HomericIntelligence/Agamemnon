@@ -1,5 +1,6 @@
 #pragma once
 
+#include <algorithm>
 #include <chrono>
 #include <functional>
 #include <optional>
@@ -81,6 +82,20 @@ class IGitHubClient {
 
   /// Closes an issue (soft-delete).
   virtual void close_issue(std::string_view issue_number) = 0;
+
+  /// Projects the authoritative factory labels onto a repository issue.
+  /// Implementations remove every existing state:* label, add state_label,
+  /// add or remove attention:clarification, preserve unrelated labels in one
+  /// replace operation, and verify the result by readback.
+  virtual std::vector<std::string> apply_issue_labels(const std::string& repository, int issue,
+                                                      const std::string& state_label,
+                                                      bool clarification) {
+    (void)repository;
+    (void)issue;
+    (void)state_label;
+    (void)clarification;
+    throw std::runtime_error("issue label projection is unsupported");
+  }
   /// Returns GraphQL data; transport and GraphQL errors must throw.
   virtual json graphql(const std::string&, const json&) {
     throw std::runtime_error("GitHub GraphQL is unsupported");
@@ -174,6 +189,33 @@ class MockGitHubClient : public IGitHubClient {
     closed_issues.push_back(std::string(issue_number));
   }
 
+  std::vector<std::string> apply_issue_labels(const std::string& repository, int issue,
+                                              const std::string& state_label,
+                                              bool clarification) override {
+    const auto key = repository + "#" + std::to_string(issue);
+    calls.push_back({"apply_issue_labels", repository, std::to_string(issue), state_label});
+    if (fail_label_projection)
+      throw std::runtime_error("simulated GitHub label projection failure");
+    std::vector<std::string> final_labels;
+    for (const auto& current : issue_labels[key]) {
+      if (current.starts_with("state:") || current == "attention:clarification") continue;
+      if (std::find(final_labels.begin(), final_labels.end(), current) == final_labels.end())
+        final_labels.push_back(current);
+    }
+    final_labels.push_back(state_label);
+    if (clarification) final_labels.push_back("attention:clarification");
+    issue_labels[key] = final_labels;
+    if (label_readback_override) return *label_readback_override;
+    return final_labels;
+  }
+
+  /// Seeded labels keyed by "owner/name#issue".
+  std::unordered_map<std::string, std::vector<std::string>> issue_labels;
+  /// When set, apply_issue_labels reports these labels instead of what it wrote
+  /// (simulates a failed readback verification).
+  std::optional<std::vector<std::string>> label_readback_override;
+  bool fail_label_projection = false;
+
   /// Seed data: map label -> list of full issue JSON objects (with "body" field).
   std::unordered_map<std::string, std::vector<json>> seed_issues;
 
@@ -217,6 +259,9 @@ class CurlGitHubClient : public IGitHubClient {
                            std::string_view label) override;
   void update_issue_body(std::string_view issue_number, std::string_view body) override;
   void close_issue(std::string_view issue_number) override;
+  std::vector<std::string> apply_issue_labels(const std::string& repository, int issue,
+                                              const std::string& state_label,
+                                              bool clarification) override;
   json graphql(const std::string& query, const json& variables) override;
   json import_work_issue(const std::string& owner, const std::string& name, int number,
                          ImportContext& context) override;
@@ -275,6 +320,7 @@ class CurlGitHubClient : public IGitHubClient {
   virtual Response do_post(const std::string& url, const std::string& payload) const;
   virtual Response do_post_once(const std::string& url, const std::string& payload) const;
   virtual Response do_patch(const std::string& url, const std::string& payload) const;
+  virtual Response do_put(const std::string& url, const std::string& payload) const;
 };
 
 }  // namespace agamemnon

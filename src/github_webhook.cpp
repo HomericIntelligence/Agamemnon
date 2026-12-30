@@ -137,4 +137,50 @@ std::optional<NormalizedEvent> normalize_issues_event(const nlohmann::json& payl
   };
 }
 
+std::optional<FactoryIssueEvent> normalize_factory_issue_event(const nlohmann::json& payload) {
+  using json = nlohmann::json;
+
+  if (!payload.is_object() || !payload.contains("action") || !payload["action"].is_string())
+    return std::nullopt;
+  const std::string action = payload["action"].get<std::string>();
+  static const std::array<std::string_view, 7> kActions = {
+      "opened", "edited", "reopened", "closed", "labeled", "unlabeled", "assigned"};
+  if (std::find(kActions.begin(), kActions.end(), action) == kActions.end()) return std::nullopt;
+
+  if (!payload.contains("repository") || !payload["repository"].is_object() ||
+      !payload["repository"].contains("full_name") ||
+      !payload["repository"]["full_name"].is_string())
+    return std::nullopt;
+  if (!payload.contains("issue") || !payload["issue"].is_object()) return std::nullopt;
+  const json& issue = payload["issue"];
+  if (!issue.contains("number") || !issue["number"].is_number_integer()) return std::nullopt;
+
+  FactoryIssueEvent event;
+  event.action = action;
+  event.repository = payload["repository"]["full_name"].get<std::string>();
+  event.issue = issue["number"].get<int>();
+  if (issue.contains("labels") && issue["labels"].is_array()) {
+    for (const auto& label : issue["labels"]) {
+      if (!label.is_object() || !label.contains("name") || !label["name"].is_string()) continue;
+      event.labels.push_back(label["name"].get<std::string>());
+    }
+  }
+  if (issue.contains("assignees") && issue["assignees"].is_array()) {
+    for (const auto& assignee : issue["assignees"]) {
+      if (!assignee.is_object() || !assignee.contains("login") || !assignee["login"].is_string())
+        continue;
+      event.assignees.push_back(assignee["login"].get<std::string>());
+    }
+  }
+  if (issue.contains("assignee") && issue["assignee"].is_object() &&
+      issue["assignee"].contains("login") && issue["assignee"]["login"].is_string()) {
+    const auto login = issue["assignee"]["login"].get<std::string>();
+    if (std::find(event.assignees.begin(), event.assignees.end(), login) == event.assignees.end())
+      event.assignees.push_back(login);
+  }
+  if (issue.contains("updated_at") && issue["updated_at"].is_string())
+    event.updated_at = issue["updated_at"].get<std::string>();
+  return event;
+}
+
 }  // namespace agamemnon

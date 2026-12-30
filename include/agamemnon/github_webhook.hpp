@@ -2,6 +2,7 @@
 #include <optional>
 #include <string>
 #include <string_view>
+#include <vector>
 
 #include "nlohmann/json.hpp"
 
@@ -23,5 +24,20 @@ struct NormalizedEvent {
 /// Returns nullopt for ignored actions (assigned, milestoned, etc.) or payloads
 /// lacking required fields / an agamemnon-* label.
 std::optional<NormalizedEvent> normalize_issues_event(const nlohmann::json& payload);
+
+/// Normalized issue event consumed by factory intake (Odysseus ADR-027).
+struct FactoryIssueEvent {
+  std::string action;
+  std::string repository;
+  int issue = 0;
+  std::vector<std::string> labels;
+  std::vector<std::string> assignees;
+  std::string updated_at;
+};
+
+/// Extract the factory-relevant view of an issues webhook payload. Returns
+/// nullopt when the payload lacks required fields or the action cannot alter
+/// factory eligibility.
+std::optional<FactoryIssueEvent> normalize_factory_issue_event(const nlohmann::json& payload);
 
 }  // namespace agamemnon

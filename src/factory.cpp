@@ -2,9 +2,16 @@
 
 #include "agamemnon/auth.hpp"
 #include "agamemnon/factory_pipeline.hpp"
+#include "agamemnon/github_webhook.hpp"
+#include "agamemnon/hmas_types.hpp"
+#include "agamemnon/nats_publisher.hpp"
 #include "agamemnon/store.hpp"
 #include "agamemnon/version.hpp"
 
+#include <algorithm>
+#include <chrono>
+#include <cstdint>
+#include <ctime>
 #include <limits>
 #include <optional>
 #include <regex>
@@ -142,6 +149,85 @@ FactoryResponse persist_update(Store& store, const std::string& id, const json& 
   }
 }
 
+bool is_admission_outbox(const json& entry) {
+  if (!entry.is_object() || entry.value("status", "") != "pending") return false;
+  return !entry.contains("kind") || entry["kind"] == "admission";
+}
+
+bool label_projection_applied(const json& task) {
+  if (!task.contains("labelProjection") || !task["labelProjection"].is_object()) return false;
+  const auto& projection = task["labelProjection"];
+  return projection.value("status", "") == "applied" &&
+         projection.value("state", "") == task.value("state", "") &&
+         projection.value("clarification", false) == task.value("paused", false);
+}
+
+void supersede_pending_outbox(json& task, const std::string& reason, const std::string& now) {
+  if (!task.contains("outbox") || !task["outbox"].is_array()) return;
+  for (auto& entry : task["outbox"]) {
+    if (!is_admission_outbox(entry)) continue;
+    entry["status"] = "superseded";
+    entry["supersededAt"] = now;
+    entry["supersededReason"] = reason;
+  }
+}
+
+int64_t epoch_seconds_now() {
+  return std::chrono::duration_cast<std::chrono::seconds>(
+             std::chrono::system_clock::now().time_since_epoch())
+      .count();
+}
+
+std::string iso8601_from_epoch(int64_t epoch) {
+  const std::time_t value = static_cast<std::time_t>(epoch);
+  std::tm tm_buf{};
+#ifdef _WIN32
+  gmtime_s(&tm_buf, &value);
+#else
+  gmtime_r(&value, &tm_buf);
+#endif
+  char buffer[32];
+  if (std::strftime(buffer, sizeof(buffer), "%Y-%m-%dT%H:%M:%SZ", &tm_buf) == 0) return "";
+  return std::string(buffer);
+}
+
+bool admission_dispatched_for_generation(const json& task, int generation) {
+  if (!task.contains("outbox") || !task["outbox"].is_array()) return false;
+  for (const auto& entry : task["outbox"]) {
+    if (!entry.is_object()) continue;
+    if (entry.contains("kind") && entry["kind"] != "admission") continue;
+    if (entry.value("generation", 0) == generation && entry.value("status", "") == "dispatched")
+      return true;
+  }
+  return false;
+}
+
+// Returns an error code when the request does not carry a live lease for a
+// worker-claimed task. Legacy claims without a lease ID remain usable by the
+// operator/API tests, while worker claims are fenced by lease and generation.
+const char* claim_lease_error(const json& task, const json& request, int64_t now_epoch) {
+  if (!task.contains("claim") || !task["claim"].is_object()) return "claim_inactive";
+  const auto& claim = task["claim"];
+  const auto lease_id = claim.value("leaseId", std::string{});
+  if (lease_id.empty()) return nullptr;
+  if (claim.value("leaseExpiresAtEpoch", int64_t{0}) <= now_epoch) return "claim_expired";
+  if (request.value("leaseId", std::string{}) != lease_id) return "claim_lease_mismatch";
+  if (request.contains("workerId") && request["workerId"].is_string()) {
+    const auto worker_id = claim.value("workerId", std::string{});
+    if (!worker_id.empty() && request["workerId"].get<std::string>() != worker_id)
+      return "claim_owner_mismatch";
+  }
+  return nullptr;
+}
+
+int pending_admission_count(const json& task) {
+  if (!task.contains("outbox") || !task["outbox"].is_array()) return 0;
+  int count = 0;
+  for (const auto& entry : task["outbox"])
+    if (is_admission_outbox(entry)) ++count;
+  return count;
+}
+
 ArtifactKind expected_kind_for_role(const std::string& role, bool* allowed) {
   if (role == "research") {
     *allowed = true;
@@ -161,11 +247,132 @@ ArtifactKind expected_kind_for_role(const std::string& role, bool* allowed) {
 
 }  // namespace
 
-FactoryService::FactoryService(Store& store, const AuthMiddleware& auth) : store_(store) {
+FactoryService::FactoryService(Store& store, const AuthMiddleware& auth, FactoryConfig config,
+                               NatsPublisher* publisher)
+    : store_(store), config_(std::move(config)), publisher_(publisher) {
   httplib::Request unauthenticated;
   unauthenticated.path = "/v1/factory/tasks";
   if (!store_.github_client() || auth.validate(unauthenticated))
     throw std::invalid_argument("Factory service requires persistence and authentication");
+}
+
+FactoryResponse FactoryService::finalize_label_projection_(const std::string& id, json& task,
+                                                           FactoryResponse response) {
+  const auto state_label = task.value("state", std::string{});
+  const bool clarification = task.value("paused", false);
+  int attempts = 1;
+  if (task.contains("labelProjection") && task["labelProjection"].is_object())
+    attempts += task["labelProjection"].value("attempts", 0);
+  json projection = {{"state", state_label},
+                     {"clarification", clarification},
+                     {"attempts", attempts},
+                     {"status", "pending"},
+                     {"updatedAt", now_iso8601()}};
+  try {
+    const auto readback = store_.github_client()->apply_issue_labels(
+        task.value("repository", std::string{}), task.value("issue", 0), state_label,
+        clarification);
+    int state_count = 0;
+    bool has_state = false;
+    bool has_clarification = false;
+    for (const auto& label : readback) {
+      if (label.starts_with("state:")) {
+        ++state_count;
+        if (label == state_label) has_state = true;
+      }
+      if (label == "attention:clarification") has_clarification = true;
+    }
+    if (has_state && state_count == 1 && has_clarification == clarification)
+      projection["status"] = "applied";
+  } catch (const std::exception&) {
+    // Durable task state already exists; reconcile_labels retries projection.
+  }
+  task["labelProjection"] = projection;
+  try {
+    store_.update_factory_task(id, task);
+  } catch (const std::exception&) {
+    // Projection status remains recoverable from desired state vs. readback later.
+  }
+  response.body["labelProjection"] = projection;
+  return response;
+}
+
+FactoryResponse FactoryService::dispatch_outbox_(const std::string& id, json& task,
+                                                 FactoryResponse response) {
+  if (!publisher_ || !task.contains("outbox") || !task["outbox"].is_array()) return response;
+  if (!label_projection_applied(task)) return response;
+  const auto now = now_iso8601();
+  bool changed = false;
+  for (auto& entry : task["outbox"]) {
+    if (!is_admission_outbox(entry)) continue;
+    if (entry.value("id", std::string{}).empty()) {
+      entry["status"] = "superseded";
+      entry["supersededAt"] = now;
+      entry["supersededReason"] = "missing_id";
+      changed = true;
+      continue;
+    }
+    const int generation = entry.value("generation", 0);
+    const bool stale = generation != task.value("generation", 0) || task["claim"].is_null() ||
+                       task["claim"].value("generation", 0) != generation ||
+                       entry.value("role", "") != task["claim"].value("role", "") ||
+                       task.value("paused", false);
+    if (stale) {
+      entry["status"] = "superseded";
+      entry["supersededAt"] = now;
+      entry["supersededReason"] = "stale_admission";
+      changed = true;
+      continue;
+    }
+    const std::string role = entry.value("role", "");
+    const std::string subject = mesh_dispatch_subject("pipeline", role, task.value("id", id));
+    const json payload = {
+        {"schema", "hi/agamemnon/factory-dispatch/v1"},
+        {"taskId", task.value("id", id)},
+        {"repository", task.value("repository", "")},
+        {"issue", task.value("issue", 0)},
+        {"state", task.value("state", "")},
+        {"generation", generation},
+        {"attempt", task.value("attempt", 1)},
+        {"role", role},
+        {"rework", entry.value("rework", false)},
+        {"artifact", task.value("artifact", "")},
+        {"artifacts", task.value("artifacts", json::object())},
+        {"approvals", task.value("approvals", json::object())},
+        {"lastVerdict",
+         task.contains("verdicts") && task["verdicts"].is_array() && !task["verdicts"].empty()
+             ? task["verdicts"].back()
+             : json(nullptr)},
+        {"outboxId", entry.value("id", "")},
+    };
+    const std::string message_id = "factory-outbox-" + entry.value("id", "");
+    const bool published = publisher_->publish_durable(subject, payload.dump(), message_id);
+    entry["attempts"] = entry.value("attempts", 0) + 1;
+    entry["lastAttemptAt"] = now;
+    if (published) {
+      entry["status"] = "dispatched";
+      entry["dispatchedAt"] = now;
+      entry["subject"] = subject;
+      entry.erase("lastError");
+    } else {
+      entry["lastError"] = "publish_failed";
+    }
+    changed = true;
+    if (published) break;
+  }
+  if (!changed) return response;
+  task["updatedAt"] = now;
+  const auto admitted = response.body.is_object() && response.body.contains("admission")
+                            ? response.body["admission"]
+                            : json();
+  const auto labels = response.body.is_object() && response.body.contains("labelProjection")
+                          ? response.body["labelProjection"]
+                          : json();
+  auto updated = persist_update(store_, id, task);
+  if (updated.status != 200) return updated;
+  if (!admitted.is_null()) updated.body["admission"] = admitted;
+  if (!labels.is_null()) updated.body["labelProjection"] = labels;
+  return updated;
 }
 
 FactoryResponse FactoryService::create_task(const json& request) {
@@ -220,6 +427,11 @@ FactoryResponse FactoryService::create_task(const json& request) {
         {"artifactHistory", json::array()},
         {"approvals", {{"research", false}, {"plan", false}, {"implementation", false}}},
         {"paused", false},
+        {"labelProjection",
+         {{"state", state_label},
+          {"clarification", false},
+          {"attempts", 0},
+          {"status", "pending"}}},
         {"pendingAdmission", true},
         {"claim", nullptr},
         {"pendingQuestion", nullptr},
@@ -281,6 +493,8 @@ FactoryResponse FactoryService::record_artifact(const std::string& id, const jso
   if (task["claim"].value("generation", 0) != generation ||
       task.value("generation", 0) != generation)
     return failure(409, "stale_generation");
+  if (const char* lease_error = claim_lease_error(task, request, epoch_seconds_now()))
+    return failure(409, lease_error);
   bool allowed = false;
   const auto expected = expected_kind_for_role(task["claim"].value("role", ""), &allowed);
   if (!allowed || *kind != expected) return failure(409, "artifact_kind_mismatch");
@@ -383,25 +597,30 @@ FactoryResponse FactoryService::record_verdict(const std::string& id, const json
       break;
   }
   task["artifacts"][artifact_field(artifact_kind)] = verdict.artifact;
-  task["verdicts"].push_back({{"kind", verdict_kind_name(*kind)},
-                              {"state", label},
-                              {"artifactKind", artifact_kind_name(artifact_kind)},
-                              {"artifact", verdict.artifact},
-                              {"reviewer", verdict.reviewer},
-                              {"author", verdict.author},
-                              {"at", now}});
+  json verdict_record = {{"kind", verdict_kind_name(*kind)},
+                         {"state", label},
+                         {"artifactKind", artifact_kind_name(artifact_kind)},
+                         {"artifact", verdict.artifact},
+                         {"reviewer", verdict.reviewer},
+                         {"author", verdict.author},
+                         {"at", now}};
+  if (request.contains("findingsRef") && request["findingsRef"].is_string())
+    verdict_record["findingsRef"] = request["findingsRef"];
+  if (request.contains("findings") && !request["findings"].is_null())
+    verdict_record["findings"] = request["findings"];
+  task["verdicts"].push_back(std::move(verdict_record));
   task["transitions"].push_back(
       {{"from", previous_state}, {"to", label}, {"reason", "verdict"}, {"at", now}});
   task["pendingAdmission"] = true;
   task["claim"] = nullptr;
+  supersede_pending_outbox(task, "verdict", now);
   task["updatedAt"] = now;
-  return persist_update(store_, id, task);
+  auto response = persist_update(store_, id, task);
+  if (response.status == 200) return finalize_label_projection_(id, task, std::move(response));
+  return response;
 }
 
-FactoryResponse FactoryService::admit(const std::string& id, const json& /*request*/) {
-  std::lock_guard<std::mutex> lk(mutex_);
-  auto task = store_.get_factory_task(id);
-  if (task.is_null()) return failure(404, "task_not_found");
+FactoryResponse FactoryService::admit_locked_(const std::string& id, json& task) {
   if (task.value("paused", false)) return failure(409, "clarification_pending");
   if (!task.value("pendingAdmission", false)) return failure(409, "already_admitted");
   const auto state = parse_factory_state(task.value("state", ""));
@@ -421,12 +640,15 @@ FactoryResponse FactoryService::admit(const std::string& id, const json& /*reque
                    {"state", work_state},
                    {"at", now}};
   task["pendingAdmission"] = false;
+  supersede_pending_outbox(task, "new_admission", now);
   json admission_record = {{"id", "adm-" + generate_uuid()},
+                           {"kind", "admission"},
                            {"generation", generation},
                            {"role", role_name(route->role)},
                            {"state", work_state},
                            {"rework", route->is_rework},
                            {"status", "pending"},
+                           {"attempts", 0},
                            {"createdAt", now}};
   task["outbox"].push_back(admission_record);
   task["transitions"].push_back({{"from", previous_label},
@@ -435,11 +657,21 @@ FactoryResponse FactoryService::admit(const std::string& id, const json& /*reque
                                  {"at", now}});
   task["updatedAt"] = now;
   auto response = persist_update(store_, id, task);
-  if (response.status == 200) response.body["admission"] = admission_record;
-  return response;
+  if (response.status != 200) return response;
+  response.body["admission"] = admission_record;
+  response = finalize_label_projection_(id, task, std::move(response));
+  return dispatch_outbox_(id, task, std::move(response));
+}
+
+FactoryResponse FactoryService::admit(const std::string& id, const json& /*request*/) {
+  std::lock_guard<std::mutex> lk(mutex_);
+  auto task = store_.get_factory_task(id);
+  if (task.is_null()) return failure(404, "task_not_found");
+  return admit_locked_(id, task);
 }
 
 FactoryResponse FactoryService::submit_work_request(const std::string& id, const json& request) {
+  // Work requests are idempotent by client-supplied id; replay returns the stored projection.
   if (!request.is_object()) return failure(400, "invalid_request");
   const auto request_id = request.value("id", std::string{});
   if (!valid_identifier(request_id)) return failure(400, "missing_request_identity");
@@ -453,6 +685,7 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
   if (task["requests"].is_object() && task["requests"].contains(request_id))
     return {200, task["requests"][request_id]};
 
+  // Clarification requests only confirm a pending question for the current scope revision.
   if (*type == WorkRequestType::Clarification) {
     const auto clarification_id = request.value("clarificationId", std::string{});
     if (clarification_id.empty()) return failure(400, "missing_clarification");
@@ -466,6 +699,7 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
     return {201, stored_result};
   }
 
+  // Parse the finding scope before validation; rework requires a valid owner scope.
   std::optional<std::string> scope;
   if (*type == WorkRequestType::Rework) {
     scope = parse_finding_scope(request.value("scope", std::string{}))
@@ -492,6 +726,7 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
   claim.artifact = task.value("artifact", "");
   claim.claim_active = !task.value("paused", false) && !task["claim"].is_null();
 
+  // Validate identity, generation, stage, findings, and the active claim before mutation.
   const auto error = validate_work_request(work_request, claim);
   if (!error) return failure(503, "work_request_validation_unavailable");
   switch (*error) {
@@ -515,6 +750,8 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
 
   const auto now = now_iso8601();
   const auto previous_state = task.value("state", std::string{});
+  const bool previous_paused = task.value("paused", false);
+  // Apply the type-specific state transition and invalidate downstream approvals on rework.
   switch (*type) {
     case WorkRequestType::Rework: {
       if (!scope) return failure(400, "invalid_finding_scope");
@@ -540,6 +777,7 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
           {{"from", previous_state}, {"to", label}, {"reason", "rework_requested"}, {"at", now}});
       task["pendingAdmission"] = true;
       task["claim"] = nullptr;
+      supersede_pending_outbox(task, "rework_requested", now);
       break;
     }
     case WorkRequestType::Clarification: {
@@ -572,7 +810,12 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
   task["requests"][request_id] = stored_result;
   auto response = persist_update(store_, id, task);
   if (response.status != 200) return response;
-  return {201, stored_result};
+  FactoryResponse created{201, stored_result};
+  // Project labels when the state or pause flag changed so routing follows GitHub.
+  if (task.value("state", std::string{}) != previous_state ||
+      task.value("paused", false) != previous_paused)
+    return finalize_label_projection_(id, task, std::move(created));
+  return created;
 }
 
 FactoryResponse FactoryService::ask_clarification(const std::string& id, const json& request) {
@@ -594,6 +837,8 @@ FactoryResponse FactoryService::ask_clarification(const std::string& id, const j
     return failure(409, "clarification_pending");
   }
   if (task["claim"].is_null() || task.value("paused", false)) return failure(409, "claim_inactive");
+  if (const char* lease_error = claim_lease_error(task, request, epoch_seconds_now()))
+    return failure(409, lease_error);
 
   const auto now = now_iso8601();
   const std::string question_id = requested_id.empty() ? "Q-" + generate_uuid() : requested_id;
@@ -608,14 +853,16 @@ FactoryResponse FactoryService::ask_clarification(const std::string& id, const j
   task["paused"] = true;
   task["pendingAdmission"] = false;
   task["claim"] = nullptr;
+  supersede_pending_outbox(task, "clarification_asked", now);
   task["transitions"].push_back({{"from", task["state"]},
                                  {"to", task["state"]},
                                  {"reason", "clarification_asked"},
                                  {"at", now}});
   task["updatedAt"] = now;
   auto response = persist_update(store_, id, task);
-  if (response.status == 200) response.status = 201;
-  return response;
+  if (response.status != 200) return response;
+  response.status = 201;
+  return finalize_label_projection_(id, task, std::move(response));
 }
 
 FactoryResponse FactoryService::answer_clarification(const std::string& id,
@@ -679,16 +926,324 @@ FactoryResponse FactoryService::answer_clarification(const std::string& id,
   }
   task["pendingAdmission"] = true;
   task["claim"] = nullptr;
+  supersede_pending_outbox(task, "clarification_answered", now);
+  task["updatedAt"] = now;
+  auto response = persist_update(store_, id, task);
+  if (response.status == 200) return finalize_label_projection_(id, task, std::move(response));
+  return response;
+}
+
+FactoryResponse FactoryService::claim_task(const std::string& id, const json& request) {
+  if (!request.is_object()) return failure(400, "invalid_request");
+  if (!request.contains("generation") || !request["generation"].is_number_integer())
+    return failure(400, "missing_generation");
+  const int generation = request["generation"].get<int>();
+  const auto role = request.value("role", std::string{});
+  if (role.empty()) return failure(400, "missing_role");
+  const auto agent_id = request.value("agentId", std::string{});
+  const auto worker_id = request.value("workerId", std::string{});
+  const auto session_id = request.value("sessionId", std::string{});
+  if (!valid_identifier(agent_id) || !valid_identifier(worker_id) || !valid_identifier(session_id))
+    return failure(400, "missing_claim_identity");
+  int lease_seconds = 300;
+  if (request.contains("leaseSeconds")) {
+    if (!request["leaseSeconds"].is_number_integer()) return failure(400, "invalid_lease_seconds");
+    lease_seconds = request["leaseSeconds"].get<int>();
+  }
+  if (lease_seconds < 1 || lease_seconds > 3600) return failure(400, "invalid_lease_seconds");
+
+  std::lock_guard<std::mutex> lk(mutex_);
+  auto task = store_.get_factory_task(id);
+  if (task.is_null()) return failure(404, "task_not_found");
+  if (task.value("paused", false)) return failure(409, "clarification_pending");
+  if (task["claim"].is_null()) return failure(409, "claim_inactive");
+  if (task.value("generation", 0) != generation ||
+      task["claim"].value("generation", 0) != generation)
+    return failure(409, "stale_generation");
+  if (task["claim"].value("role", "") != role) return failure(409, "role_mismatch");
+  if (!label_projection_applied(task)) return failure(409, "label_projection_pending");
+  if (!admission_dispatched_for_generation(task, generation))
+    return failure(409, "admission_not_dispatched");
+
+  const auto now_epoch = epoch_seconds_now();
+  auto& claim = task["claim"];
+  const auto existing_lease = claim.value("leaseId", std::string{});
+  if (!existing_lease.empty() && claim.value("leaseExpiresAtEpoch", int64_t{0}) > now_epoch) {
+    const bool same_identity = claim.value("agentId", "") == agent_id &&
+                               claim.value("workerId", "") == worker_id &&
+                               claim.value("sessionId", "") == session_id;
+    if (!same_identity) return failure(409, "claim_leased");
+    return {200, projection(task)};
+  }
+
+  const auto now = now_iso8601();
+  const auto lease_id = "lease-" + generate_uuid();
+  const auto expires_epoch = now_epoch + lease_seconds;
+  claim["agentId"] = agent_id;
+  claim["workerId"] = worker_id;
+  claim["sessionId"] = session_id;
+  claim["leaseId"] = lease_id;
+  claim["leaseSeconds"] = lease_seconds;
+  claim["claimedAt"] = now;
+  claim["heartbeatAt"] = now;
+  claim["leaseExpiresAtEpoch"] = expires_epoch;
+  claim["leaseExpiresAt"] = iso8601_from_epoch(expires_epoch);
+  task["updatedAt"] = now;
+  task["transitions"].push_back(
+      {{"from", task["state"]},
+       {"to", task["state"]},
+       {"reason", existing_lease.empty() ? "worker_claimed" : "worker_claimed_after_expiry"},
+       {"at", now}});
+  return persist_update(store_, id, task);
+}
+
+FactoryResponse FactoryService::heartbeat_task(const std::string& id, const json& request) {
+  if (!request.is_object()) return failure(400, "invalid_request");
+  if (!request.contains("generation") || !request["generation"].is_number_integer())
+    return failure(400, "missing_generation");
+  const int generation = request["generation"].get<int>();
+  const auto lease_id = request.value("leaseId", std::string{});
+  if (lease_id.empty()) return failure(400, "missing_lease_id");
+
+  std::lock_guard<std::mutex> lk(mutex_);
+  auto task = store_.get_factory_task(id);
+  if (task.is_null()) return failure(404, "task_not_found");
+  if (task.value("paused", false)) return failure(409, "clarification_pending");
+  if (task["claim"].is_null()) return failure(409, "claim_inactive");
+  if (task.value("generation", 0) != generation ||
+      task["claim"].value("generation", 0) != generation)
+    return failure(409, "stale_generation");
+  if (task["claim"].value("leaseId", "") != lease_id) return failure(409, "claim_lease_mismatch");
+  if (request.contains("workerId") &&
+      (!request["workerId"].is_string() ||
+       request["workerId"].get<std::string>() != task["claim"].value("workerId", "")))
+    return failure(409, "claim_owner_mismatch");
+  const auto now_epoch = epoch_seconds_now();
+  if (task["claim"].value("leaseExpiresAtEpoch", int64_t{0}) <= now_epoch)
+    return failure(409, "claim_expired");
+
+  const int lease_seconds = task["claim"].value("leaseSeconds", 300);
+  const auto now = now_iso8601();
+  const auto expires_epoch = now_epoch + lease_seconds;
+  task["claim"]["heartbeatAt"] = now;
+  task["claim"]["leaseExpiresAtEpoch"] = expires_epoch;
+  task["claim"]["leaseExpiresAt"] = iso8601_from_epoch(expires_epoch);
   task["updatedAt"] = now;
   return persist_update(store_, id, task);
 }
 
+FactoryResponse FactoryService::release_task(const std::string& id, const json& request) {
+  if (!request.is_object()) return failure(400, "invalid_request");
+  if (!request.contains("generation") || !request["generation"].is_number_integer())
+    return failure(400, "missing_generation");
+  const int generation = request["generation"].get<int>();
+  const auto lease_id = request.value("leaseId", std::string{});
+  if (lease_id.empty()) return failure(400, "missing_lease_id");
+
+  std::lock_guard<std::mutex> lk(mutex_);
+  auto task = store_.get_factory_task(id);
+  if (task.is_null()) return failure(404, "task_not_found");
+  if (task.value("paused", false)) return failure(409, "clarification_pending");
+  if (task["claim"].is_null()) return failure(409, "claim_inactive");
+  if (task.value("generation", 0) != generation ||
+      task["claim"].value("generation", 0) != generation)
+    return failure(409, "stale_generation");
+  if (task["claim"].value("leaseId", "") != lease_id) return failure(409, "claim_lease_mismatch");
+  if (request.contains("workerId") &&
+      (!request["workerId"].is_string() ||
+       request["workerId"].get<std::string>() != task["claim"].value("workerId", "")))
+    return failure(409, "claim_owner_mismatch");
+  const auto now_epoch = epoch_seconds_now();
+  if (task["claim"].value("leaseExpiresAtEpoch", int64_t{0}) <= now_epoch)
+    return failure(409, "claim_expired");
+
+  const auto now = now_iso8601();
+  task["claim"].erase("agentId");
+  task["claim"].erase("workerId");
+  task["claim"].erase("sessionId");
+  task["claim"].erase("leaseId");
+  task["claim"].erase("leaseSeconds");
+  task["claim"].erase("claimedAt");
+  task["claim"].erase("heartbeatAt");
+  task["claim"].erase("leaseExpiresAtEpoch");
+  task["claim"].erase("leaseExpiresAt");
+  task["claim"]["releasedAt"] = now;
+  if (request.contains("reason") && request["reason"].is_string())
+    task["claim"]["releasedReason"] = request["reason"].get<std::string>();
+  task["transitions"].push_back(
+      {{"from", task["state"]}, {"to", task["state"]}, {"reason", "worker_released"}, {"at", now}});
+  task["updatedAt"] = now;
+  return persist_update(store_, id, task);
+}
+
+FactoryResponse FactoryService::handle_github_issue_event(const json& payload) {
+  const auto event = normalize_factory_issue_event(payload);
+  if (!event) return {200, {{"ignored", "unsupported_event"}}};
+  if (config_.allowed_repositories.empty() ||
+      std::find(config_.allowed_repositories.begin(), config_.allowed_repositories.end(),
+                event->repository) == config_.allowed_repositories.end())
+    return {200, {{"ignored", "repository_not_allowed"}}};
+  if (config_.factory_assignee.empty() ||
+      std::find(event->assignees.begin(), event->assignees.end(), config_.factory_assignee) ==
+          event->assignees.end())
+    return {200, {{"ignored", "not_assigned_to_factory"}}};
+  if (event->action == "closed") return {200, {{"ignored", "closed"}}};
+
+  LabelSetError label_error = LabelSetError::None;
+  const auto parsed = parse_factory_labels(event->labels, &label_error);
+  if (!parsed) {
+    switch (label_error) {
+      case LabelSetError::MissingState:
+        return {422, {{"error", "missing_state_label"}}};
+      case LabelSetError::DuplicateState:
+        return {422, {{"error", "duplicate_state_label"}}};
+      case LabelSetError::UnknownState:
+        return {422, {{"error", "unknown_state_label"}}};
+      default:
+        return {422, {{"error", "invalid_labels"}}};
+    }
+  }
+
+  if (const auto existing = store_.find_factory_task(event->repository, event->issue);
+      existing.has_value()) {
+    const auto existing_state = existing->value("state", std::string{});
+    const bool paused = existing->value("paused", false);
+    const auto expected_state = factory_state_label(parsed->state);
+    if (existing_state == expected_state && paused == parsed->clarification)
+      return {200,
+              {{"taskId", existing->value("id", std::string{})}, {"ignored", "already_current"}}};
+    return {200,
+            {{"taskId", existing->value("id", std::string{})},
+             {"ignored", "label_drift"},
+             {"taskState", existing_state}}};
+  }
+  if (parsed->state != FactoryState::NeedsResearch && parsed->state != FactoryState::NeedsPlan)
+    return {409, {{"error", "ineligible_state"}}};
+
+  const auto created = create_task(
+      {{"repository", event->repository}, {"issue", event->issue}, {"labels", event->labels}});
+  if (created.status != 201 && created.status != 200) return created;
+  const std::string id = created.body.value("id", "");
+  if (id.empty()) return {503, {{"error", "factory_persistence_uncertain"}}};
+  const auto admitted = admit(id, json::object());
+  if (admitted.status == 200)
+    return {200,
+            {{"taskId", id},
+             {"admitted", true},
+             {"state", admitted.body.value("state", std::string{})},
+             {"labelProjection", admitted.body.value("labelProjection", json::object())}}};
+  if (admitted.status == 409 && admitted.body.value("error", "") == "already_admitted")
+    return {200, {{"taskId", id}, {"admitted", true}}};
+  return admitted;
+}
+
+FactoryResponse FactoryService::reconcile_labels() {
+  std::lock_guard<std::mutex> lk(mutex_);
+  int checked = 0;
+  int applied = 0;
+  int pending = 0;
+  try {
+    auto listed = store_.list_factory_tasks();
+    for (auto task : listed["tasks"]) {
+      ++checked;
+      const auto id = task.value("id", std::string{});
+      const auto state_label = task.value("state", std::string{});
+      const bool clarification = task.value("paused", false);
+      const bool already_applied =
+          task.contains("labelProjection") && task["labelProjection"].is_object() &&
+          task["labelProjection"].value("status", "") == "applied" &&
+          task["labelProjection"].value("state", "") == state_label &&
+          task["labelProjection"].value("clarification", false) == clarification;
+      if (already_applied) {
+        ++applied;
+      } else {
+        const auto result = finalize_label_projection_(id, task, {200, projection(task)});
+        if (result.body.contains("labelProjection") &&
+            result.body["labelProjection"].value("status", "") == "applied")
+          ++applied;
+        else
+          ++pending;
+      }
+      if (publisher_) {
+        const auto dispatched = dispatch_outbox_(id, task, {200, projection(task)});
+        if (dispatched.status != 200) return dispatched;
+      }
+    }
+  } catch (const std::exception&) {
+    return failure(503, "factory_unavailable");
+  }
+  return {200, {{"checked", checked}, {"applied", applied}, {"pending", pending}}};
+}
+
+FactoryResponse FactoryService::reconcile_admissions() {
+  std::lock_guard<std::mutex> lk(mutex_);
+  int checked = 0;
+  int admitted_count = 0;
+  int pending = 0;
+  try {
+    auto listed = store_.list_factory_tasks();
+    for (auto task : listed["tasks"]) {
+      ++checked;
+      if (!task.value("pendingAdmission", false) || task.value("paused", false)) continue;
+      if (!label_projection_applied(task)) {
+        ++pending;
+        continue;
+      }
+      const auto state = parse_factory_state(task.value("state", ""));
+      if (!state || !admission_for_state(*state)) continue;
+      const auto id = task.value("id", std::string{});
+      const auto result = admit_locked_(id, task);
+      if (result.status == 200) {
+        ++admitted_count;
+      } else if (result.status != 409) {
+        return result;
+      }
+    }
+  } catch (const std::exception&) {
+    return failure(503, "factory_unavailable");
+  }
+  return {200, {{"checked", checked}, {"admitted", admitted_count}, {"pending", pending}}};
+}
+
+FactoryResponse FactoryService::reconcile_outbox() {
+  std::lock_guard<std::mutex> lk(mutex_);
+  int checked = 0;
+  int dispatched_count = 0;
+  int pending = 0;
+  try {
+    auto listed = store_.list_factory_tasks();
+    for (auto task : listed["tasks"]) {
+      ++checked;
+      const auto id = task.value("id", std::string{});
+      int before = 0;
+      if (task.contains("outbox") && task["outbox"].is_array()) {
+        for (const auto& entry : task["outbox"])
+          if (entry.is_object() && entry.value("status", "") == "dispatched") ++before;
+      }
+      const auto result = dispatch_outbox_(id, task, {200, projection(task)});
+      if (result.status != 200) return result;
+      int after = 0;
+      if (task.contains("outbox") && task["outbox"].is_array()) {
+        for (const auto& entry : task["outbox"])
+          if (entry.is_object() && entry.value("status", "") == "dispatched") ++after;
+      }
+      if (after > before) dispatched_count += after - before;
+      pending += pending_admission_count(task);
+    }
+  } catch (const std::exception&) {
+    return failure(503, "factory_unavailable");
+  }
+  return {200, {{"checked", checked}, {"dispatched", dispatched_count}, {"pending", pending}}};
+}
+
 void register_factory_routes(httplib::Server& server, std::shared_ptr<FactoryService> service) {
+  // Shared JSON reply helper stamps the API version header on every response.
   auto reply = [](httplib::Response& response, int status, const json& body) {
     response.status = status;
     response.set_header("X-API-Version", std::string(kVersion));
     response.set_content(body.dump(), "application/json");
   };
+  // Missing bodies parse as an empty object; malformed JSON returns nullopt.
   auto parse_body = [](const httplib::Request& request) -> std::optional<json> {
     if (request.body.empty()) return json::object();
     try {
@@ -698,6 +1253,7 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
     }
   };
 
+  // Task creation returns the stored task plus admission state.
   server.Post("/v1/factory/tasks", [service, reply, parse_body](const httplib::Request& request,
                                                                 httplib::Response& response) {
     if (!service) {
@@ -713,6 +1269,7 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
     reply(response, result.status, result.body);
   });
 
+  // Task listing accepts bounded limit and offset query parameters.
   server.Get("/v1/factory/tasks",
              [service, reply](const httplib::Request& request, httplib::Response& response) {
                if (!service) {
@@ -734,6 +1291,64 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
                reply(response, result.status, result.body);
              });
 
+  // Reconcile endpoints retry labels, admissions, and outbox dispatch independently.
+  server.Post("/v1/factory/reconcile-labels",
+              [service, reply](const httplib::Request&, httplib::Response& response) {
+                if (!service) {
+                  reply(response, 503, {{"error", "factory_unavailable"}});
+                  return;
+                }
+                const auto result = service->reconcile_labels();
+                reply(response, result.status, result.body);
+              });
+
+  server.Post("/v1/factory/reconcile-admissions",
+              [service, reply](const httplib::Request&, httplib::Response& response) {
+                if (!service) {
+                  reply(response, 503, {{"error", "factory_unavailable"}});
+                  return;
+                }
+                const auto result = service->reconcile_admissions();
+                reply(response, result.status, result.body);
+              });
+
+  server.Post("/v1/factory/reconcile-outbox",
+              [service, reply](const httplib::Request&, httplib::Response& response) {
+                if (!service) {
+                  reply(response, 503, {{"error", "factory_unavailable"}});
+                  return;
+                }
+                const auto result = service->reconcile_outbox();
+                reply(response, result.status, result.body);
+              });
+
+  // Combined reconcile runs the three idempotent repair passes in order.
+  server.Post("/v1/factory/reconcile", [service, reply](const httplib::Request&,
+                                                        httplib::Response& response) {
+    if (!service) {
+      reply(response, 503, {{"error", "factory_unavailable"}});
+      return;
+    }
+    const auto labels = service->reconcile_labels();
+    if (labels.status != 200) {
+      reply(response, labels.status, labels.body);
+      return;
+    }
+    const auto admissions = service->reconcile_admissions();
+    if (admissions.status != 200) {
+      reply(response, admissions.status, admissions.body);
+      return;
+    }
+    const auto outbox = service->reconcile_outbox();
+    if (outbox.status != 200) {
+      reply(response, outbox.status, outbox.body);
+      return;
+    }
+    reply(response, 200,
+          {{"labels", labels.body}, {"admissions", admissions.body}, {"outbox", outbox.body}});
+  });
+
+  // Per-task routes read and mutate one durable factory task by id.
   server.Get(R"(/v1/factory/tasks/([^/]+))",
              [service, reply](const httplib::Request& request, httplib::Response& response) {
                if (!service) {
@@ -744,6 +1359,7 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
                reply(response, result.status, result.body);
              });
 
+  // Worker routes record artifacts, verdicts, and WorkRequests for one task.
   server.Post(
       R"(/v1/factory/tasks/([^/]+)/artifacts)",
       [service, reply, parse_body](const httplib::Request& request, httplib::Response& response) {
@@ -808,6 +1424,56 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
         reply(response, result.status, result.body);
       });
 
+  // Lease routes claim, renew, and release worker ownership for the current generation.
+  server.Post(
+      R"(/v1/factory/tasks/([^/]+)/claim)",
+      [service, reply, parse_body](const httplib::Request& request, httplib::Response& response) {
+        if (!service) {
+          reply(response, 503, {{"error", "factory_unavailable"}});
+          return;
+        }
+        const auto body = parse_body(request);
+        if (!body) {
+          reply(response, 400, {{"error", "invalid_json"}});
+          return;
+        }
+        const auto result = service->claim_task(request.matches[1], *body);
+        reply(response, result.status, result.body);
+      });
+
+  server.Post(
+      R"(/v1/factory/tasks/([^/]+)/heartbeat)",
+      [service, reply, parse_body](const httplib::Request& request, httplib::Response& response) {
+        if (!service) {
+          reply(response, 503, {{"error", "factory_unavailable"}});
+          return;
+        }
+        const auto body = parse_body(request);
+        if (!body) {
+          reply(response, 400, {{"error", "invalid_json"}});
+          return;
+        }
+        const auto result = service->heartbeat_task(request.matches[1], *body);
+        reply(response, result.status, result.body);
+      });
+
+  server.Post(
+      R"(/v1/factory/tasks/([^/]+)/release)",
+      [service, reply, parse_body](const httplib::Request& request, httplib::Response& response) {
+        if (!service) {
+          reply(response, 503, {{"error", "factory_unavailable"}});
+          return;
+        }
+        const auto body = parse_body(request);
+        if (!body) {
+          reply(response, 400, {{"error", "invalid_json"}});
+          return;
+        }
+        const auto result = service->release_task(request.matches[1], *body);
+        reply(response, result.status, result.body);
+      });
+
+  // Clarification routes pause work on a question and accept its scoped answer.
   server.Post(
       R"(/v1/factory/tasks/([^/]+)/clarifications)",
       [service, reply, parse_body](const httplib::Request& request, httplib::Response& response) {
