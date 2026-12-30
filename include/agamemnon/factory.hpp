@@ -22,6 +22,8 @@ class NatsPublisher;
 struct FactoryConfig {
   std::string factory_assignee;
   std::vector<std::string> allowed_repositories;
+  int remediation_budget = 3;
+  std::string merge_identity;
 };
 
 struct FactoryResponse {
@@ -44,6 +46,7 @@ class FactoryService {
   FactoryResponse list_tasks(std::size_t limit, std::size_t offset);
   FactoryResponse record_artifact(const std::string& id, const nlohmann::json& request);
   FactoryResponse record_verdict(const std::string& id, const nlohmann::json& request);
+  FactoryResponse record_merge_receipt(const std::string& id, const nlohmann::json& request);
   FactoryResponse admit(const std::string& id, const nlohmann::json& request);
   FactoryResponse submit_work_request(const std::string& id, const nlohmann::json& request);
   FactoryResponse ask_clarification(const std::string& id, const nlohmann::json& request);

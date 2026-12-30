@@ -1,5 +1,6 @@
 #include "agamemnon/factory_pipeline.hpp"
 
+#include <algorithm>
 #include <array>
 #include <string>
 #include <vector>
@@ -10,10 +11,12 @@ namespace agamemnon::test {
 
 namespace {
 
-constexpr std::array<FactoryState, 9> kAllStates = {
-    FactoryState::NeedsResearch,      FactoryState::ResearchNoGo,     FactoryState::ResearchGo,
-    FactoryState::NeedsPlan,          FactoryState::PlanNoGo,         FactoryState::PlanGo,
-    FactoryState::ImplementationNoGo, FactoryState::ImplementationGo, FactoryState::Skip,
+constexpr std::array<FactoryState, 10> kAllStates = {
+    FactoryState::NeedsResearch,      FactoryState::ResearchNoGo,
+    FactoryState::ResearchGo,         FactoryState::NeedsPlan,
+    FactoryState::PlanNoGo,           FactoryState::PlanGo,
+    FactoryState::ImplementationNoGo, FactoryState::ImplementationGo,
+    FactoryState::NeedsHuman,         FactoryState::Skip,
 };
 
 Verdict make_verdict(VerdictKind kind, std::string artifact) {
@@ -57,6 +60,7 @@ TEST(FactoryPipelineTest, CanonicalLabelStringsMatchContract) {
   EXPECT_EQ(factory_state_label(FactoryState::PlanGo), "state:plan-go");
   EXPECT_EQ(factory_state_label(FactoryState::ImplementationNoGo), "state:implementation-no-go");
   EXPECT_EQ(factory_state_label(FactoryState::ImplementationGo), "state:implementation-go");
+  EXPECT_EQ(factory_state_label(FactoryState::NeedsHuman), "state:needs-human");
   EXPECT_EQ(factory_state_label(FactoryState::Skip), "state:skip");
 }
 
@@ -155,8 +159,9 @@ TEST(FactoryPipelineTest, ImplementationReworkReturnsToImplementationPoolUnderPl
   EXPECT_FALSE(green->is_rework);
 }
 
-TEST(FactoryPipelineTest, SkipAdmitsNoWork) {
+TEST(FactoryPipelineTest, SkipAndNeedsHumanAdmitNoWork) {
   EXPECT_FALSE(admission_for_state(FactoryState::Skip));
+  EXPECT_FALSE(admission_for_state(FactoryState::NeedsHuman));
 }
 
 TEST(FactoryPipelineTest, GoStatesNeverRouteBackToPlanning) {
@@ -188,6 +193,7 @@ TEST(FactoryPipelineTest, ActiveWorkStatesAreTheWorkRequestLabels) {
   EXPECT_FALSE(is_active_work_state(FactoryState::ResearchGo));
   EXPECT_FALSE(is_active_work_state(FactoryState::PlanNoGo));
   EXPECT_FALSE(is_active_work_state(FactoryState::ImplementationNoGo));
+  EXPECT_FALSE(is_active_work_state(FactoryState::NeedsHuman));
   EXPECT_FALSE(is_active_work_state(FactoryState::Skip));
 }
 
@@ -293,10 +299,18 @@ WorkRequest make_request(WorkRequestType type = WorkRequestType::Rework) {
   r.parent_task = "task-1";
   r.attempt_generation = "gen-3";
   r.requester_agent = "reviewer-agent";
+  r.requester_role = "implementation";
+  r.requester_session = "session-1";
+  r.requester_worker = "worker-1";
   r.type = type;
-  r.requested_stage = "state:plan-go";
+  r.requested_stage = "state:implementation-no-go";
+  r.requested_role = "implementation";
+  r.scope = "implementation";
+  r.requested_budget = 1;
   r.artifact = "head-abc";
   r.findings_ref = "review-7";
+  r.causation_id = "cause-1";
+  r.correlation_id = "task-1";
   return r;
 }
 }  // namespace
@@ -351,6 +365,57 @@ TEST(FactoryPipelineTest, RequestIdentityAndTypeRequirementsAreEnforced) {
   WorkRequest child = make_request(WorkRequestType::Child);
   child.findings_ref.clear();
   EXPECT_EQ(validate_work_request(child, claim), WorkRequestError::None);
+}
+
+TEST(FactoryPipelineTest, WorkRequestRequiresRequesterRoleScopeBudgetAndTracing) {
+  const ClaimContext claim{"gen-3",          "head-abc",  true,       "implementation",
+                           "reviewer-agent", "session-1", "worker-1", 1};
+
+  WorkRequest missing_requester = make_request();
+  missing_requester.requester_session.clear();
+  EXPECT_EQ(validate_work_request(missing_requester, claim), WorkRequestError::MissingRequester);
+
+  WorkRequest wrong_requester = make_request();
+  wrong_requester.requester_worker = "other-worker";
+  EXPECT_EQ(validate_work_request(wrong_requester, claim), WorkRequestError::RequesterMismatch);
+
+  WorkRequest fresh_review_context = make_request();
+  fresh_review_context.requester_agent = "reviewer-agent:review-session";
+  fresh_review_context.requester_session = "review-session";
+  EXPECT_EQ(validate_work_request(fresh_review_context, claim), WorkRequestError::None);
+
+  WorkRequest wrong_role = make_request();
+  wrong_role.requester_role = "plan";
+  EXPECT_EQ(validate_work_request(wrong_role, claim), WorkRequestError::RoleMismatch);
+
+  WorkRequest unknown_role = make_request();
+  unknown_role.requested_role = "bogus";
+  EXPECT_EQ(validate_work_request(unknown_role, claim), WorkRequestError::UnknownRole);
+
+  WorkRequest missing_scope = make_request();
+  missing_scope.scope.clear();
+  EXPECT_EQ(validate_work_request(missing_scope, claim), WorkRequestError::MissingScope);
+
+  WorkRequest missing_tracing = make_request();
+  missing_tracing.causation_id.clear();
+  EXPECT_EQ(validate_work_request(missing_tracing, claim), WorkRequestError::MissingTracing);
+
+  WorkRequest invalid_budget = make_request();
+  invalid_budget.requested_budget = 0;
+  EXPECT_EQ(validate_work_request(invalid_budget, claim), WorkRequestError::InvalidBudget);
+
+  WorkRequest over_budget = make_request();
+  over_budget.requested_budget = 2;
+  EXPECT_EQ(validate_work_request(over_budget, claim), WorkRequestError::BudgetExceeded);
+
+  WorkRequest plan_request = make_request();
+  plan_request.requested_stage = "state:plan-no-go";
+  plan_request.requested_role = "plan";
+  EXPECT_EQ(validate_work_request(plan_request, claim), WorkRequestError::None);
+
+  ClaimContext expired = claim;
+  expired.claim_expired = true;
+  EXPECT_EQ(validate_work_request(make_request(), expired), WorkRequestError::ClaimExpired);
 }
 
 // ── Clarification pause/resume ──────────────────────────────────────────────
@@ -412,6 +477,120 @@ TEST(FactoryPipelineTest, AnswerForDifferentQuestionOrScopeIsRejected) {
   EXPECT_FALSE(resolve_clarification_answer(question, {"Q-42", "scope-digest-2", false}, &error)
                    .has_value());
   EXPECT_EQ(error, ClarificationAnswerError::ScopeMismatch);
+}
+
+TEST(FactoryPipelineTest, LowRiskMergePolicyAllowsOrdinaryPaths) {
+  const auto decision = classify_merge_risk({"src/app.cpp", "tests/test_app.cpp"});
+  EXPECT_TRUE(decision.autonomous);
+  EXPECT_TRUE(decision.reasons.empty());
+}
+
+TEST(FactoryPipelineTest, MergePolicyDeniesProtectedSecretAndInvalidPaths) {
+  EXPECT_FALSE(classify_merge_risk({}).autonomous);
+  EXPECT_FALSE(classify_merge_risk({"docs/adr/027-contract.md"}).autonomous);
+  EXPECT_FALSE(classify_merge_risk({".github/workflows/ci.yml"}).autonomous);
+  EXPECT_FALSE(classify_merge_risk({"configs/nats/server.conf"}).autonomous);
+  EXPECT_FALSE(classify_merge_risk({"configs/nomad/client.hcl"}).autonomous);
+  EXPECT_FALSE(classify_merge_risk({".gitmodules"}).autonomous);
+  EXPECT_FALSE(classify_merge_risk({"deploy/credentials.json"}).autonomous);
+  EXPECT_FALSE(classify_merge_risk({"secrets/token.txt"}).autonomous);
+  EXPECT_FALSE(classify_merge_risk({".secrets/config"}).autonomous);
+  EXPECT_FALSE(classify_merge_risk({"config/app-secret.json"}).autonomous);
+  EXPECT_FALSE(classify_merge_risk({"certs/server.key"}).autonomous);
+  EXPECT_FALSE(classify_merge_risk({"../outside.txt"}).autonomous);
+  EXPECT_FALSE(classify_merge_risk({"src/ok.cpp"}, true).autonomous);
+  EXPECT_FALSE(classify_merge_risk({"infra/main.tf"}, false, {"infra/"}).autonomous);
+}
+
+TEST(FactoryPipelineTest, MergeGateAcceptsVerifiedMergedDelivery) {
+  MergeGateReadback readback;
+  readback.head_sha = std::string(40, 'a');
+  readback.merge_commit_sha = std::string(40, 'b');
+  readback.merged = true;
+  readback.required_signatures = true;
+  readback.signature_valid = true;
+  readback.requires_merge_queue = true;
+  readback.merge_queue_used = true;
+  readback.required_checks = {"lint", "unit-tests"};
+  readback.checks = {{"lint", "COMPLETED", "SUCCESS"},
+                     {"unit-tests", "COMPLETED", "SUCCESS"},
+                     {"optional", "COMPLETED", "SKIPPED"}};
+  const auto decision =
+      evaluate_merge_gate(readback, std::string(40, 'a'), std::string(40, 'b'), "factory-bot");
+  EXPECT_TRUE(decision.approved);
+  EXPECT_TRUE(decision.reasons.empty());
+}
+
+TEST(FactoryPipelineTest, MergeGateDeniesUnverifiedChecksThreadsAndSignatures) {
+  MergeGateReadback readback;
+  readback.head_sha = std::string(40, 'a');
+  readback.merge_commit_sha = std::string(40, 'b');
+  readback.merged = true;
+  readback.required_checks = {"lint", "deploy"};
+  readback.checks = {{"lint", "IN_PROGRESS", ""}, {"deploy", "COMPLETED", "FAILURE"}};
+  readback.checks_complete = false;
+  readback.unresolved_review_threads = 1;
+  readback.review_threads_complete = false;
+  readback.required_signatures = true;
+  readback.requires_merge_queue = true;
+  const auto decision = evaluate_merge_gate(readback, std::string(40, 'a'), std::string(40, 'c'));
+  EXPECT_FALSE(decision.approved);
+  const std::vector<std::string> reasons = decision.reasons;
+  EXPECT_NE(std::find(reasons.begin(), reasons.end(), "merge_sha_mismatch"), reasons.end());
+  EXPECT_NE(std::find(reasons.begin(), reasons.end(), "checks_incomplete"), reasons.end());
+  EXPECT_NE(std::find(reasons.begin(), reasons.end(), "required_check_failed:lint"), reasons.end());
+  EXPECT_NE(std::find(reasons.begin(), reasons.end(), "required_check_failed:deploy"),
+            reasons.end());
+  EXPECT_NE(std::find(reasons.begin(), reasons.end(), "unresolved_review_threads"), reasons.end());
+  EXPECT_NE(std::find(reasons.begin(), reasons.end(), "review_threads_incomplete"), reasons.end());
+  EXPECT_NE(std::find(reasons.begin(), reasons.end(), "signature_required"), reasons.end());
+  EXPECT_NE(std::find(reasons.begin(), reasons.end(), "merge_queue_required"), reasons.end());
+}
+
+TEST(FactoryPipelineTest, MergeGateDeniesMissingChecksAndStaleHead) {
+  MergeGateReadback readback;
+  readback.head_sha = std::string(40, 'a');
+  readback.merged = false;
+  readback.required_checks = {"lint"};
+  const auto decision = evaluate_merge_gate(readback, std::string(40, 'a'));
+  EXPECT_FALSE(decision.approved);
+  const std::vector<std::string> reasons = decision.reasons;
+  EXPECT_NE(std::find(reasons.begin(), reasons.end(), "pull_request_not_merged"), reasons.end());
+  EXPECT_NE(std::find(reasons.begin(), reasons.end(), "required_check_missing:lint"),
+            reasons.end());
+  readback.merged = true;
+  readback.checks = {{"lint", "COMPLETED", "SKIPPED"}};
+  EXPECT_TRUE(evaluate_merge_gate(readback, std::string(40, 'a')).approved);
+  EXPECT_FALSE(evaluate_merge_gate(readback, std::string(40, 'd')).approved);
+}
+
+TEST(FactoryPipelineTest, MergeGateDeniesUnownedAutoMergeAndMissingReviews) {
+  MergeGateReadback readback;
+  readback.head_sha = std::string(40, 'a');
+  readback.merge_commit_sha = std::string(40, 'b');
+  readback.merged = true;
+  readback.auto_merge_enabled = true;
+  readback.auto_merge_actor = "someone-else";
+  readback.required_approving_reviews = 1;
+  readback.approving_reviews = 0;
+  readback.reviews_complete = false;
+  const auto denied =
+      evaluate_merge_gate(readback, std::string(40, 'a'), std::string(40, 'b'), "factory-bot");
+  EXPECT_FALSE(denied.approved);
+  const std::vector<std::string> reasons = denied.reasons;
+  EXPECT_NE(std::find(reasons.begin(), reasons.end(), "auto_merge_owner_mismatch"), reasons.end());
+  EXPECT_NE(std::find(reasons.begin(), reasons.end(), "required_reviews_missing"), reasons.end());
+  EXPECT_NE(std::find(reasons.begin(), reasons.end(), "reviews_incomplete"), reasons.end());
+
+  readback.auto_merge_actor = "factory-bot";
+  readback.approving_reviews = 1;
+  readback.reviews_complete = true;
+  EXPECT_TRUE(
+      evaluate_merge_gate(readback, std::string(40, 'a'), std::string(40, 'b'), "factory-bot")
+          .approved);
+  EXPECT_FALSE(evaluate_merge_gate(readback, std::string(40, 'a'), std::string(40, 'b')).approved);
+  readback.auto_merge_enabled = false;
+  EXPECT_TRUE(evaluate_merge_gate(readback, std::string(40, 'a'), std::string(40, 'b')).approved);
 }
 
 }  // namespace agamemnon::test

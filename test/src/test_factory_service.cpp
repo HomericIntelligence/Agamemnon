@@ -64,8 +64,9 @@ std::string create_id(Env& env, const json& request = task_request()) {
   return created.body.value("id", "");
 }
 
-json admitted_with_artifact(FactoryEnv& env, const std::string& artifact_kind,
-                            const std::string& artifact, const json& request = task_request()) {
+template <typename Env>
+json admitted_with_artifact(Env& env, const std::string& artifact_kind, const std::string& artifact,
+                            const json& request = task_request()) {
   const auto id = create_id(env, request);
   const auto admitted = env.service->admit(id, json::object());
   EXPECT_EQ(admitted.status, 200) << admitted.body.dump();
@@ -76,10 +77,11 @@ json admitted_with_artifact(FactoryEnv& env, const std::string& artifact_kind,
   return {{"id", id}, {"generation", generation}};
 }
 
-json drive_to_pr_head(FactoryEnv& env, const json& request = task_request()) {
+template <typename Env>
+json drive_to_pr_head(Env& env, const json& request = task_request()) {
   const auto research =
       admitted_with_artifact(env, "research-digest", "sha256:research-1", request);
-  const auto id = research["id"].get<std::string>();
+  const auto id = research["id"].template get<std::string>();
 
   const auto research_go = env.service->record_verdict(id, {{"kind", "research-go"},
                                                             {"artifact", "sha256:research-1"},
@@ -137,8 +139,21 @@ std::string signed_body_hmac(std::string_view secret, std::string_view body) {
   return "sha256=" + out.str();
 }
 
+std::string requested_stage_for_scope(const std::string& scope) {
+  if (scope == "implementation") return "state:implementation-no-go";
+  if (scope == "plan") return "state:plan-no-go";
+  return "state:research-no-go";
+}
+
+std::string requested_role_for_scope(const std::string& scope) {
+  if (scope == "implementation") return "implementation";
+  if (scope == "plan") return "plan";
+  return "research";
+}
+
 json rework_request(const std::string& id, const std::string& request_id, const std::string& scope,
-                    const std::string& generation, const std::string& head) {
+                    const std::string& generation, const std::string& head,
+                    const std::string& requester_role = "implementation") {
   return {{"id", request_id},
           {"type", "rework"},
           {"repository", "HomericIntelligence/Odysseus"},
@@ -146,9 +161,17 @@ json rework_request(const std::string& id, const std::string& request_id, const 
           {"parentTask", id},
           {"attemptGeneration", generation},
           {"requester", "review-worker"},
-          {"artifact", head},
+          {"requesterRole", requester_role},
+          {"requesterSession", "review-session"},
+          {"requesterWorker", "review-worker"},
+          {"requestedStage", requested_stage_for_scope(scope)},
+          {"requestedRole", requested_role_for_scope(scope)},
           {"scope", scope},
-          {"findingsRef", "reviews/" + request_id}};
+          {"requestedBudget", 1},
+          {"artifact", head},
+          {"findingsRef", "reviews/" + request_id},
+          {"causationId", "dispatch-" + generation},
+          {"correlationId", id}};
 }
 
 struct ControlledPublisher : FakeNatsPublisher {
@@ -540,6 +563,27 @@ TEST(FactoryServiceWorkerLease, HeartbeatAndExpiryFenceStaleWorkerTakeover) {
       id, {{"generation", generation}, {"leaseId", lease_id}, {"workerId", "worker-1"}});
   ASSERT_EQ(expired_release.status, 409);
   EXPECT_EQ(expired_release.body["error"], "claim_expired");
+  const auto expired_request = env.service->submit_work_request(
+      id, {{"id", "wr-expired"},
+           {"type", "rework"},
+           {"repository", "HomericIntelligence/Odysseus"},
+           {"issue", 27},
+           {"parentTask", id},
+           {"attemptGeneration", std::to_string(generation)},
+           {"requester", "worker-1:review"},
+           {"requesterRole", "research"},
+           {"requesterSession", "review-session"},
+           {"requesterWorker", "worker-1"},
+           {"requestedStage", "state:research-no-go"},
+           {"requestedRole", "research"},
+           {"scope", "requirements"},
+           {"requestedBudget", 1},
+           {"artifact", ""},
+           {"findingsRef", "findings/expired"},
+           {"causationId", "dispatch-" + std::to_string(generation)},
+           {"correlationId", id}});
+  ASSERT_EQ(expired_request.status, 409);
+  EXPECT_EQ(expired_request.body["error"], "claim_expired");
 
   const auto reclaimed = env.service->claim_task(id, {{"generation", generation},
                                                       {"role", "research"},
@@ -962,6 +1006,46 @@ TEST(FactoryServiceVerdicts, BindToCurrentArtifactAndEnforceIndependentReviewer)
   EXPECT_EQ(unknown.body["error"], "invalid_verdict_kind");
 }
 
+TEST(FactoryServiceVerdicts, DurableVerdictIdentityReplaysAndRejectsConflicts) {
+  FactoryEnv env;
+  const auto task = admitted_with_artifact(env, "research-digest", "sha256:research-1");
+  const auto id = task["id"].get<std::string>();
+  const json request = {{"verdictId", "verdict-1"},
+                        {"kind", "research-go"},
+                        {"artifact", "sha256:research-1"},
+                        {"reviewer", "reviewer-1"},
+                        {"author", "research-worker"}};
+  const auto accepted = env.service->record_verdict(id, request);
+  ASSERT_EQ(accepted.status, 200) << accepted.body.dump();
+  ASSERT_EQ(accepted.body["verdicts"].size(), 1u);
+  EXPECT_EQ(accepted.body["verdicts"][0]["verdictId"], "verdict-1");
+  EXPECT_EQ(accepted.body["verdicts"][0]["stage"], "research");
+  EXPECT_EQ(accepted.body["verdicts"][0]["generation"], 2);
+
+  const auto replay = env.service->record_verdict(id, request);
+  ASSERT_EQ(replay.status, 200) << replay.body.dump();
+  EXPECT_EQ(replay.body["state"], "state:research-go");
+  EXPECT_EQ(replay.body["verdicts"].size(), 1u);
+
+  auto conflict = request;
+  conflict["kind"] = "research-no-go";
+  const auto conflict_response = env.service->record_verdict(id, conflict);
+  EXPECT_EQ(conflict_response.status, 409);
+  EXPECT_EQ(conflict_response.body["error"], "verdict_conflict");
+
+  auto duplicate = request;
+  duplicate["verdictId"] = "verdict-2";
+  const auto duplicate_response = env.service->record_verdict(id, duplicate);
+  EXPECT_EQ(duplicate_response.status, 409);
+  EXPECT_EQ(duplicate_response.body["error"], "duplicate_verdict");
+
+  auto invalid = request;
+  invalid["verdictId"] = "bad id";
+  const auto invalid_response = env.service->record_verdict(id, invalid);
+  EXPECT_EQ(invalid_response.status, 400);
+  EXPECT_EQ(invalid_response.body["error"], "invalid_verdict_id");
+}
+
 TEST(FactoryServiceVerdicts, DriveRoleHandoffAcrossResearchPlanImplementationAndGreen) {
   FactoryEnv env;
   const auto head = drive_to_pr_head(env);
@@ -1084,7 +1168,7 @@ TEST(FactoryServiceRework, RejectsMissingIdentityFindingsScopeClaimAndArtifactDr
   missing_scope.erase("scope");
   const auto bad_scope = env.service->submit_work_request(active_id, missing_scope);
   EXPECT_EQ(bad_scope.status, 400);
-  EXPECT_EQ(bad_scope.body["error"], "invalid_finding_scope");
+  EXPECT_EQ(bad_scope.body["error"], "missing_scope");
 
   const auto drift = env.service->submit_work_request(
       active_id, rework_request(active_id, "wr-drift", "implementation", "4", "different-head"));
@@ -1095,6 +1179,107 @@ TEST(FactoryServiceRework, RejectsMissingIdentityFindingsScopeClaimAndArtifactDr
       env.service->submit_work_request(active_id, {{"id", "wr-t"}, {"type", "bogus"}});
   EXPECT_EQ(unknown_type.status, 400);
   EXPECT_EQ(unknown_type.body["error"], "invalid_request_type");
+
+  auto missing_requester = rework_request(active_id, "wr-mr", "implementation", "4", head["head"]);
+  missing_requester.erase("requesterSession");
+  const auto missing_requester_response =
+      env.service->submit_work_request(active_id, missing_requester);
+  EXPECT_EQ(missing_requester_response.status, 400);
+  EXPECT_EQ(missing_requester_response.body["error"], "missing_requester_identity");
+
+  auto wrong_requester_role =
+      rework_request(active_id, "wr-rr", "implementation", "4", head["head"], "plan");
+  const auto wrong_requester_role_response =
+      env.service->submit_work_request(active_id, wrong_requester_role);
+  EXPECT_EQ(wrong_requester_role_response.status, 409);
+  EXPECT_EQ(wrong_requester_role_response.body["error"], "role_mismatch");
+
+  auto wrong_requested_role =
+      rework_request(active_id, "wr-rq", "implementation", "4", head["head"]);
+  wrong_requested_role["requestedRole"] = "plan";
+  const auto wrong_requested_role_response =
+      env.service->submit_work_request(active_id, wrong_requested_role);
+  EXPECT_EQ(wrong_requested_role_response.status, 409);
+  EXPECT_EQ(wrong_requested_role_response.body["error"], "role_mismatch");
+
+  auto missing_tracing = rework_request(active_id, "wr-mt", "implementation", "4", head["head"]);
+  missing_tracing.erase("causationId");
+  const auto missing_tracing_response =
+      env.service->submit_work_request(active_id, missing_tracing);
+  EXPECT_EQ(missing_tracing_response.status, 400);
+  EXPECT_EQ(missing_tracing_response.body["error"], "missing_tracing");
+
+  auto missing_budget = rework_request(active_id, "wr-mb", "implementation", "4", head["head"]);
+  missing_budget["requestedBudget"] = 0;
+  const auto missing_budget_response = env.service->submit_work_request(active_id, missing_budget);
+  EXPECT_EQ(missing_budget_response.status, 400);
+  EXPECT_EQ(missing_budget_response.body["error"], "invalid_requested_budget");
+
+  auto over_budget = rework_request(active_id, "wr-ob", "implementation", "4", head["head"]);
+  over_budget["requestedBudget"] = 4;
+  const auto over_budget_response = env.service->submit_work_request(active_id, over_budget);
+  EXPECT_EQ(over_budget_response.status, 409);
+  EXPECT_EQ(over_budget_response.body["error"], "request_budget_exceeded");
+
+  auto first = rework_request(active_id, "wr-eq-1", "implementation", "4", head["head"]);
+  const auto accepted = env.service->submit_work_request(active_id, first);
+  ASSERT_EQ(accepted.status, 201) << accepted.body.dump();
+  ASSERT_TRUE(accepted.body.contains("workRequestRecords"));
+  EXPECT_EQ(accepted.body["workRequestRecords"]["wr-eq-1"]["requestedBudget"], 1);
+  auto equivalent = first;
+  equivalent["id"] = "wr-eq-2";
+  const auto equivalent_response = env.service->submit_work_request(active_id, equivalent);
+  EXPECT_EQ(equivalent_response.status, 409);
+  EXPECT_EQ(equivalent_response.body["error"], "equivalent_request_active");
+}
+
+TEST(FactoryServiceRework, FreshReviewSessionUnderClaimWorkerIsAccepted) {
+  FactoryOutboxEnv env;
+  const auto head = drive_to_pr_head(env);
+  const auto id = head["id"].get<std::string>();
+  const auto claimed = env.service->claim_task(id, {{"generation", 4},
+                                                    {"role", "implementation"},
+                                                    {"agentId", "worker-1-implementation"},
+                                                    {"workerId", "worker-1"},
+                                                    {"sessionId", "worker-1-stage-session"},
+                                                    {"leaseSeconds", 60}});
+  ASSERT_EQ(claimed.status, 200) << claimed.body.dump();
+
+  auto request = rework_request(id, "wr-fresh", "implementation", "4", head["head"]);
+  request["requester"] = "worker-1:worker-1-review-session";
+  request["requesterSession"] = "worker-1-review-session";
+  request["requesterWorker"] = "worker-1";
+  const auto accepted = env.service->submit_work_request(id, request);
+  ASSERT_EQ(accepted.status, 201) << accepted.body.dump();
+  EXPECT_EQ(accepted.body["state"], "state:implementation-no-go");
+  ASSERT_EQ(accepted.body["verdicts"].size(), 3u);
+  const auto& verdict = accepted.body["verdicts"][2];
+  EXPECT_EQ(verdict["verdictId"], "rework-wr-fresh");
+  EXPECT_EQ(verdict["stage"], "implementation");
+  EXPECT_EQ(verdict["generation"], 4);
+  EXPECT_EQ(verdict["attempt"], 1);
+  EXPECT_EQ(verdict["role"], "implementation");
+  EXPECT_EQ(verdict["artifactKind"], "pr-head");
+
+  FactoryOutboxEnv other_env;
+  const auto other_head = drive_to_pr_head(other_env);
+  const auto other_id = other_head["id"].get<std::string>();
+  const auto other_claim =
+      other_env.service->claim_task(other_id, {{"generation", 4},
+                                               {"role", "implementation"},
+                                               {"agentId", "worker-1-implementation"},
+                                               {"workerId", "worker-1"},
+                                               {"sessionId", "worker-1-stage-session"},
+                                               {"leaseSeconds", 60}});
+  ASSERT_EQ(other_claim.status, 200) << other_claim.body.dump();
+  auto wrong_worker =
+      rework_request(other_id, "wr-other", "implementation", "4", other_head["head"]);
+  wrong_worker["requester"] = "worker-2:review";
+  wrong_worker["requesterSession"] = "review";
+  wrong_worker["requesterWorker"] = "worker-2";
+  const auto rejected = other_env.service->submit_work_request(other_id, wrong_worker);
+  EXPECT_EQ(rejected.status, 409);
+  EXPECT_EQ(rejected.body["error"], "requester_mismatch");
 }
 
 TEST(FactoryServiceClarification, PausesClaimAndResumesOnlyScopedAnswer) {
@@ -1158,8 +1343,13 @@ TEST(FactoryServiceClarification, PausesClaimAndResumesOnlyScopedAnswer) {
   EXPECT_EQ(answered.body["questions"][0]["outcome"], "resumed");
 
   const auto late = env.service->answer_clarification(id, "Q-1", {{"scopeRevision", "rev-1"}});
-  EXPECT_EQ(late.status, 409);
-  EXPECT_EQ(late.body["error"], "question_not_pending");
+  EXPECT_EQ(late.status, 200);
+  EXPECT_EQ(late.body["state"], "state:needs-research");
+  EXPECT_EQ(late.body["questions"].size(), 1u);
+  const auto conflicting_replay = env.service->answer_clarification(
+      id, "Q-1", {{"scopeRevision", "rev-1"}, {"changesRequirements", true}});
+  EXPECT_EQ(conflicting_replay.status, 409);
+  EXPECT_EQ(conflicting_replay.body["error"], "question_not_pending");
 }
 
 TEST(FactoryServiceClarification, RequirementsChangeReroutesAndInvalidatesAllApprovals) {
@@ -1742,6 +1932,278 @@ TEST(FactoryRoutesUnconfigured, ReturnsServiceUnavailableWhenNoServiceIsWired) {
   EXPECT_EQ(json::parse(response->body)["error"], "factory_unavailable");
   server.stop();
   thread.join();
+}
+
+TEST(FactoryServiceVerdicts, EnforceActiveClaimGenerationLeaseOwnerAndRole) {
+  FactoryOutboxEnv env;
+  const auto id = create_id(env);
+  const auto admitted = env.service->admit(id, json::object());
+  ASSERT_EQ(admitted.status, 200) << admitted.body.dump();
+  const int generation = admitted.body.value("generation", 0);
+  const auto claimed = env.service->claim_task(id, {{"generation", generation},
+                                                    {"role", "research"},
+                                                    {"agentId", "agent-1"},
+                                                    {"workerId", "worker-1"},
+                                                    {"sessionId", "session-1"},
+                                                    {"leaseSeconds", 60}});
+  ASSERT_EQ(claimed.status, 200) << claimed.body.dump();
+  const auto lease_id = claimed.body["claim"].value("leaseId", "");
+  const auto artifact = env.service->record_artifact(id, {{"artifactKind", "research-digest"},
+                                                          {"artifact", "sha256:r"},
+                                                          {"generation", generation},
+                                                          {"leaseId", lease_id},
+                                                          {"workerId", "worker-1"}});
+  ASSERT_EQ(artifact.status, 200) << artifact.body.dump();
+
+  const auto base = json{{"kind", "research-go"},
+                         {"artifact", "sha256:r"},
+                         {"reviewer", "reviewer-1"},
+                         {"author", "author-1"}};
+  const auto missing_generation = env.service->record_verdict(id, base);
+  EXPECT_EQ(missing_generation.status, 400);
+  EXPECT_EQ(missing_generation.body["error"], "missing_generation");
+
+  auto request = base;
+  request["generation"] = generation;
+  request["leaseId"] = "lease-wrong";
+  request["workerId"] = "worker-1";
+  const auto wrong_lease = env.service->record_verdict(id, request);
+  EXPECT_EQ(wrong_lease.status, 409);
+  EXPECT_EQ(wrong_lease.body["error"], "claim_lease_mismatch");
+
+  request["leaseId"] = lease_id;
+  request["workerId"] = "worker-2";
+  const auto wrong_owner = env.service->record_verdict(id, request);
+  EXPECT_EQ(wrong_owner.status, 409);
+  EXPECT_EQ(wrong_owner.body["error"], "claim_owner_mismatch");
+
+  request["workerId"] = "worker-1";
+  request["generation"] = generation - 1;
+  const auto stale = env.service->record_verdict(id, request);
+  EXPECT_EQ(stale.status, 409);
+  EXPECT_EQ(stale.body["error"], "stale_generation");
+
+  request["generation"] = generation;
+  request["kind"] = "plan-go";
+  const auto wrong_role = env.service->record_verdict(id, request);
+  EXPECT_EQ(wrong_role.status, 409);
+  EXPECT_EQ(wrong_role.body["error"], "role_mismatch");
+
+  request["kind"] = "research-go";
+  const auto accepted = env.service->record_verdict(id, request);
+  ASSERT_EQ(accepted.status, 200) << accepted.body.dump();
+  EXPECT_EQ(accepted.body["state"], "state:research-go");
+  EXPECT_TRUE(accepted.body["claim"].is_null());
+
+  const auto duplicate = env.service->record_verdict(id, request);
+  EXPECT_EQ(duplicate.status, 409);
+  EXPECT_EQ(duplicate.body["error"], "duplicate_verdict");
+}
+
+TEST(FactoryServiceVerdicts, NoGoVerdictsExhaustRemediationBudgetToNeedsHuman) {
+  FactoryEnv env;
+  const auto id = create_id(env);
+  auto admitted = env.service->admit(id, json::object());
+  ASSERT_EQ(admitted.status, 200) << admitted.body.dump();
+  int generation = admitted.body.value("generation", 0);
+  const auto artifact = env.service->record_artifact(
+      id,
+      {{"artifactKind", "research-digest"}, {"artifact", "sha256:r"}, {"generation", generation}});
+  ASSERT_EQ(artifact.status, 200) << artifact.body.dump();
+
+  for (int round = 1; round <= 4; ++round) {
+    const auto verdict = env.service->record_verdict(
+        id, {{"kind", "research-no-go"},
+             {"artifact", "sha256:r"},
+             {"reviewer", "reviewer-1"},
+             {"author", "research-worker"},
+             {"findingsRef", "reviews/no-go-" + std::to_string(round)}});
+    ASSERT_EQ(verdict.status, 200) << verdict.body.dump();
+    EXPECT_EQ(verdict.body["remediation"]["used"]["research"], round);
+    if (round < 4) {
+      EXPECT_EQ(verdict.body["state"], "state:research-no-go");
+      EXPECT_TRUE(verdict.body["pendingAdmission"].get<bool>());
+      admitted = env.service->admit(id, json::object());
+      ASSERT_EQ(admitted.status, 200) << admitted.body.dump();
+      generation = admitted.body.value("generation", 0);
+    } else {
+      EXPECT_EQ(verdict.body["state"], "state:needs-human");
+      EXPECT_FALSE(verdict.body["pendingAdmission"].get<bool>());
+      EXPECT_TRUE(verdict.body["claim"].is_null());
+      EXPECT_EQ(verdict.body["transitions"].back()["reason"], "remediation_budget_exhausted");
+      ASSERT_FALSE(verdict.body["escalations"].empty());
+      EXPECT_EQ(verdict.body["escalations"].back()["reason"], "remediation_budget_exhausted");
+      const auto blocked = env.service->admit(id, json::object());
+      EXPECT_EQ(blocked.status, 409);
+    }
+  }
+  EXPECT_EQ(env.service->get_task(id).body["state"], "state:needs-human");
+}
+
+TEST(FactoryServiceRework, ReworkRequestsConsumeStageRemediationBudget) {
+  FactoryEnv env;
+  const auto id = create_id(env);
+  auto admitted = env.service->admit(id, json::object());
+  ASSERT_EQ(admitted.status, 200) << admitted.body.dump();
+  int generation = admitted.body.value("generation", 0);
+  const auto artifact = env.service->record_artifact(
+      id,
+      {{"artifactKind", "research-digest"}, {"artifact", "sha256:r"}, {"generation", generation}});
+  ASSERT_EQ(artifact.status, 200) << artifact.body.dump();
+
+  for (int round = 1; round <= 4; ++round) {
+    const auto response = env.service->submit_work_request(
+        id, rework_request(id, "wr-budget-" + std::to_string(round), "requirements",
+                           std::to_string(generation), "sha256:r", "research"));
+    ASSERT_EQ(response.status, 201) << response.body.dump();
+    EXPECT_EQ(response.body["remediation"]["used"]["research"], round);
+    if (round < 4) {
+      EXPECT_EQ(response.body["state"], "state:research-no-go");
+      EXPECT_TRUE(response.body["pendingAdmission"].get<bool>());
+      admitted = env.service->admit(id, json::object());
+      ASSERT_EQ(admitted.status, 200) << admitted.body.dump();
+      generation = admitted.body.value("generation", 0);
+    } else {
+      EXPECT_EQ(response.body["state"], "state:needs-human");
+      EXPECT_FALSE(response.body["pendingAdmission"].get<bool>());
+    }
+  }
+}
+
+MergeGateReadback valid_merge_gate(const std::string& pr_head) {
+  MergeGateReadback readback;
+  readback.head_sha = pr_head;
+  readback.state = "MERGED";
+  readback.merge_commit_sha = "abcdef123456";
+  readback.base_ref = "main";
+  readback.merged = true;
+  readback.required_signatures = true;
+  readback.signature_valid = true;
+  readback.requires_merge_queue = true;
+  readback.merge_queue_used = true;
+  readback.required_checks = {"lint", "unit-tests"};
+  readback.checks = {{"lint", "COMPLETED", "SUCCESS"}, {"unit-tests", "COMPLETED", "SUCCESS"}};
+  return readback;
+}
+
+TEST(FactoryServiceMergeReceipt, RequiresDriveGreenLeaseBoundHeadAndRecordsReceipt) {
+  // Prepare a drive-green claim bound to the current PR head.
+  FactoryOutboxEnv env;
+  const auto head = drive_to_pr_head(env);
+  const auto id = head["id"].get<std::string>();
+  const auto pr_head = head["head"].get<std::string>();
+  env.gh->merge_gate_readback = valid_merge_gate(pr_head);
+  const auto implementation_go =
+      env.service->record_verdict(id, {{"kind", "implementation-go"},
+                                       {"artifact", pr_head},
+                                       {"reviewer", "reviewer-3"},
+                                       {"author", "implementation-worker"}});
+  ASSERT_EQ(implementation_go.status, 200) << implementation_go.body.dump();
+  const auto green = env.service->admit(id, json::object());
+  ASSERT_EQ(green.status, 200) << green.body.dump();
+  const int generation = green.body.value("generation", 0);
+  const auto claimed = env.service->claim_task(id, {{"generation", generation},
+                                                    {"role", "drive-green"},
+                                                    {"agentId", "agent-green"},
+                                                    {"workerId", "worker-green"},
+                                                    {"sessionId", "session-green"},
+                                                    {"leaseSeconds", 60}});
+  ASSERT_EQ(claimed.status, 200) << claimed.body.dump();
+  const auto lease_id = claimed.body["claim"].value("leaseId", "");
+  const auto base =
+      json{{"generation", generation}, {"leaseId", lease_id},         {"workerId", "worker-green"},
+           {"prNumber", 42},           {"mergedSha", "abcdef123456"}, {"prHead", pr_head}};
+
+  // Reject malformed receipt inputs, stale heads, and high-risk changes.
+  auto invalid = base;
+  invalid["mergedSha"] = "not-a-sha";
+  const auto invalid_sha = env.service->record_merge_receipt(id, invalid);
+  EXPECT_EQ(invalid_sha.status, 400);
+  EXPECT_EQ(invalid_sha.body["error"], "invalid_merged_sha");
+
+  auto missing_pr = base;
+  missing_pr["changedPaths"] = json::array({"src/app.cpp"});
+  missing_pr.erase("prNumber");
+  const auto missing_pr_response = env.service->record_merge_receipt(id, missing_pr);
+  EXPECT_EQ(missing_pr_response.status, 400);
+  EXPECT_EQ(missing_pr_response.body["error"], "invalid_pr_number");
+
+  auto missing_paths = base;
+  const auto missing_paths_response = env.service->record_merge_receipt(id, missing_paths);
+  EXPECT_EQ(missing_paths_response.status, 400);
+  EXPECT_EQ(missing_paths_response.body["error"], "invalid_changed_paths");
+
+  auto bad_flag = base;
+  bad_flag["changedPaths"] = json::array({"src/app.cpp"});
+  bad_flag["modelEscalated"] = "yes";
+  const auto bad_flag_response = env.service->record_merge_receipt(id, bad_flag);
+  EXPECT_EQ(bad_flag_response.status, 400);
+  EXPECT_EQ(bad_flag_response.body["error"], "invalid_model_escalated");
+
+  auto stale = base;
+  stale["changedPaths"] = json::array({"src/app.cpp"});
+  stale["prHead"] = "deadbeef1234";
+  const auto stale_head = env.service->record_merge_receipt(id, stale);
+  EXPECT_EQ(stale_head.status, 409);
+  EXPECT_EQ(stale_head.body["error"], "stale_pr_head");
+
+  auto modeled = base;
+  modeled["changedPaths"] = json::array({"src/app.cpp"});
+  modeled["modelEscalated"] = true;
+  const auto escalated = env.service->record_merge_receipt(id, modeled);
+  EXPECT_EQ(escalated.status, 409);
+  EXPECT_EQ(escalated.body["error"], "high_risk_merge_requires_human");
+
+  auto high_risk = base;
+  high_risk["changedPaths"] = json::array({"docs/adr/027-contract.md"});
+  const auto denied = env.service->record_merge_receipt(id, high_risk);
+  EXPECT_EQ(denied.status, 409);
+  EXPECT_EQ(denied.body["error"], "high_risk_merge_requires_human");
+
+  auto auto_request = base;
+  auto_request["changedPaths"] = json::array({"src/app.cpp"});
+  env.gh->fail_merge_gate_readback = true;
+  const auto unavailable = env.service->record_merge_receipt(id, auto_request);
+  EXPECT_EQ(unavailable.status, 503);
+  EXPECT_EQ(unavailable.body["error"], "merge_gate_unavailable");
+  env.gh->fail_merge_gate_readback = false;
+
+  // Gate readback failure and unresolved threads also deny the receipt.
+  auto gate_facts = valid_merge_gate(pr_head);
+  gate_facts.unresolved_review_threads = 1;
+  env.gh->merge_gate_readback = gate_facts;
+  const auto gate_denied = env.service->record_merge_receipt(id, auto_request);
+  EXPECT_EQ(gate_denied.status, 409);
+  EXPECT_EQ(gate_denied.body["error"], "merge_gate_denied");
+  EXPECT_NE(std::find(gate_denied.body["reasons"].begin(), gate_denied.body["reasons"].end(),
+                      "unresolved_review_threads"),
+            gate_denied.body["reasons"].end());
+  env.gh->merge_gate_readback = valid_merge_gate(pr_head);
+
+  // Human approval permits a high-risk receipt; replay is idempotent.
+  high_risk["humanApproved"] = true;
+  const auto recorded = env.service->record_merge_receipt(id, high_risk);
+  ASSERT_EQ(recorded.status, 200) << recorded.body.dump();
+  EXPECT_TRUE(recorded.body["completed"].get<bool>());
+  EXPECT_EQ(recorded.body["mergeReceipt"]["mergedSha"], "abcdef123456");
+  EXPECT_EQ(recorded.body["mergeReceipt"]["prHead"], pr_head);
+  EXPECT_EQ(recorded.body["mergeReceipt"]["prNumber"], 42);
+  EXPECT_EQ(recorded.body["mergeReceipt"]["gate"]["requiredChecks"],
+            json::array({"lint", "unit-tests"}));
+  EXPECT_TRUE(recorded.body["mergeReceipt"]["gate"]["mergeQueueUsed"].get<bool>());
+  EXPECT_TRUE(recorded.body["claim"].is_null());
+  EXPECT_FALSE(recorded.body["pendingAdmission"].get<bool>());
+  EXPECT_EQ(recorded.body["mergePolicy"]["autonomous"], false);
+
+  const auto replay = env.service->record_merge_receipt(id, high_risk);
+  ASSERT_EQ(replay.status, 200) << replay.body.dump();
+  EXPECT_EQ(replay.body["mergeReceipt"]["mergedSha"], "abcdef123456");
+
+  auto conflict = high_risk;
+  conflict["mergedSha"] = "123456abcdef";
+  const auto conflict_response = env.service->record_merge_receipt(id, conflict);
+  EXPECT_EQ(conflict_response.status, 409);
+  EXPECT_EQ(conflict_response.body["error"], "merge_receipt_conflict");
 }
 
 }  // namespace agamemnon::test

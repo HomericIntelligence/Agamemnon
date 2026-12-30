@@ -238,6 +238,10 @@ int main() {
     agamemnon::FactoryConfig factory_config;
     if (const char* assignee = std::getenv("AGAMEMNON_FACTORY_ASSIGNEE"))
       factory_config.factory_assignee = assignee;
+    if (const char* merge_identity = std::getenv("AGAMEMNON_FACTORY_MERGE_IDENTITY"))
+      factory_config.merge_identity = merge_identity;
+    if (const char* budget = std::getenv("AGAMEMNON_FACTORY_REMEDIATION_BUDGET"))
+      factory_config.remediation_budget = std::stoi(budget);
     if (const char* repos = std::getenv("AGAMEMNON_FACTORY_REPOS")) {
       std::stringstream stream(repos);
       std::string repository;

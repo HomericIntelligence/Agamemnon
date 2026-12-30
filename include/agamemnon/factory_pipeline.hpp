@@ -19,6 +19,7 @@ enum class FactoryState : int {
   PlanGo,
   ImplementationNoGo,
   ImplementationGo,
+  NeedsHuman,
   Skip,
 };
 
@@ -160,6 +161,12 @@ struct ClaimContext {
   std::string generation;
   std::string artifact;
   bool claim_active = true;
+  std::string role;
+  std::string agent_id;
+  std::string session_id;
+  std::string worker_id;
+  int max_budget = 1;
+  bool claim_expired = false;
 };
 
 struct WorkRequest {
@@ -169,28 +176,105 @@ struct WorkRequest {
   std::string parent_task;
   std::string attempt_generation;
   std::string requester_agent;
+  std::string requester_role;
+  std::string requester_session;
+  std::string requester_worker;
   WorkRequestType type = WorkRequestType::Rework;
   std::string requested_stage;
+  std::string requested_role;
+  std::string scope;
+  int requested_budget = 0;
   std::string artifact;
   std::string findings_ref;
   std::string clarification_id;
+  std::string causation_id;
+  std::string correlation_id;
 };
 
 enum class WorkRequestError : int {
   None,
   MissingIdentity,
+  MissingRequester,
   ClaimInactive,
+  ClaimExpired,
   StaleGeneration,
   ArtifactMismatch,
   UnknownStage,
+  UnknownRole,
+  RoleMismatch,
+  RequesterMismatch,
   MissingFindings,
   MissingClarification,
+  MissingScope,
+  MissingTracing,
+  InvalidBudget,
+  BudgetExceeded,
 };
 
 // Validate that a worker may submit this WorkRequest against the current
 // claim. A stale generation, inactive claim, or changed artifact is rejected.
 std::optional<WorkRequestError> validate_work_request(const WorkRequest& request,
                                                       const ClaimContext& claim);
+
+// ── Deterministic low-risk merge policy ─────────────────────────────────────
+
+struct MergePolicyDecision {
+  bool autonomous = true;
+  std::vector<std::string> reasons;
+};
+
+// Classify changed paths under the deterministic autonomous-merge policy.
+// Accepted ADRs, workflows, submodule pins, canonical NATS/Nomad configs,
+// secret-bearing paths, invalid paths, and repository-defined protected paths
+// deny autonomous merge. A model escalation may only add a denial.
+MergePolicyDecision classify_merge_risk(const std::vector<std::string>& paths,
+                                        bool model_escalated = false,
+                                        const std::vector<std::string>& protected_paths = {});
+
+// ── Current-head merge gate readback ────────────────────────────────────────
+
+struct MergeGateCheck {
+  std::string name;
+  std::string status;
+  std::string conclusion;
+};
+
+// GitHub facts read back immediately before accepting a merge receipt.
+struct MergeGateReadback {
+  std::string head_sha;
+  std::string state;
+  std::string merge_commit_sha;
+  std::string base_ref;
+  bool merged = false;
+  bool required_signatures = false;
+  bool signature_valid = false;
+  bool review_threads_complete = true;
+  int unresolved_review_threads = 0;
+  bool requires_merge_queue = false;
+  bool merge_queue_used = false;
+  bool auto_merge_enabled = false;
+  std::string auto_merge_actor;
+  int required_approving_reviews = 0;
+  int approving_reviews = 0;
+  bool reviews_complete = true;
+  std::vector<MergeGateCheck> checks;
+  bool checks_complete = true;
+  std::vector<std::string> required_checks;
+};
+
+struct MergeGateDecision {
+  bool approved = false;
+  std::vector<std::string> reasons;
+};
+
+// Evaluate current-head required checks, review threads, approvals,
+// signatures, merge queue use, and auto-merge ownership. The expected auto
+// merge actor is empty when no factory actor is configured, which denies any
+// auto-merge owned by an unknown actor. Direct merges without auto-merge pass.
+MergeGateDecision evaluate_merge_gate(const MergeGateReadback& readback,
+                                      const std::string& expected_head,
+                                      const std::string& expected_merged_sha = {},
+                                      const std::string& expected_auto_merge_actor = {});
 
 // ── Clarification pause/resume ──────────────────────────────────────────────
 

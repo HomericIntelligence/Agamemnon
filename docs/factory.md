@@ -1,0 +1,129 @@
+# GitHub-triggered software factory
+
+The factory service gives Agamemnon durable task admission, stage transitions,
+work requests, verdicts, clarifications, and merge receipts for the contract in
+[Odysseus ADR-027][adr-027]. Agamemnon remains the orchestration authority;
+GitHub holds the durable issue, labels, plans, reviews, pull requests, checks,
+and merge receipts.
+
+[adr-027]: https://github.com/HomericIntelligence/Odysseus/blob/main/docs/adr/027-github-triggered-factory-contract.md
+
+## Configuration
+
+The factory is enabled when Agamemnon has a GitHub client (`GITHUB_TOKEN` and
+`GITHUB_REPO`). The following settings tune it:
+
+| Variable | Default | Description |
+| --- | --- | --- |
+| `AGAMEMNON_FACTORY_ASSIGNEE` | empty | Factory identity an issue must be assigned to before intake; empty disables intake |
+| `AGAMEMNON_FACTORY_REPOS` | empty | Comma-separated allowlist of canonical `owner/repository` values; empty rejects all intake |
+| `AGAMEMNON_FACTORY_MERGE_IDENTITY` | empty | Auto-merge actor the merge gate expects; empty denies auto-merge ownership |
+| `AGAMEMNON_FACTORY_REMEDIATION_BUDGET` | `3` | Content-remediation rounds per stage before routing to `state:needs-human` |
+| `AGAMEMNON_FACTORY_RECONCILE_SEC` | `15` | Background label/admission/outbox reconciliation interval in seconds; `0` disables it |
+
+Factory routes use the existing API authentication (`Authorization: Bearer` or
+`X-API-Key`).
+
+## Labels and routing
+
+An intake issue must have exactly one canonical `state:*` label and be assigned
+to the configured factory identity inside an allowlisted repository. The entry
+label is `state:needs-research`; `state:needs-plan` bypasses research. The
+canonical labels are:
+
+| Label | Meaning |
+| --- | --- |
+| `state:needs-research` | Research pool work is needed |
+| `state:research-no-go` | Research verdict rejected; returns toward research |
+| `state:research-go` | Research approved; routes to planning |
+| `state:needs-plan` | Planning pool work is needed |
+| `state:plan-no-go` | Plan verdict rejected; returns toward planning |
+| `state:plan-go` | Plan approved; admits implementation |
+| `state:implementation-no-go` | Implementation verdict rejected; returns toward implementation |
+| `state:implementation-go` | Implementation approved; admits drive-green |
+| `state:needs-human` | Exhausted budget or escalation; no automatic dispatch |
+| `state:skip` | Explicitly removed from factory flow |
+
+`attention:clarification` is orthogonal to the state label. Duplicate state
+labels, unknown `state:*` labels, or a missing state label reject webhook intake.
+
+Work routes to roles as follows: research states to the research pool, plan
+states to the plan pool, `state:plan-go` to implementation, and
+`state:implementation-go` to drive-green. Rework routes by finding scope:
+`implementation` to `state:implementation-no-go`, `plan` to
+`state:plan-no-go`, and `requirements` to `state:research-no-go`. Upstream
+rework invalidates affected downstream approvals.
+
+## API routes
+
+| Method and path | Purpose |
+| --- | --- |
+| `POST /v1/factory/tasks` | Create a durable task record |
+| `GET /v1/factory/tasks` | List tasks with bounded `limit` and `offset` |
+| `GET /v1/factory/tasks/{id}` | Read one projected task |
+| `POST /v1/factory/tasks/{id}/admit` | Admit the next role, generation, and claim |
+| `POST /v1/factory/tasks/{id}/claim` | Claim a generation for one worker/agent/session lease |
+| `POST /v1/factory/tasks/{id}/heartbeat` | Renew a live lease |
+| `POST /v1/factory/tasks/{id}/release` | Release a claim |
+| `POST /v1/factory/tasks/{id}/artifacts` | Bind a research/plan digest or PR head to the task |
+| `POST /v1/factory/tasks/{id}/work-requests` | Submit a WorkRequest for admission or rework |
+| `POST /v1/factory/tasks/{id}/verdicts` | Record an independent review verdict |
+| `POST /v1/factory/tasks/{id}/clarifications` | Pause dependent work on one scoped question |
+| `POST /v1/factory/tasks/{id}/clarifications/{questionId}/answer` | Answer a pending question |
+| `POST /v1/factory/tasks/{id}/merge-receipt` | Record verified merged delivery |
+| `POST /v1/factory/reconcile-labels` | Retry label projection and readback |
+| `POST /v1/factory/reconcile-admissions` | Admit label-confirmed pending tasks |
+| `POST /v1/factory/reconcile-outbox` | Dispatch pending admission outbox entries |
+| `POST /v1/factory/reconcile` | Run labels, admissions, and outbox reconciliation in order |
+| `POST /v1/github/webhook` | Accept signed GitHub issues events for intake |
+
+## WorkRequest contract
+
+A WorkRequest carries a stable idempotency `id`; `repository`, `issue`, and
+`parentTask`; `attemptGeneration`; requester `requester`, `requesterRole`,
+`requesterSession`, and `requesterWorker`; `type` (`rework`, `split`,
+`clarification`, `escalation`, or `child`); `requestedStage` and
+`requestedRole`; any type-specific `findingsRef`, `clarificationId`, or
+`scope`; `requestedBudget`; `artifact`; and `causationId`/`correlationId`.
+
+Admission validates the active claim (`claim_inactive` or `claim_expired`), that
+the requester role and worker match the claim, that `requestedStage` routes to
+`requestedRole`, that rework scope routes to the requested role, the current
+generation and artifact, the requested budget against the configured
+remediation budget, and equivalent active requests. A repeated request `id`
+returns the stored result; a conflicting equivalent request returns
+`409 equivalent_request_active`. Successful requests persist the request,
+transition, and outbox record before dispatch.
+
+## Verdicts and merge receipts
+
+A verdict binds to the current research digest, plan digest, or exact PR head.
+`verdictId` is durable: an identical retry replays the recorded outcome, a
+changed payload with the same id returns `409 verdict_conflict`, and a second
+verdict for the same stage/attempt/artifact returns `409 duplicate_verdict`.
+Verdict records persist `verdictId`, `kind`, `stage`, `generation`, `attempt`,
+`role`, `artifactKind`, `artifact`, reviewer, and author. Author and reviewer
+identities must differ. A no-go verdict consumes the stage remediation budget;
+exhaustion routes to `state:needs-human` with reason
+`remediation_budget_exhausted`.
+
+A merge receipt requires valid `mergedSha` and `prHead` commit SHAs,
+`generation`, `prNumber`, `changedPaths`, and the active drive-green claim for
+the current generation and lease. The task must be in `state:implementation-go`
+with implementation approval, the artifact and `headSha` must equal `prHead`,
+and deterministic low-risk policy must allow the change; model escalation or
+high-risk paths require `humanApproved`. Before recording, Agamemnon reads back
+the current PR head, required checks, review threads, approvals, signatures,
+merge queue use, and auto-merge ownership; readback failure or denial fails
+closed. The receipt persists the PR number and gate evidence. Replaying the same
+merged SHA and PR head is idempotent; a different receipt returns
+`409 merge_receipt_conflict`.
+
+## Clarifications
+
+Asking a clarification stores one pending question with a stable `questionId`
+and `scopeRevision`, pauses the task, releases the claim, and projects
+`attention:clarification`. Repeated matching answers are idempotent; a changed
+answer or ineligible task is rejected. A clarification-only answer resumes the
+saved stage. An answer with `changesRequirements: true` reroutes to research,
+invalidates affected approvals, and retains the task as paused when ineligible.

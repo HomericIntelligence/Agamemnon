@@ -1,5 +1,7 @@
 #pragma once
 
+#include "agamemnon/factory_pipeline.hpp"
+
 #include <algorithm>
 #include <chrono>
 #include <functional>
@@ -99,6 +101,16 @@ class IGitHubClient {
   /// Returns GraphQL data; transport and GraphQL errors must throw.
   virtual json graphql(const std::string&, const json&) {
     throw std::runtime_error("GitHub GraphQL is unsupported");
+  }
+  /// Reads current-head merge gates from GitHub. Transport, GraphQL, rules,
+  /// protection, or event uncertainty must throw so callers fail closed.
+  virtual MergeGateReadback factory_merge_gate_readback(const std::string& repository,
+                                                        int pull_request,
+                                                        const std::string& head_sha) {
+    (void)repository;
+    (void)pull_request;
+    (void)head_sha;
+    throw std::runtime_error("factory merge gate readback is unsupported");
   }
 };
 
@@ -209,12 +221,24 @@ class MockGitHubClient : public IGitHubClient {
     return final_labels;
   }
 
+  MergeGateReadback factory_merge_gate_readback(const std::string& repository, int pull_request,
+                                                const std::string& head_sha) override {
+    calls.push_back(
+        {"factory_merge_gate_readback", repository, std::to_string(pull_request), head_sha});
+    if (fail_merge_gate_readback) throw std::runtime_error("simulated GitHub merge gate failure");
+    if (!merge_gate_readback)
+      throw std::runtime_error("simulated missing GitHub merge gate readback");
+    return *merge_gate_readback;
+  }
+
   /// Seeded labels keyed by "owner/name#issue".
   std::unordered_map<std::string, std::vector<std::string>> issue_labels;
   /// When set, apply_issue_labels reports these labels instead of what it wrote
   /// (simulates a failed readback verification).
   std::optional<std::vector<std::string>> label_readback_override;
   bool fail_label_projection = false;
+  std::optional<MergeGateReadback> merge_gate_readback;
+  bool fail_merge_gate_readback = false;
 
   /// Seed data: map label -> list of full issue JSON objects (with "body" field).
   std::unordered_map<std::string, std::vector<json>> seed_issues;
@@ -262,6 +286,8 @@ class CurlGitHubClient : public IGitHubClient {
   std::vector<std::string> apply_issue_labels(const std::string& repository, int issue,
                                               const std::string& state_label,
                                               bool clarification) override;
+  MergeGateReadback factory_merge_gate_readback(const std::string& repository, int pull_request,
+                                                const std::string& head_sha) override;
   json graphql(const std::string& query, const json& variables) override;
   json import_work_issue(const std::string& owner, const std::string& name, int number,
                          ImportContext& context) override;

@@ -1,6 +1,9 @@
 #include "agamemnon/factory_pipeline.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cctype>
+#include <set>
 #include <utility>
 
 namespace agamemnon {
@@ -14,7 +17,7 @@ struct StateLabel {
   std::string_view label;
 };
 
-constexpr std::array<StateLabel, 9> kStateLabels = {{
+constexpr std::array<StateLabel, 10> kStateLabels = {{
     {FactoryState::NeedsResearch, "state:needs-research"},
     {FactoryState::ResearchNoGo, "state:research-no-go"},
     {FactoryState::ResearchGo, "state:research-go"},
@@ -23,6 +26,7 @@ constexpr std::array<StateLabel, 9> kStateLabels = {{
     {FactoryState::PlanGo, "state:plan-go"},
     {FactoryState::ImplementationNoGo, "state:implementation-no-go"},
     {FactoryState::ImplementationGo, "state:implementation-go"},
+    {FactoryState::NeedsHuman, "state:needs-human"},
     {FactoryState::Skip, "state:skip"},
 }};
 
@@ -92,6 +96,7 @@ std::optional<WorkRoute> admission_for_state(FactoryState state) {
       return WorkRoute{FactoryRole::Implementation, FactoryState::PlanGo, true};
     case FactoryState::ImplementationGo:
       return WorkRoute{FactoryRole::DriveGreen, FactoryState::ImplementationGo, false};
+    case FactoryState::NeedsHuman:
     case FactoryState::Skip:
       return std::nullopt;
   }
@@ -191,16 +196,176 @@ std::optional<WorkRequestError> validate_work_request(const WorkRequest& request
   if (request.id.empty() || request.repository.empty() || request.issue <= 0 ||
       request.parent_task.empty())
     return WorkRequestError::MissingIdentity;
-  if (!parse_factory_state(request.requested_stage).has_value())
-    return WorkRequestError::UnknownStage;
+  if (request.requester_agent.empty() || request.requester_role.empty() ||
+      request.requester_session.empty() || request.requester_worker.empty())
+    return WorkRequestError::MissingRequester;
+  const auto stage = parse_factory_state(request.requested_stage);
+  if (!stage.has_value()) return WorkRequestError::UnknownStage;
+  const auto route = admission_for_state(*stage);
+  if (!route.has_value()) return WorkRequestError::UnknownStage;
+  std::string expected_role;
+  switch (route->role) {
+    case FactoryRole::Research:
+      expected_role = "research";
+      break;
+    case FactoryRole::Plan:
+      expected_role = "plan";
+      break;
+    case FactoryRole::Implementation:
+      expected_role = "implementation";
+      break;
+    case FactoryRole::DriveGreen:
+      expected_role = "drive-green";
+      break;
+  }
+  if (request.requested_role.empty()) return WorkRequestError::UnknownRole;
+  if (request.requested_role != "research" && request.requested_role != "plan" &&
+      request.requested_role != "implementation" && request.requested_role != "drive-green")
+    return WorkRequestError::UnknownRole;
+  if (request.requested_role != expected_role) return WorkRequestError::RoleMismatch;
+  if (!claim.role.empty() && request.requester_role != claim.role)
+    return WorkRequestError::RoleMismatch;
+  // A review runs in a fresh agent session under the same worker claim, so
+  // bind the requester worker (and role above) rather than the stage session.
+  if (!claim.worker_id.empty() && request.requester_worker != claim.worker_id)
+    return WorkRequestError::RequesterMismatch;
+  if (request.requested_budget < 1) return WorkRequestError::InvalidBudget;
+  if (request.requested_budget > claim.max_budget) return WorkRequestError::BudgetExceeded;
   if (request.type == WorkRequestType::Rework && request.findings_ref.empty())
     return WorkRequestError::MissingFindings;
+  if (request.type == WorkRequestType::Rework && request.scope.empty())
+    return WorkRequestError::MissingScope;
   if (request.type == WorkRequestType::Clarification && request.clarification_id.empty())
     return WorkRequestError::MissingClarification;
+  if (request.causation_id.empty() || request.correlation_id.empty())
+    return WorkRequestError::MissingTracing;
+  if (claim.claim_expired) return WorkRequestError::ClaimExpired;
   if (!claim.claim_active) return WorkRequestError::ClaimInactive;
   if (request.attempt_generation != claim.generation) return WorkRequestError::StaleGeneration;
   if (request.artifact != claim.artifact) return WorkRequestError::ArtifactMismatch;
   return WorkRequestError::None;
+}
+
+MergePolicyDecision classify_merge_risk(const std::vector<std::string>& paths, bool model_escalated,
+                                        const std::vector<std::string>& protected_paths) {
+  std::set<std::string> reasons;
+  if (model_escalated) reasons.insert("model_escalated");
+  if (paths.empty()) reasons.insert("no_changed_paths");
+  if (paths.size() > 4096) reasons.insert("file_limit");
+  auto add_if_matches = [&](const std::string& path, const std::string& prefix) {
+    if (path == prefix) return true;
+    if (!prefix.empty() && prefix.back() == '/') return path.starts_with(prefix);
+    return path.starts_with(prefix + "/");
+  };
+  auto secret_path = [](const std::string& path) {
+    for (size_t start = 0; start <= path.size();) {
+      const auto next = path.find('/', start);
+      auto segment =
+          path.substr(start, next == std::string::npos ? std::string::npos : next - start);
+      for (auto& c : segment) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      if (segment == "secrets" || segment == ".secrets") return true;
+      if (next == std::string::npos) break;
+      start = next + 1;
+    }
+    const auto slash = path.rfind('/');
+    std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+    std::string lower = name;
+    for (auto& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    auto ends_with = [&](std::string_view suffix) {
+      return lower.size() >= suffix.size() &&
+             lower.compare(lower.size() - suffix.size(), suffix.size(), suffix) == 0;
+    };
+    auto starts_with = [&](std::string_view prefix) {
+      return lower.size() >= prefix.size() && lower.compare(0, prefix.size(), prefix) == 0;
+    };
+    if (lower == ".env" || starts_with(".env.") || ends_with(".env") ||
+        starts_with("credentials.") || starts_with("secrets.") ||
+        (lower.find("secret") != std::string::npos && lower.find('.') != std::string::npos))
+      return true;
+    for (std::string_view ext :
+         {".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".truststore"})
+      if (ends_with(ext)) return true;
+    return false;
+  };
+  for (const auto& raw : paths) {
+    const bool valid = !raw.empty() && raw.size() <= 4096 && raw.front() != '/' &&
+                       raw.find('\\') == std::string::npos && raw.find('\0') == std::string::npos;
+    bool segments_ok = valid;
+    size_t start = 0;
+    while (segments_ok) {
+      const auto next = raw.find('/', start);
+      const auto segment =
+          raw.substr(start, next == std::string::npos ? std::string::npos : next - start);
+      if (segment.empty() || segment == "." || segment == "..") segments_ok = false;
+      if (next == std::string::npos) break;
+      start = next + 1;
+    }
+    if (!segments_ok) {
+      reasons.insert("invalid_path");
+      continue;
+    }
+    if (raw == ".gitmodules" || raw.starts_with("docs/adr/") ||
+        raw.starts_with(".github/workflows/") || raw.starts_with("configs/nats/") ||
+        raw.starts_with("configs/nomad/") ||
+        std::any_of(protected_paths.begin(), protected_paths.end(),
+                    [&](const std::string& prefix) { return add_if_matches(raw, prefix); })) {
+      reasons.insert("protected_path");
+    } else if (secret_path(raw)) {
+      reasons.insert("secret_path");
+    }
+  }
+  MergePolicyDecision decision;
+  decision.reasons.assign(reasons.begin(), reasons.end());
+  decision.autonomous = decision.reasons.empty();
+  return decision;
+}
+
+MergeGateDecision evaluate_merge_gate(const MergeGateReadback& readback,
+                                      const std::string& expected_head,
+                                      const std::string& expected_merged_sha,
+                                      const std::string& expected_auto_merge_actor) {
+  std::set<std::string> reasons;
+  if (!readback.merged) reasons.insert("pull_request_not_merged");
+  if (readback.head_sha != expected_head) reasons.insert("stale_pr_head");
+  if (!expected_merged_sha.empty() && readback.merge_commit_sha != expected_merged_sha)
+    reasons.insert("merge_sha_mismatch");
+  if (!readback.checks_complete) reasons.insert("checks_incomplete");
+  auto check_passes = [](const MergeGateCheck& check) {
+    return check.status == "COMPLETED" &&
+           (check.conclusion == "SUCCESS" || check.conclusion == "SKIPPED" ||
+            check.conclusion == "NEUTRAL");
+  };
+  for (const auto& required : readback.required_checks) {
+    bool found = false;
+    bool failed = false;
+    for (const auto& check : readback.checks) {
+      if (check.name != required) continue;
+      found = true;
+      if (!check_passes(check)) failed = true;
+    }
+    if (!found)
+      reasons.insert("required_check_missing:" + required);
+    else if (failed)
+      reasons.insert("required_check_failed:" + required);
+  }
+  if (!readback.review_threads_complete) reasons.insert("review_threads_incomplete");
+  if (readback.unresolved_review_threads > 0) reasons.insert("unresolved_review_threads");
+  if (readback.required_approving_reviews > 0) {
+    if (!readback.reviews_complete) reasons.insert("reviews_incomplete");
+    if (readback.approving_reviews < readback.required_approving_reviews)
+      reasons.insert("required_reviews_missing");
+  }
+  if (readback.required_signatures && !readback.signature_valid)
+    reasons.insert("signature_required");
+  if (readback.requires_merge_queue && !readback.merge_queue_used)
+    reasons.insert("merge_queue_required");
+  if (readback.auto_merge_enabled &&
+      (expected_auto_merge_actor.empty() || readback.auto_merge_actor != expected_auto_merge_actor))
+    reasons.insert("auto_merge_owner_mismatch");
+  MergeGateDecision decision;
+  decision.reasons.assign(reasons.begin(), reasons.end());
+  decision.approved = decision.reasons.empty();
+  return decision;
 }
 
 std::optional<ClarificationOutcome> resolve_clarification_answer(const ClarificationState& question,
