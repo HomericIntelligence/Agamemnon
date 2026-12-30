@@ -81,19 +81,19 @@ rework invalidates affected downstream approvals.
 
 A WorkRequest carries a stable idempotency `id`; `repository`, `issue`, and
 `parentTask`; `attemptGeneration`; requester `requester`, `requesterRole`,
-`requesterSession`, and `requesterWorker`; `type` (`rework`, `split`,
-`clarification`, `escalation`, or `child`); `requestedStage` and
-`requestedRole`; any type-specific `findingsRef`, `clarificationId`, or
+`requesterSession`, and `requesterWorker`; the active claim `leaseId`; `type`
+(`rework`, `split`, `clarification`, `escalation`, or `child`); `requestedStage`
+and `requestedRole`; any type-specific `findingsRef`, `clarificationId`, or
 `scope`; `requestedBudget`; `artifact`; and `causationId`/`correlationId`.
 
-Admission validates the active claim (`claim_inactive` or `claim_expired`), that
-the requester role and worker match the claim, that `requestedStage` routes to
-`requestedRole`, that rework scope routes to the requested role, the current
-generation and artifact, the requested budget against the configured
-remediation budget, and equivalent active requests. A repeated request `id`
-returns the stored result; a conflicting equivalent request returns
-`409 equivalent_request_active`. Successful requests persist the request,
-transition, and outbox record before dispatch.
+Admission validates the active claim (`claim_inactive`, `claim_expired`, or
+`claim_lease_mismatch`), that the requester role and worker match the claim,
+that `requestedStage` routes to `requestedRole`, that rework scope routes to the
+requested role, the current generation and artifact, the requested budget
+against the configured remediation budget, and equivalent active requests. A
+repeated request `id` returns the stored result; a conflicting equivalent
+request returns `409 equivalent_request_active`. Successful requests persist the
+request, transition, and outbox record before dispatch.
 
 ## Verdicts and merge receipts
 

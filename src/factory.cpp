@@ -865,6 +865,7 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
   work_request.requester_role = request.value("requesterRole", std::string{});
   work_request.requester_session = request.value("requesterSession", std::string{});
   work_request.requester_worker = request.value("requesterWorker", std::string{});
+  work_request.lease_id = request.value("leaseId", std::string{});
   work_request.type = *type;
   work_request.requested_stage = request.value("requestedStage", std::string{});
   work_request.requested_role = request.value("requestedRole", std::string{});
@@ -881,8 +882,8 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
   claim.artifact = task.value("artifact", "");
   claim.claim_active = !task.value("paused", false) && !task["claim"].is_null();
   if (task["claim"].is_object()) {
-    const auto lease_id = task["claim"].value("leaseId", std::string{});
-    if (!lease_id.empty() &&
+    claim.lease_id = task["claim"].value("leaseId", std::string{});
+    if (!claim.lease_id.empty() &&
         task["claim"].value("leaseExpiresAtEpoch", int64_t{0}) <= epoch_seconds_now())
       claim.claim_expired = true;
   }
@@ -941,6 +942,8 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
       return failure(409, "claim_inactive");
     case WorkRequestError::ClaimExpired:
       return failure(409, "claim_expired");
+    case WorkRequestError::LeaseMismatch:
+      return failure(409, "claim_lease_mismatch");
     case WorkRequestError::StaleGeneration:
       return failure(409, "stale_generation");
     case WorkRequestError::ArtifactMismatch:

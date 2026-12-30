@@ -343,6 +343,22 @@ TEST(FactoryPipelineTest, ChangedArtifactRejectsWorkRequest) {
   EXPECT_EQ(*error, WorkRequestError::ArtifactMismatch);
 }
 
+TEST(FactoryPipelineTest, StaleLeaseRejectsWorkRequest) {
+  ClaimContext claim{"gen-3", "head-abc", true};
+  claim.lease_id = "lease-new";
+
+  WorkRequest missing_lease = make_request();
+  EXPECT_EQ(validate_work_request(missing_lease, claim), WorkRequestError::LeaseMismatch);
+
+  WorkRequest old_lease = make_request();
+  old_lease.lease_id = "lease-old";
+  EXPECT_EQ(validate_work_request(old_lease, claim), WorkRequestError::LeaseMismatch);
+
+  WorkRequest current_lease = make_request();
+  current_lease.lease_id = "lease-new";
+  EXPECT_EQ(validate_work_request(current_lease, claim), WorkRequestError::None);
+}
+
 TEST(FactoryPipelineTest, RequestIdentityAndTypeRequirementsAreEnforced) {
   const ClaimContext claim{"gen-3", "head-abc", true};
 

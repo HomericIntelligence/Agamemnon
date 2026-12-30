@@ -241,6 +241,7 @@ std::optional<WorkRequestError> validate_work_request(const WorkRequest& request
     return WorkRequestError::MissingTracing;
   if (claim.claim_expired) return WorkRequestError::ClaimExpired;
   if (!claim.claim_active) return WorkRequestError::ClaimInactive;
+  if (request.lease_id != claim.lease_id) return WorkRequestError::LeaseMismatch;
   if (request.attempt_generation != claim.generation) return WorkRequestError::StaleGeneration;
   if (request.artifact != claim.artifact) return WorkRequestError::ArtifactMismatch;
   return WorkRequestError::None;
