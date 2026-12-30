@@ -10,10 +10,12 @@ namespace agamemnon::test {
 
 namespace {
 
-constexpr std::array<FactoryState, 9> kAllStates = {
-    FactoryState::NeedsResearch,      FactoryState::ResearchNoGo,     FactoryState::ResearchGo,
-    FactoryState::NeedsPlan,          FactoryState::PlanNoGo,         FactoryState::PlanGo,
-    FactoryState::ImplementationNoGo, FactoryState::ImplementationGo, FactoryState::Skip,
+constexpr std::array<FactoryState, 10> kAllStates = {
+    FactoryState::NeedsResearch,      FactoryState::ResearchNoGo,
+    FactoryState::ResearchGo,         FactoryState::NeedsPlan,
+    FactoryState::PlanNoGo,           FactoryState::PlanGo,
+    FactoryState::ImplementationNoGo, FactoryState::ImplementationGo,
+    FactoryState::NeedsHuman,         FactoryState::Skip,
 };
 
 Verdict make_verdict(VerdictKind kind, std::string artifact) {
@@ -57,6 +59,7 @@ TEST(FactoryPipelineTest, CanonicalLabelStringsMatchContract) {
   EXPECT_EQ(factory_state_label(FactoryState::PlanGo), "state:plan-go");
   EXPECT_EQ(factory_state_label(FactoryState::ImplementationNoGo), "state:implementation-no-go");
   EXPECT_EQ(factory_state_label(FactoryState::ImplementationGo), "state:implementation-go");
+  EXPECT_EQ(factory_state_label(FactoryState::NeedsHuman), "state:needs-human");
   EXPECT_EQ(factory_state_label(FactoryState::Skip), "state:skip");
 }
 
@@ -155,8 +158,9 @@ TEST(FactoryPipelineTest, ImplementationReworkReturnsToImplementationPoolUnderPl
   EXPECT_FALSE(green->is_rework);
 }
 
-TEST(FactoryPipelineTest, SkipAdmitsNoWork) {
+TEST(FactoryPipelineTest, SkipAndNeedsHumanAdmitNoWork) {
   EXPECT_FALSE(admission_for_state(FactoryState::Skip));
+  EXPECT_FALSE(admission_for_state(FactoryState::NeedsHuman));
 }
 
 TEST(FactoryPipelineTest, GoStatesNeverRouteBackToPlanning) {
@@ -188,6 +192,7 @@ TEST(FactoryPipelineTest, ActiveWorkStatesAreTheWorkRequestLabels) {
   EXPECT_FALSE(is_active_work_state(FactoryState::ResearchGo));
   EXPECT_FALSE(is_active_work_state(FactoryState::PlanNoGo));
   EXPECT_FALSE(is_active_work_state(FactoryState::ImplementationNoGo));
+  EXPECT_FALSE(is_active_work_state(FactoryState::NeedsHuman));
   EXPECT_FALSE(is_active_work_state(FactoryState::Skip));
 }
 
@@ -412,6 +417,26 @@ TEST(FactoryPipelineTest, AnswerForDifferentQuestionOrScopeIsRejected) {
   EXPECT_FALSE(resolve_clarification_answer(question, {"Q-42", "scope-digest-2", false}, &error)
                    .has_value());
   EXPECT_EQ(error, ClarificationAnswerError::ScopeMismatch);
+}
+
+TEST(FactoryPipelineTest, LowRiskMergePolicyAllowsOrdinaryPaths) {
+  const auto decision = classify_merge_risk({"src/app.cpp", "tests/test_app.cpp"});
+  EXPECT_TRUE(decision.autonomous);
+  EXPECT_TRUE(decision.reasons.empty());
+}
+
+TEST(FactoryPipelineTest, MergePolicyDeniesProtectedSecretAndInvalidPaths) {
+  EXPECT_FALSE(classify_merge_risk({}).autonomous);
+  EXPECT_FALSE(classify_merge_risk({"docs/adr/027-contract.md"}).autonomous);
+  EXPECT_FALSE(classify_merge_risk({".github/workflows/ci.yml"}).autonomous);
+  EXPECT_FALSE(classify_merge_risk({"configs/nats/server.conf"}).autonomous);
+  EXPECT_FALSE(classify_merge_risk({"configs/nomad/client.hcl"}).autonomous);
+  EXPECT_FALSE(classify_merge_risk({".gitmodules"}).autonomous);
+  EXPECT_FALSE(classify_merge_risk({"deploy/credentials.json"}).autonomous);
+  EXPECT_FALSE(classify_merge_risk({"certs/server.key"}).autonomous);
+  EXPECT_FALSE(classify_merge_risk({"../outside.txt"}).autonomous);
+  EXPECT_FALSE(classify_merge_risk({"src/ok.cpp"}, true).autonomous);
+  EXPECT_FALSE(classify_merge_risk({"infra/main.tf"}, false, {"infra/"}).autonomous);
 }
 
 }  // namespace agamemnon::test

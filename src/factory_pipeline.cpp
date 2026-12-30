@@ -1,6 +1,9 @@
 #include "agamemnon/factory_pipeline.hpp"
 
+#include <algorithm>
 #include <array>
+#include <cctype>
+#include <set>
 #include <utility>
 
 namespace agamemnon {
@@ -14,7 +17,7 @@ struct StateLabel {
   std::string_view label;
 };
 
-constexpr std::array<StateLabel, 9> kStateLabels = {{
+constexpr std::array<StateLabel, 10> kStateLabels = {{
     {FactoryState::NeedsResearch, "state:needs-research"},
     {FactoryState::ResearchNoGo, "state:research-no-go"},
     {FactoryState::ResearchGo, "state:research-go"},
@@ -23,6 +26,7 @@ constexpr std::array<StateLabel, 9> kStateLabels = {{
     {FactoryState::PlanGo, "state:plan-go"},
     {FactoryState::ImplementationNoGo, "state:implementation-no-go"},
     {FactoryState::ImplementationGo, "state:implementation-go"},
+    {FactoryState::NeedsHuman, "state:needs-human"},
     {FactoryState::Skip, "state:skip"},
 }};
 
@@ -92,6 +96,7 @@ std::optional<WorkRoute> admission_for_state(FactoryState state) {
       return WorkRoute{FactoryRole::Implementation, FactoryState::PlanGo, true};
     case FactoryState::ImplementationGo:
       return WorkRoute{FactoryRole::DriveGreen, FactoryState::ImplementationGo, false};
+    case FactoryState::NeedsHuman:
     case FactoryState::Skip:
       return std::nullopt;
   }
@@ -201,6 +206,71 @@ std::optional<WorkRequestError> validate_work_request(const WorkRequest& request
   if (request.attempt_generation != claim.generation) return WorkRequestError::StaleGeneration;
   if (request.artifact != claim.artifact) return WorkRequestError::ArtifactMismatch;
   return WorkRequestError::None;
+}
+
+MergePolicyDecision classify_merge_risk(const std::vector<std::string>& paths, bool model_escalated,
+                                        const std::vector<std::string>& protected_paths) {
+  std::set<std::string> reasons;
+  if (model_escalated) reasons.insert("model_escalated");
+  if (paths.empty()) reasons.insert("no_changed_paths");
+  if (paths.size() > 4096) reasons.insert("file_limit");
+  auto add_if_matches = [&](const std::string& path, const std::string& prefix) {
+    if (path == prefix) return true;
+    if (!prefix.empty() && prefix.back() == '/') return path.starts_with(prefix);
+    return path.starts_with(prefix + "/");
+  };
+  auto secret_path = [](const std::string& path) {
+    const auto slash = path.rfind('/');
+    std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
+    std::string lower = name;
+    for (auto& c : lower) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    auto ends_with = [&](std::string_view suffix) {
+      return lower.size() >= suffix.size() &&
+             lower.compare(lower.size() - suffix.size(), suffix.size(), suffix) == 0;
+    };
+    auto starts_with = [&](std::string_view prefix) {
+      return lower.size() >= prefix.size() && lower.compare(0, prefix.size(), prefix) == 0;
+    };
+    if (lower == ".env" || starts_with(".env.") || ends_with(".env") ||
+        starts_with("credentials.") || starts_with("secrets.") ||
+        (lower.find("secret") != std::string::npos && lower.find('.') != std::string::npos))
+      return true;
+    for (std::string_view ext :
+         {".pem", ".key", ".p12", ".pfx", ".jks", ".keystore", ".truststore"})
+      if (ends_with(ext)) return true;
+    return false;
+  };
+  for (const auto& raw : paths) {
+    const bool valid = !raw.empty() && raw.size() <= 4096 && raw.front() != '/' &&
+                       raw.find('\\') == std::string::npos && raw.find('\0') == std::string::npos;
+    bool segments_ok = valid;
+    size_t start = 0;
+    while (segments_ok) {
+      const auto next = raw.find('/', start);
+      const auto segment =
+          raw.substr(start, next == std::string::npos ? std::string::npos : next - start);
+      if (segment.empty() || segment == "." || segment == "..") segments_ok = false;
+      if (next == std::string::npos) break;
+      start = next + 1;
+    }
+    if (!segments_ok) {
+      reasons.insert("invalid_path");
+      continue;
+    }
+    if (raw == ".gitmodules" || raw.starts_with("docs/adr/") ||
+        raw.starts_with(".github/workflows/") || raw.starts_with("configs/nats/") ||
+        raw.starts_with("configs/nomad/") ||
+        std::any_of(protected_paths.begin(), protected_paths.end(),
+                    [&](const std::string& prefix) { return add_if_matches(raw, prefix); })) {
+      reasons.insert("protected_path");
+    } else if (secret_path(raw)) {
+      reasons.insert("secret_path");
+    }
+  }
+  MergePolicyDecision decision;
+  decision.reasons.assign(reasons.begin(), reasons.end());
+  decision.autonomous = decision.reasons.empty();
+  return decision;
 }
 
 std::optional<ClarificationOutcome> resolve_clarification_answer(const ClarificationState& question,

@@ -19,6 +19,7 @@ enum class FactoryState : int {
   PlanGo,
   ImplementationNoGo,
   ImplementationGo,
+  NeedsHuman,
   Skip,
 };
 
@@ -191,6 +192,21 @@ enum class WorkRequestError : int {
 // claim. A stale generation, inactive claim, or changed artifact is rejected.
 std::optional<WorkRequestError> validate_work_request(const WorkRequest& request,
                                                       const ClaimContext& claim);
+
+// ── Deterministic low-risk merge policy ─────────────────────────────────────
+
+struct MergePolicyDecision {
+  bool autonomous = true;
+  std::vector<std::string> reasons;
+};
+
+// Classify changed paths under the deterministic autonomous-merge policy.
+// Accepted ADRs, workflows, submodule pins, canonical NATS/Nomad configs,
+// secret-bearing paths, invalid paths, and repository-defined protected paths
+// deny autonomous merge. A model escalation may only add a denial.
+MergePolicyDecision classify_merge_risk(const std::vector<std::string>& paths,
+                                        bool model_escalated = false,
+                                        const std::vector<std::string>& protected_paths = {});
 
 // ── Clarification pause/resume ──────────────────────────────────────────────
 

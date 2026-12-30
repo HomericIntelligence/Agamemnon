@@ -228,6 +228,62 @@ int pending_admission_count(const json& task) {
   return count;
 }
 
+constexpr int kDefaultRemediationBudget = 3;
+
+bool valid_commit_sha(const std::string& value) {
+  static const std::regex kPattern(R"(^[0-9a-f]{7,64}$)");
+  return std::regex_match(value, kPattern);
+}
+
+bool verdict_allowed_for_role(const std::string& role, VerdictKind kind) {
+  if (role == "research")
+    return kind == VerdictKind::ResearchGo || kind == VerdictKind::ResearchNoGo;
+  if (role == "plan") return kind == VerdictKind::PlanGo || kind == VerdictKind::PlanNoGo;
+  if (role == "implementation" || role == "drive-green")
+    return kind == VerdictKind::ImplementationGo || kind == VerdictKind::ImplementationNoGo;
+  return false;
+}
+
+std::string remediation_stage_for_verdict(VerdictKind kind) {
+  switch (kind) {
+    case VerdictKind::ResearchNoGo:
+      return "research";
+    case VerdictKind::PlanNoGo:
+      return "plan";
+    case VerdictKind::ImplementationNoGo:
+      return "implementation";
+    default:
+      return {};
+  }
+}
+
+std::string remediation_stage_for_scope(FindingScope scope) {
+  switch (scope) {
+    case FindingScope::Requirements:
+      return "research";
+    case FindingScope::Plan:
+      return "plan";
+    case FindingScope::Implementation:
+      return "implementation";
+  }
+  return {};
+}
+
+bool consume_remediation_budget(json& task, const std::string& stage, int default_budget) {
+  if (stage.empty()) return false;
+  if (!task.contains("remediation") || !task["remediation"].is_object()) {
+    task["remediation"] = {{"budget", default_budget},
+                           {"used", {{"research", 0}, {"plan", 0}, {"implementation", 0}}}};
+  }
+  auto& remediation = task["remediation"];
+  if (!remediation.contains("used") || !remediation["used"].is_object())
+    remediation["used"] = {{"research", 0}, {"plan", 0}, {"implementation", 0}};
+  const int budget = remediation.value("budget", default_budget);
+  const int used = remediation["used"].value(stage, 0) + 1;
+  remediation["used"][stage] = used;
+  return budget < 1 || used > budget;
+}
+
 ArtifactKind expected_kind_for_role(const std::string& role, bool* allowed) {
   if (role == "research") {
     *allowed = true;
@@ -254,6 +310,8 @@ FactoryService::FactoryService(Store& store, const AuthMiddleware& auth, Factory
   unauthenticated.path = "/v1/factory/tasks";
   if (!store_.github_client() || auth.validate(unauthenticated))
     throw std::invalid_argument("Factory service requires persistence and authentication");
+  if (config_.remediation_budget < 1 || config_.remediation_budget > 100)
+    throw std::invalid_argument("Factory remediation budget must be between 1 and 100");
 }
 
 FactoryResponse FactoryService::finalize_label_projection_(const std::string& id, json& task,
@@ -439,6 +497,9 @@ FactoryResponse FactoryService::create_task(const json& request) {
         {"verdicts", json::array()},
         {"escalations", json::array()},
         {"requests", json::object()},
+        {"remediation",
+         {{"budget", config_.remediation_budget},
+          {"used", {{"research", 0}, {"plan", 0}, {"implementation", 0}}}}},
         {"transitions",
          json::array(
              {{{"from", nullptr}, {"to", state_label}, {"reason", "created"}, {"at", now}}})},
@@ -554,6 +615,23 @@ FactoryResponse FactoryService::record_verdict(const std::string& id, const json
   auto task = store_.get_factory_task(id);
   if (task.is_null()) return failure(404, "task_not_found");
   if (task.value("paused", false)) return failure(409, "clarification_pending");
+  if (task["claim"].is_null()) return failure(409, "claim_inactive");
+  const auto& claim = task["claim"];
+  if (task.value("generation", 0) != claim.value("generation", 0))
+    return failure(409, "stale_generation");
+  if (request.contains("generation")) {
+    if (!request["generation"].is_number_integer()) return failure(400, "invalid_generation");
+    const int generation = request["generation"].get<int>();
+    if (generation != task.value("generation", 0) || generation != claim.value("generation", 0))
+      return failure(409, "stale_generation");
+  } else if (!claim.value("leaseId", std::string{}).empty()) {
+    return failure(400, "missing_generation");
+  }
+  if (const char* lease_error = claim_lease_error(task, request, epoch_seconds_now()))
+    return failure(409, lease_error);
+  if (!verdict_allowed_for_role(claim.value("role", ""), *kind))
+    return failure(409, "role_mismatch");
+
   const auto error = validate_verdict(verdict, task.value("artifact", std::string{}));
   if (!error) return failure(503, "verdict_validation_unavailable");
   switch (*error) {
@@ -571,8 +649,12 @@ FactoryResponse FactoryService::record_verdict(const std::string& id, const json
 
   const auto now = now_iso8601();
   const auto previous_state = task.value("state", std::string{});
-  const auto label = factory_state_label(label_for_verdict(*kind));
-  task["state"] = label;
+  const auto verdict_label = factory_state_label(label_for_verdict(*kind));
+  const bool exhausted = consume_remediation_budget(task, remediation_stage_for_verdict(*kind),
+                                                    config_.remediation_budget);
+  const auto target_label =
+      exhausted ? factory_state_label(FactoryState::NeedsHuman) : verdict_label;
+  task["state"] = target_label;
   switch (*kind) {
     case VerdictKind::ResearchGo:
       task["approvals"]["research"] = true;
@@ -598,22 +680,32 @@ FactoryResponse FactoryService::record_verdict(const std::string& id, const json
   }
   task["artifacts"][artifact_field(artifact_kind)] = verdict.artifact;
   json verdict_record = {{"kind", verdict_kind_name(*kind)},
-                         {"state", label},
+                         {"state", verdict_label},
                          {"artifactKind", artifact_kind_name(artifact_kind)},
                          {"artifact", verdict.artifact},
                          {"reviewer", verdict.reviewer},
                          {"author", verdict.author},
                          {"at", now}};
+  if (exhausted) verdict_record["routedState"] = target_label;
   if (request.contains("findingsRef") && request["findingsRef"].is_string())
     verdict_record["findingsRef"] = request["findingsRef"];
   if (request.contains("findings") && !request["findings"].is_null())
     verdict_record["findings"] = request["findings"];
   task["verdicts"].push_back(std::move(verdict_record));
-  task["transitions"].push_back(
-      {{"from", previous_state}, {"to", label}, {"reason", "verdict"}, {"at", now}});
-  task["pendingAdmission"] = true;
+  task["transitions"].push_back({{"from", previous_state},
+                                 {"to", target_label},
+                                 {"reason", exhausted ? "remediation_budget_exhausted" : "verdict"},
+                                 {"at", now}});
+  if (exhausted) {
+    task["escalations"].push_back({{"reason", "remediation_budget_exhausted"},
+                                   {"stage", remediation_stage_for_verdict(*kind)},
+                                   {"artifact", verdict.artifact},
+                                   {"generation", task.value("generation", 0)},
+                                   {"at", now}});
+  }
+  task["pendingAdmission"] = !exhausted;
   task["claim"] = nullptr;
-  supersede_pending_outbox(task, "verdict", now);
+  supersede_pending_outbox(task, exhausted ? "remediation_budget_exhausted" : "verdict", now);
   task["updatedAt"] = now;
   auto response = persist_update(store_, id, task);
   if (response.status == 200) return finalize_label_projection_(id, task, std::move(response));
@@ -758,6 +850,9 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
       const auto parsed_scope = parse_finding_scope(*scope);
       const auto route = route_defect(*parsed_scope);
       const auto label = factory_state_label(route.verdict_state);
+      const auto stage = remediation_stage_for_scope(*parsed_scope);
+      const bool exhausted = consume_remediation_budget(task, stage, config_.remediation_budget);
+      const auto target_label = exhausted ? factory_state_label(FactoryState::NeedsHuman) : label;
       const Approvals approvals{task["approvals"].value("research", false),
                                 task["approvals"].value("plan", false),
                                 task["approvals"].value("implementation", false)};
@@ -765,19 +860,34 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
       task["approvals"]["research"] = invalidated.research;
       task["approvals"]["plan"] = invalidated.plan;
       task["approvals"]["implementation"] = invalidated.implementation;
-      task["state"] = label;
-      task["verdicts"].push_back({{"kind", verdict_kind_name(route.verdict)},
-                                  {"state", label},
-                                  {"artifact", work_request.artifact},
-                                  {"requester", work_request.requester_agent},
-                                  {"findingsRef", work_request.findings_ref},
-                                  {"scope", *scope},
-                                  {"at", now}});
+      task["state"] = target_label;
+      json verdict_record = {{"kind", verdict_kind_name(route.verdict)},
+                             {"state", label},
+                             {"artifact", work_request.artifact},
+                             {"requester", work_request.requester_agent},
+                             {"findingsRef", work_request.findings_ref},
+                             {"scope", *scope},
+                             {"at", now}};
+      if (exhausted) verdict_record["routedState"] = target_label;
+      task["verdicts"].push_back(std::move(verdict_record));
       task["transitions"].push_back(
-          {{"from", previous_state}, {"to", label}, {"reason", "rework_requested"}, {"at", now}});
-      task["pendingAdmission"] = true;
+          {{"from", previous_state},
+           {"to", target_label},
+           {"reason", exhausted ? "remediation_budget_exhausted" : "rework_requested"},
+           {"at", now}});
+      if (exhausted) {
+        task["escalations"].push_back({{"requestId", work_request.id},
+                                       {"requester", work_request.requester_agent},
+                                       {"reason", "remediation_budget_exhausted"},
+                                       {"stage", stage},
+                                       {"artifact", work_request.artifact},
+                                       {"generation", task.value("generation", 0)},
+                                       {"at", now}});
+      }
+      task["pendingAdmission"] = !exhausted;
       task["claim"] = nullptr;
-      supersede_pending_outbox(task, "rework_requested", now);
+      supersede_pending_outbox(
+          task, exhausted ? "remediation_budget_exhausted" : "rework_requested", now);
       break;
     }
     case WorkRequestType::Clarification: {
@@ -1072,6 +1182,78 @@ FactoryResponse FactoryService::release_task(const std::string& id, const json& 
     task["claim"]["releasedReason"] = request["reason"].get<std::string>();
   task["transitions"].push_back(
       {{"from", task["state"]}, {"to", task["state"]}, {"reason", "worker_released"}, {"at", now}});
+  task["updatedAt"] = now;
+  return persist_update(store_, id, task);
+}
+
+FactoryResponse FactoryService::record_merge_receipt(const std::string& id, const json& request) {
+  if (!request.is_object()) return failure(400, "invalid_request");
+  const auto merged_sha = request.value("mergedSha", std::string{});
+  const auto pr_head = request.value("prHead", std::string{});
+  if (!valid_commit_sha(merged_sha)) return failure(400, "invalid_merged_sha");
+  if (!valid_commit_sha(pr_head)) return failure(400, "invalid_pr_head");
+  if (!request.contains("generation") || !request["generation"].is_number_integer())
+    return failure(400, "missing_generation");
+  const int generation = request["generation"].get<int>();
+  std::optional<MergePolicyDecision> policy;
+  if (request.contains("changedPaths")) {
+    if (!request["changedPaths"].is_array() || request["changedPaths"].size() > 4096)
+      return failure(400, "invalid_changed_paths");
+    std::vector<std::string> paths;
+    for (const auto& item : request["changedPaths"]) {
+      if (!item.is_string() || item.get_ref<const std::string&>().size() > 4096)
+        return failure(400, "invalid_changed_paths");
+      paths.push_back(item.get<std::string>());
+    }
+    const bool model_escalated = request.value("modelEscalated", false);
+    policy = classify_merge_risk(paths, model_escalated);
+  }
+
+  std::lock_guard<std::mutex> lk(mutex_);
+  auto task = store_.get_factory_task(id);
+  if (task.is_null()) return failure(404, "task_not_found");
+  if (task.contains("mergeReceipt") && task["mergeReceipt"].is_object()) {
+    const auto& existing = task["mergeReceipt"];
+    if (existing.value("mergedSha", "") == merged_sha && existing.value("prHead", "") == pr_head)
+      return {200, projection(task)};
+    return failure(409, "merge_receipt_conflict");
+  }
+  if (task.value("paused", false)) return failure(409, "clarification_pending");
+  if (task["claim"].is_null()) return failure(409, "claim_inactive");
+  const auto& claim = task["claim"];
+  if (task.value("generation", 0) != generation || claim.value("generation", 0) != generation)
+    return failure(409, "stale_generation");
+  if (claim.value("role", "") != "drive-green") return failure(409, "role_mismatch");
+  if (const char* lease_error = claim_lease_error(task, request, epoch_seconds_now()))
+    return failure(409, lease_error);
+  if (task.value("state", "") != "state:implementation-go") return failure(409, "invalid_state");
+  if (!task["approvals"].value("implementation", false))
+    return failure(409, "implementation_approval_required");
+  if (task.value("artifact", std::string{}) != pr_head ||
+      task["artifacts"].value("headSha", std::string{}) != pr_head)
+    return failure(409, "stale_pr_head");
+  const bool human_approved = request.value("humanApproved", false);
+  if (task.contains("mergePolicy") && task["mergePolicy"].is_object() &&
+      task["mergePolicy"].value("autonomous", true) == false && !human_approved)
+    return failure(409, "high_risk_merge_requires_human");
+  if (policy && !policy->autonomous && !human_approved)
+    return failure(409, "high_risk_merge_requires_human");
+
+  const auto now = now_iso8601();
+  if (policy)
+    task["mergePolicy"] = {{"autonomous", policy->autonomous}, {"reasons", policy->reasons}};
+  task["mergeReceipt"] = {{"mergedSha", merged_sha},
+                          {"prHead", pr_head},
+                          {"generation", generation},
+                          {"workerId", claim.value("workerId", std::string{})},
+                          {"recordedAt", now}};
+  task["completed"] = true;
+  task["completedAt"] = now;
+  task["pendingAdmission"] = false;
+  task["claim"] = nullptr;
+  supersede_pending_outbox(task, "merge_receipt", now);
+  task["transitions"].push_back(
+      {{"from", task["state"]}, {"to", task["state"]}, {"reason", "merge_receipt"}, {"at", now}});
   task["updatedAt"] = now;
   return persist_update(store_, id, task);
 }
@@ -1389,6 +1571,22 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
           return;
         }
         const auto result = service->record_verdict(request.matches[1], *body);
+        reply(response, result.status, result.body);
+      });
+
+  server.Post(
+      R"(/v1/factory/tasks/([^/]+)/merge-receipt)",
+      [service, reply, parse_body](const httplib::Request& request, httplib::Response& response) {
+        if (!service) {
+          reply(response, 503, {{"error", "factory_unavailable"}});
+          return;
+        }
+        const auto body = parse_body(request);
+        if (!body) {
+          reply(response, 400, {{"error", "invalid_json"}});
+          return;
+        }
+        const auto result = service->record_merge_receipt(request.matches[1], *body);
         reply(response, result.status, result.body);
       });
 
