@@ -196,12 +196,49 @@ std::optional<WorkRequestError> validate_work_request(const WorkRequest& request
   if (request.id.empty() || request.repository.empty() || request.issue <= 0 ||
       request.parent_task.empty())
     return WorkRequestError::MissingIdentity;
-  if (!parse_factory_state(request.requested_stage).has_value())
-    return WorkRequestError::UnknownStage;
+  if (request.requester_agent.empty() || request.requester_role.empty() ||
+      request.requester_session.empty() || request.requester_worker.empty())
+    return WorkRequestError::MissingRequester;
+  const auto stage = parse_factory_state(request.requested_stage);
+  if (!stage.has_value()) return WorkRequestError::UnknownStage;
+  const auto route = admission_for_state(*stage);
+  if (!route.has_value()) return WorkRequestError::UnknownStage;
+  std::string expected_role;
+  switch (route->role) {
+    case FactoryRole::Research:
+      expected_role = "research";
+      break;
+    case FactoryRole::Plan:
+      expected_role = "plan";
+      break;
+    case FactoryRole::Implementation:
+      expected_role = "implementation";
+      break;
+    case FactoryRole::DriveGreen:
+      expected_role = "drive-green";
+      break;
+  }
+  if (request.requested_role.empty()) return WorkRequestError::UnknownRole;
+  if (request.requested_role != "research" && request.requested_role != "plan" &&
+      request.requested_role != "implementation" && request.requested_role != "drive-green")
+    return WorkRequestError::UnknownRole;
+  if (request.requested_role != expected_role) return WorkRequestError::RoleMismatch;
+  if (!claim.role.empty() && request.requester_role != claim.role)
+    return WorkRequestError::RoleMismatch;
+  if ((!claim.agent_id.empty() && request.requester_agent != claim.agent_id) ||
+      (!claim.session_id.empty() && request.requester_session != claim.session_id) ||
+      (!claim.worker_id.empty() && request.requester_worker != claim.worker_id))
+    return WorkRequestError::RequesterMismatch;
+  if (request.requested_budget < 1) return WorkRequestError::InvalidBudget;
+  if (request.requested_budget > claim.max_budget) return WorkRequestError::BudgetExceeded;
   if (request.type == WorkRequestType::Rework && request.findings_ref.empty())
     return WorkRequestError::MissingFindings;
+  if (request.type == WorkRequestType::Rework && request.scope.empty())
+    return WorkRequestError::MissingScope;
   if (request.type == WorkRequestType::Clarification && request.clarification_id.empty())
     return WorkRequestError::MissingClarification;
+  if (request.causation_id.empty() || request.correlation_id.empty())
+    return WorkRequestError::MissingTracing;
   if (!claim.claim_active) return WorkRequestError::ClaimInactive;
   if (request.attempt_generation != claim.generation) return WorkRequestError::StaleGeneration;
   if (request.artifact != claim.artifact) return WorkRequestError::ArtifactMismatch;

@@ -161,6 +161,11 @@ struct ClaimContext {
   std::string generation;
   std::string artifact;
   bool claim_active = true;
+  std::string role;
+  std::string agent_id;
+  std::string session_id;
+  std::string worker_id;
+  int max_budget = 1;
 };
 
 struct WorkRequest {
@@ -170,22 +175,38 @@ struct WorkRequest {
   std::string parent_task;
   std::string attempt_generation;
   std::string requester_agent;
+  std::string requester_role;
+  std::string requester_session;
+  std::string requester_worker;
   WorkRequestType type = WorkRequestType::Rework;
   std::string requested_stage;
+  std::string requested_role;
+  std::string scope;
+  int requested_budget = 0;
   std::string artifact;
   std::string findings_ref;
   std::string clarification_id;
+  std::string causation_id;
+  std::string correlation_id;
 };
 
 enum class WorkRequestError : int {
   None,
   MissingIdentity,
+  MissingRequester,
   ClaimInactive,
   StaleGeneration,
   ArtifactMismatch,
   UnknownStage,
+  UnknownRole,
+  RoleMismatch,
+  RequesterMismatch,
   MissingFindings,
   MissingClarification,
+  MissingScope,
+  MissingTracing,
+  InvalidBudget,
+  BudgetExceeded,
 };
 
 // Validate that a worker may submit this WorkRequest against the current

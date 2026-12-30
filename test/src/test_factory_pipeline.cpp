@@ -299,10 +299,18 @@ WorkRequest make_request(WorkRequestType type = WorkRequestType::Rework) {
   r.parent_task = "task-1";
   r.attempt_generation = "gen-3";
   r.requester_agent = "reviewer-agent";
+  r.requester_role = "implementation";
+  r.requester_session = "session-1";
+  r.requester_worker = "worker-1";
   r.type = type;
-  r.requested_stage = "state:plan-go";
+  r.requested_stage = "state:implementation-no-go";
+  r.requested_role = "implementation";
+  r.scope = "implementation";
+  r.requested_budget = 1;
   r.artifact = "head-abc";
   r.findings_ref = "review-7";
+  r.causation_id = "cause-1";
+  r.correlation_id = "task-1";
   return r;
 }
 }  // namespace
@@ -357,6 +365,48 @@ TEST(FactoryPipelineTest, RequestIdentityAndTypeRequirementsAreEnforced) {
   WorkRequest child = make_request(WorkRequestType::Child);
   child.findings_ref.clear();
   EXPECT_EQ(validate_work_request(child, claim), WorkRequestError::None);
+}
+
+TEST(FactoryPipelineTest, WorkRequestRequiresRequesterRoleScopeBudgetAndTracing) {
+  const ClaimContext claim{"gen-3",          "head-abc",  true,       "implementation",
+                           "reviewer-agent", "session-1", "worker-1", 1};
+
+  WorkRequest missing_requester = make_request();
+  missing_requester.requester_session.clear();
+  EXPECT_EQ(validate_work_request(missing_requester, claim), WorkRequestError::MissingRequester);
+
+  WorkRequest wrong_requester = make_request();
+  wrong_requester.requester_worker = "other-worker";
+  EXPECT_EQ(validate_work_request(wrong_requester, claim), WorkRequestError::RequesterMismatch);
+
+  WorkRequest wrong_role = make_request();
+  wrong_role.requester_role = "plan";
+  EXPECT_EQ(validate_work_request(wrong_role, claim), WorkRequestError::RoleMismatch);
+
+  WorkRequest unknown_role = make_request();
+  unknown_role.requested_role = "bogus";
+  EXPECT_EQ(validate_work_request(unknown_role, claim), WorkRequestError::UnknownRole);
+
+  WorkRequest missing_scope = make_request();
+  missing_scope.scope.clear();
+  EXPECT_EQ(validate_work_request(missing_scope, claim), WorkRequestError::MissingScope);
+
+  WorkRequest missing_tracing = make_request();
+  missing_tracing.causation_id.clear();
+  EXPECT_EQ(validate_work_request(missing_tracing, claim), WorkRequestError::MissingTracing);
+
+  WorkRequest invalid_budget = make_request();
+  invalid_budget.requested_budget = 0;
+  EXPECT_EQ(validate_work_request(invalid_budget, claim), WorkRequestError::InvalidBudget);
+
+  WorkRequest over_budget = make_request();
+  over_budget.requested_budget = 2;
+  EXPECT_EQ(validate_work_request(over_budget, claim), WorkRequestError::BudgetExceeded);
+
+  WorkRequest plan_request = make_request();
+  plan_request.requested_stage = "state:plan-no-go";
+  plan_request.requested_role = "plan";
+  EXPECT_EQ(validate_work_request(plan_request, claim), WorkRequestError::None);
 }
 
 // ── Clarification pause/resume ──────────────────────────────────────────────

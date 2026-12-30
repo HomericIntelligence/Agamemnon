@@ -257,6 +257,21 @@ std::string remediation_stage_for_verdict(VerdictKind kind) {
   }
 }
 
+std::string review_stage_for_verdict(VerdictKind kind) {
+  switch (kind) {
+    case VerdictKind::ResearchGo:
+    case VerdictKind::ResearchNoGo:
+      return "research";
+    case VerdictKind::PlanGo:
+    case VerdictKind::PlanNoGo:
+      return "plan";
+    case VerdictKind::ImplementationGo:
+    case VerdictKind::ImplementationNoGo:
+      return "implementation";
+  }
+  return {};
+}
+
 std::string remediation_stage_for_scope(FindingScope scope) {
   switch (scope) {
     case FindingScope::Requirements:
@@ -497,6 +512,7 @@ FactoryResponse FactoryService::create_task(const json& request) {
         {"verdicts", json::array()},
         {"escalations", json::array()},
         {"requests", json::object()},
+        {"workRequestRecords", json::object()},
         {"remediation",
          {{"budget", config_.remediation_budget},
           {"used", {{"research", 0}, {"plan", 0}, {"implementation", 0}}}}},
@@ -610,10 +626,39 @@ FactoryResponse FactoryService::record_verdict(const std::string& id, const json
   verdict.artifact = request.value("artifact", std::string{});
   verdict.reviewer = request.value("reviewer", std::string{});
   verdict.author = request.value("author", std::string{});
+  std::string verdict_id;
+  if (request.contains("verdictId")) {
+    if (!request["verdictId"].is_string() ||
+        !valid_identifier(request["verdictId"].get<std::string>()))
+      return failure(400, "invalid_verdict_id");
+    verdict_id = request["verdictId"].get<std::string>();
+  } else {
+    verdict_id = "verdict-" + generate_uuid();
+  }
 
   std::lock_guard<std::mutex> lk(mutex_);
   auto task = store_.get_factory_task(id);
   if (task.is_null()) return failure(404, "task_not_found");
+  if (task.contains("verdicts") && task["verdicts"].is_array()) {
+    for (const auto& existing : task["verdicts"]) {
+      if (!existing.is_object() || existing.value("verdictId", "") != verdict_id) continue;
+      const bool same = existing.value("kind", "") == verdict_kind_name(*kind) &&
+                        existing.value("artifact", "") == verdict.artifact &&
+                        existing.value("reviewer", "") == verdict.reviewer &&
+                        existing.value("author", "") == verdict.author &&
+                        (!request.contains("generation") || !existing.contains("generation") ||
+                         existing["generation"] == request["generation"]);
+      if (!same) return failure(409, "verdict_conflict");
+      return {200, projection(task)};
+    }
+    for (const auto& existing : task["verdicts"]) {
+      if (!existing.is_object()) continue;
+      if (existing.value("stage", "") == review_stage_for_verdict(*kind) &&
+          existing.value("artifact", "") == verdict.artifact &&
+          existing.value("generation", -1) == task.value("generation", 0))
+        return failure(409, "duplicate_verdict");
+    }
+  }
   if (task.value("paused", false)) return failure(409, "clarification_pending");
   if (task["claim"].is_null()) return failure(409, "claim_inactive");
   const auto& claim = task["claim"];
@@ -679,7 +724,12 @@ FactoryResponse FactoryService::record_verdict(const std::string& id, const json
       break;
   }
   task["artifacts"][artifact_field(artifact_kind)] = verdict.artifact;
-  json verdict_record = {{"kind", verdict_kind_name(*kind)},
+  json verdict_record = {{"verdictId", verdict_id},
+                         {"kind", verdict_kind_name(*kind)},
+                         {"stage", review_stage_for_verdict(*kind)},
+                         {"generation", task.value("generation", 0)},
+                         {"attempt", task.value("attempt", 1)},
+                         {"role", claim.value("role", "")},
                          {"state", verdict_label},
                          {"artifactKind", artifact_kind_name(artifact_kind)},
                          {"artifact", verdict.artifact},
@@ -794,29 +844,64 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
   // Parse the finding scope before validation; rework requires a valid owner scope.
   std::optional<std::string> scope;
   if (*type == WorkRequestType::Rework) {
-    scope = parse_finding_scope(request.value("scope", std::string{}))
-                ? std::optional<std::string>(request.value("scope", std::string{}))
-                : std::nullopt;
+    const auto scope_value = request.value("scope", std::string{});
+    scope =
+        parse_finding_scope(scope_value) ? std::optional<std::string>(scope_value) : std::nullopt;
+  }
+  int requested_budget = 0;
+  if (request.contains("requestedBudget")) {
+    if (!request["requestedBudget"].is_number_integer())
+      return failure(400, "invalid_requested_budget");
+    requested_budget = request["requestedBudget"].get<int>();
   }
 
   WorkRequest work_request;
   work_request.id = request_id;
-  work_request.repository = request.value("repository", task.value("repository", ""));
-  work_request.issue = request.value("issue", task.value("issue", 0));
-  work_request.parent_task = request.value("parentTask", id);
-  work_request.attempt_generation =
-      request.value("attemptGeneration", std::to_string(task.value("generation", 0)));
+  work_request.repository = request.value("repository", std::string{});
+  work_request.issue = request.value("issue", 0);
+  work_request.parent_task = request.value("parentTask", std::string{});
+  work_request.attempt_generation = request.value("attemptGeneration", std::string{});
   work_request.requester_agent = request.value("requester", std::string{});
+  work_request.requester_role = request.value("requesterRole", std::string{});
+  work_request.requester_session = request.value("requesterSession", std::string{});
+  work_request.requester_worker = request.value("requesterWorker", std::string{});
   work_request.type = *type;
-  work_request.requested_stage = request.value("requestedStage", task.value("state", ""));
-  work_request.artifact = request.value("artifact", task.value("artifact", std::string{}));
+  work_request.requested_stage = request.value("requestedStage", std::string{});
+  work_request.requested_role = request.value("requestedRole", std::string{});
+  work_request.scope = request.value("scope", std::string{});
+  work_request.requested_budget = requested_budget;
+  work_request.artifact = request.value("artifact", std::string{});
   work_request.findings_ref = request.value("findingsRef", std::string{});
   work_request.clarification_id = request.value("clarificationId", std::string{});
+  work_request.causation_id = request.value("causationId", std::string{});
+  work_request.correlation_id = request.value("correlationId", std::string{});
 
   ClaimContext claim;
   claim.generation = std::to_string(task.value("generation", 0));
   claim.artifact = task.value("artifact", "");
   claim.claim_active = !task.value("paused", false) && !task["claim"].is_null();
+  claim.role = task["claim"].is_object() ? task["claim"].value("role", std::string{}) : "";
+  claim.agent_id = task["claim"].is_object() ? task["claim"].value("agentId", std::string{}) : "";
+  claim.session_id =
+      task["claim"].is_object() ? task["claim"].value("sessionId", std::string{}) : "";
+  claim.worker_id = task["claim"].is_object() ? task["claim"].value("workerId", std::string{}) : "";
+  claim.max_budget = config_.remediation_budget;
+
+  if (!task.contains("workRequestRecords") || !task["workRequestRecords"].is_object())
+    task["workRequestRecords"] = json::object();
+  for (const auto& [existing_id, record] : task["workRequestRecords"].items()) {
+    (void)existing_id;
+    if (!record.is_object()) continue;
+    if (record.value("type", "") == type_value &&
+        record.value("attemptGeneration", "") == work_request.attempt_generation &&
+        record.value("artifact", "") == work_request.artifact &&
+        record.value("scope", "") == work_request.scope &&
+        record.value("findingsRef", "") == work_request.findings_ref &&
+        record.value("clarificationId", "") == work_request.clarification_id &&
+        record.value("requestedStage", "") == work_request.requested_stage &&
+        record.value("requestedRole", "") == work_request.requested_role)
+      return failure(409, "equivalent_request_active");
+  }
 
   // Validate identity, generation, stage, findings, and the active claim before mutation.
   const auto error = validate_work_request(work_request, claim);
@@ -824,12 +909,28 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
   switch (*error) {
     case WorkRequestError::MissingIdentity:
       return failure(400, "missing_request_identity");
+    case WorkRequestError::MissingRequester:
+      return failure(400, "missing_requester_identity");
     case WorkRequestError::UnknownStage:
       return failure(400, "unknown_stage");
+    case WorkRequestError::UnknownRole:
+      return failure(400, "unknown_role");
+    case WorkRequestError::RoleMismatch:
+      return failure(409, "role_mismatch");
+    case WorkRequestError::RequesterMismatch:
+      return failure(409, "requester_mismatch");
     case WorkRequestError::MissingFindings:
       return failure(400, "missing_findings");
     case WorkRequestError::MissingClarification:
       return failure(400, "missing_clarification");
+    case WorkRequestError::MissingScope:
+      return failure(400, "missing_scope");
+    case WorkRequestError::MissingTracing:
+      return failure(400, "missing_tracing");
+    case WorkRequestError::InvalidBudget:
+      return failure(400, "invalid_requested_budget");
+    case WorkRequestError::BudgetExceeded:
+      return failure(409, "request_budget_exceeded");
     case WorkRequestError::ClaimInactive:
       return failure(409, "claim_inactive");
     case WorkRequestError::StaleGeneration:
@@ -849,6 +950,8 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
       if (!scope) return failure(400, "invalid_finding_scope");
       const auto parsed_scope = parse_finding_scope(*scope);
       const auto route = route_defect(*parsed_scope);
+      if (work_request.requested_role != role_name(route.role))
+        return failure(409, "role_mismatch");
       const auto label = factory_state_label(route.verdict_state);
       const auto stage = remediation_stage_for_scope(*parsed_scope);
       const bool exhausted = consume_remediation_budget(task, stage, config_.remediation_budget);
@@ -916,6 +1019,26 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
     }
   }
   task["updatedAt"] = now;
+  task["workRequestRecords"][request_id] = {{"id", request_id},
+                                            {"type", type_value},
+                                            {"repository", work_request.repository},
+                                            {"issue", work_request.issue},
+                                            {"parentTask", work_request.parent_task},
+                                            {"attemptGeneration", work_request.attempt_generation},
+                                            {"requester", work_request.requester_agent},
+                                            {"requesterRole", work_request.requester_role},
+                                            {"requesterSession", work_request.requester_session},
+                                            {"requesterWorker", work_request.requester_worker},
+                                            {"requestedStage", work_request.requested_stage},
+                                            {"requestedRole", work_request.requested_role},
+                                            {"scope", work_request.scope},
+                                            {"requestedBudget", work_request.requested_budget},
+                                            {"artifact", work_request.artifact},
+                                            {"findingsRef", work_request.findings_ref},
+                                            {"clarificationId", work_request.clarification_id},
+                                            {"causationId", work_request.causation_id},
+                                            {"correlationId", work_request.correlation_id},
+                                            {"at", now}};
   const json stored_result = projection(task);
   task["requests"][request_id] = stored_result;
   auto response = persist_update(store_, id, task);
@@ -986,10 +1109,26 @@ FactoryResponse FactoryService::answer_clarification(const std::string& id,
   std::lock_guard<std::mutex> lk(mutex_);
   auto task = store_.get_factory_task(id);
   if (task.is_null()) return failure(404, "task_not_found");
-  if (!task["pendingQuestion"].is_object()) return failure(409, "question_not_pending");
+  if (task.value("completed", false)) return failure(409, "task_ineligible");
+  if (!task["pendingQuestion"].is_object()) {
+    if (task.contains("questions") && task["questions"].is_array()) {
+      for (auto it = task["questions"].rbegin(); it != task["questions"].rend(); ++it) {
+        if (!it->is_object() || it->value("questionId", "") != question_id) continue;
+        const auto answer = it->contains("answer") && (*it)["answer"].is_object() ? (*it)["answer"]
+                                                                                  : json::object();
+        if (answer.value("scopeRevision", "") != scope_revision)
+          return failure(409, "scope_mismatch");
+        if (answer.value("changesRequirements", false) != changes)
+          return failure(409, "question_not_pending");
+        return {200, projection(task)};
+      }
+    }
+    return failure(409, "question_not_pending");
+  }
   const auto& pending = task["pendingQuestion"];
   const auto saved_state = parse_factory_state(pending.value("savedState", ""));
   if (!saved_state) return failure(409, "question_not_pending");
+  if (!admission_for_state(*saved_state).has_value()) return failure(409, "task_ineligible");
 
   ClarificationState question_state;
   question_state.question_id = pending.value("questionId", "");
