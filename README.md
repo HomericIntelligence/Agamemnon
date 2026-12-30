@@ -48,7 +48,8 @@ The REST API exposes 25 endpoints across agents, teams, tasks, workflows, and ch
 - **[docs/api/README.md](docs/api/README.md)** — Human-readable endpoint reference with request/response tables
 - **[docs/api/openapi.yaml](docs/api/openapi.yaml)** — OpenAPI 3.1 specification (machine-readable)
 - **[docs/api/nats-events.md](docs/api/nats-events.md)** — NATS subject reference for all published/subscribed events
-- **[docs/factory.md](docs/factory.md)** — GitHub-triggered factory admission, WorkRequest, verdict, clarification, and merge receipt contract
+- **[docs/factory.md](docs/factory.md)** — GitHub-triggered factory admission,
+  WorkRequest, verdict, clarification, and merge receipt contract
 
 Validate the spec locally:
 
