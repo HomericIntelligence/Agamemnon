@@ -1244,11 +1244,14 @@ TEST(FactoryServiceRework, FreshReviewSessionUnderClaimWorkerIsAccepted) {
                                                     {"sessionId", "worker-1-stage-session"},
                                                     {"leaseSeconds", 60}});
   ASSERT_EQ(claimed.status, 200) << claimed.body.dump();
+  const auto lease_id = claimed.body["claim"].value("leaseId", "");
+  ASSERT_FALSE(lease_id.empty());
 
   auto request = rework_request(id, "wr-fresh", "implementation", "4", head["head"]);
   request["requester"] = "worker-1:worker-1-review-session";
   request["requesterSession"] = "worker-1-review-session";
   request["requesterWorker"] = "worker-1";
+  request["leaseId"] = lease_id;
   const auto accepted = env.service->submit_work_request(id, request);
   ASSERT_EQ(accepted.status, 201) << accepted.body.dump();
   EXPECT_EQ(accepted.body["state"], "state:implementation-no-go");
@@ -1272,14 +1275,56 @@ TEST(FactoryServiceRework, FreshReviewSessionUnderClaimWorkerIsAccepted) {
                                                {"sessionId", "worker-1-stage-session"},
                                                {"leaseSeconds", 60}});
   ASSERT_EQ(other_claim.status, 200) << other_claim.body.dump();
+  const auto other_lease_id = other_claim.body["claim"].value("leaseId", "");
+  ASSERT_FALSE(other_lease_id.empty());
   auto wrong_worker =
       rework_request(other_id, "wr-other", "implementation", "4", other_head["head"]);
   wrong_worker["requester"] = "worker-2:review";
   wrong_worker["requesterSession"] = "review";
   wrong_worker["requesterWorker"] = "worker-2";
+  wrong_worker["leaseId"] = other_lease_id;
   const auto rejected = other_env.service->submit_work_request(other_id, wrong_worker);
   EXPECT_EQ(rejected.status, 409);
   EXPECT_EQ(rejected.body["error"], "requester_mismatch");
+}
+
+TEST(FactoryServiceRework, RejectsStaleWorkRequestLease) {
+  FactoryOutboxEnv env;
+  const auto head = drive_to_pr_head(env);
+  const auto id = head["id"].get<std::string>();
+  const auto claimed = env.service->claim_task(id, {{"generation", 4},
+                                                    {"role", "implementation"},
+                                                    {"agentId", "worker-1-implementation"},
+                                                    {"workerId", "worker-1"},
+                                                    {"sessionId", "worker-1-stage-session"},
+                                                    {"leaseSeconds", 60}});
+  ASSERT_EQ(claimed.status, 200) << claimed.body.dump();
+  const auto lease_id = claimed.body["claim"].value("leaseId", "");
+  ASSERT_FALSE(lease_id.empty());
+
+  const auto make_request = [&](const std::string& request_id) {
+    auto request = rework_request(id, request_id, "implementation", "4", head["head"]);
+    request["requester"] = "worker-1:worker-1-review-session";
+    request["requesterSession"] = "worker-1-review-session";
+    request["requesterWorker"] = "worker-1";
+    return request;
+  };
+  const auto missing_lease = make_request("wr-missing-lease");
+  const auto missing_response = env.service->submit_work_request(id, missing_lease);
+  EXPECT_EQ(missing_response.status, 409);
+  EXPECT_EQ(missing_response.body["error"], "claim_lease_mismatch");
+
+  auto stale_lease = make_request("wr-stale-lease");
+  stale_lease["leaseId"] = "lease-old";
+  const auto stale_response = env.service->submit_work_request(id, stale_lease);
+  EXPECT_EQ(stale_response.status, 409);
+  EXPECT_EQ(stale_response.body["error"], "claim_lease_mismatch");
+
+  auto current_lease = make_request("wr-current-lease");
+  current_lease["leaseId"] = lease_id;
+  const auto accepted = env.service->submit_work_request(id, current_lease);
+  ASSERT_EQ(accepted.status, 201) << accepted.body.dump();
+  EXPECT_EQ(accepted.body["state"], "state:implementation-no-go");
 }
 
 TEST(FactoryServiceClarification, PausesClaimAndResumesOnlyScopedAnswer) {

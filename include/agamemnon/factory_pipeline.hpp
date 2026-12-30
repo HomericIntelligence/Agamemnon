@@ -167,6 +167,7 @@ struct ClaimContext {
   std::string worker_id;
   int max_budget = 1;
   bool claim_expired = false;
+  std::string lease_id;
 };
 
 struct WorkRequest {
@@ -179,6 +180,7 @@ struct WorkRequest {
   std::string requester_role;
   std::string requester_session;
   std::string requester_worker;
+  std::string lease_id;
   WorkRequestType type = WorkRequestType::Rework;
   std::string requested_stage;
   std::string requested_role;
@@ -209,10 +211,12 @@ enum class WorkRequestError : int {
   MissingTracing,
   InvalidBudget,
   BudgetExceeded,
+  LeaseMismatch,
 };
 
 // Validate that a worker may submit this WorkRequest against the current
-// claim. A stale generation, inactive claim, or changed artifact is rejected.
+// claim. A stale lease or generation, inactive claim, or changed artifact is
+// rejected.
 std::optional<WorkRequestError> validate_work_request(const WorkRequest& request,
                                                       const ClaimContext& claim);
 
