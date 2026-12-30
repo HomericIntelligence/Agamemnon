@@ -671,6 +671,7 @@ FactoryResponse FactoryService::admit(const std::string& id, const json& /*reque
 }
 
 FactoryResponse FactoryService::submit_work_request(const std::string& id, const json& request) {
+  // Work requests are idempotent by client-supplied id; replay returns the stored projection.
   if (!request.is_object()) return failure(400, "invalid_request");
   const auto request_id = request.value("id", std::string{});
   if (!valid_identifier(request_id)) return failure(400, "missing_request_identity");
@@ -684,6 +685,7 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
   if (task["requests"].is_object() && task["requests"].contains(request_id))
     return {200, task["requests"][request_id]};
 
+  // Clarification requests only confirm a pending question for the current scope revision.
   if (*type == WorkRequestType::Clarification) {
     const auto clarification_id = request.value("clarificationId", std::string{});
     if (clarification_id.empty()) return failure(400, "missing_clarification");
@@ -697,6 +699,7 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
     return {201, stored_result};
   }
 
+  // Parse the finding scope before validation; rework requires a valid owner scope.
   std::optional<std::string> scope;
   if (*type == WorkRequestType::Rework) {
     scope = parse_finding_scope(request.value("scope", std::string{}))
@@ -723,6 +726,7 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
   claim.artifact = task.value("artifact", "");
   claim.claim_active = !task.value("paused", false) && !task["claim"].is_null();
 
+  // Validate identity, generation, stage, findings, and the active claim before mutation.
   const auto error = validate_work_request(work_request, claim);
   if (!error) return failure(503, "work_request_validation_unavailable");
   switch (*error) {
@@ -747,6 +751,7 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
   const auto now = now_iso8601();
   const auto previous_state = task.value("state", std::string{});
   const bool previous_paused = task.value("paused", false);
+  // Apply the type-specific state transition and invalidate downstream approvals on rework.
   switch (*type) {
     case WorkRequestType::Rework: {
       if (!scope) return failure(400, "invalid_finding_scope");
@@ -806,6 +811,7 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
   auto response = persist_update(store_, id, task);
   if (response.status != 200) return response;
   FactoryResponse created{201, stored_result};
+  // Project labels when the state or pause flag changed so routing follows GitHub.
   if (task.value("state", std::string{}) != previous_state ||
       task.value("paused", false) != previous_paused)
     return finalize_label_projection_(id, task, std::move(created));
@@ -1231,11 +1237,13 @@ FactoryResponse FactoryService::reconcile_outbox() {
 }
 
 void register_factory_routes(httplib::Server& server, std::shared_ptr<FactoryService> service) {
+  // Shared JSON reply helper stamps the API version header on every response.
   auto reply = [](httplib::Response& response, int status, const json& body) {
     response.status = status;
     response.set_header("X-API-Version", std::string(kVersion));
     response.set_content(body.dump(), "application/json");
   };
+  // Missing bodies parse as an empty object; malformed JSON returns nullopt.
   auto parse_body = [](const httplib::Request& request) -> std::optional<json> {
     if (request.body.empty()) return json::object();
     try {
@@ -1245,6 +1253,7 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
     }
   };
 
+  // Task creation returns the stored task plus admission state.
   server.Post("/v1/factory/tasks", [service, reply, parse_body](const httplib::Request& request,
                                                                 httplib::Response& response) {
     if (!service) {
@@ -1260,6 +1269,7 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
     reply(response, result.status, result.body);
   });
 
+  // Task listing accepts bounded limit and offset query parameters.
   server.Get("/v1/factory/tasks",
              [service, reply](const httplib::Request& request, httplib::Response& response) {
                if (!service) {
@@ -1281,6 +1291,7 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
                reply(response, result.status, result.body);
              });
 
+  // Reconcile endpoints retry labels, admissions, and outbox dispatch independently.
   server.Post("/v1/factory/reconcile-labels",
               [service, reply](const httplib::Request&, httplib::Response& response) {
                 if (!service) {
@@ -1311,6 +1322,7 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
                 reply(response, result.status, result.body);
               });
 
+  // Combined reconcile runs the three idempotent repair passes in order.
   server.Post("/v1/factory/reconcile", [service, reply](const httplib::Request&,
                                                         httplib::Response& response) {
     if (!service) {
@@ -1336,6 +1348,7 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
           {{"labels", labels.body}, {"admissions", admissions.body}, {"outbox", outbox.body}});
   });
 
+  // Per-task routes read and mutate one durable factory task by id.
   server.Get(R"(/v1/factory/tasks/([^/]+))",
              [service, reply](const httplib::Request& request, httplib::Response& response) {
                if (!service) {
@@ -1346,6 +1359,7 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
                reply(response, result.status, result.body);
              });
 
+  // Worker routes record artifacts, verdicts, and WorkRequests for one task.
   server.Post(
       R"(/v1/factory/tasks/([^/]+)/artifacts)",
       [service, reply, parse_body](const httplib::Request& request, httplib::Response& response) {
@@ -1410,6 +1424,7 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
         reply(response, result.status, result.body);
       });
 
+  // Lease routes claim, renew, and release worker ownership for the current generation.
   server.Post(
       R"(/v1/factory/tasks/([^/]+)/claim)",
       [service, reply, parse_body](const httplib::Request& request, httplib::Response& response) {
@@ -1458,6 +1473,7 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
         reply(response, result.status, result.body);
       });
 
+  // Clarification routes pause work on a question and accept its scoped answer.
   server.Post(
       R"(/v1/factory/tasks/([^/]+)/clarifications)",
       [service, reply, parse_body](const httplib::Request& request, httplib::Response& response) {
