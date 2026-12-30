@@ -1195,19 +1195,21 @@ FactoryResponse FactoryService::record_merge_receipt(const std::string& id, cons
   if (!request.contains("generation") || !request["generation"].is_number_integer())
     return failure(400, "missing_generation");
   const int generation = request["generation"].get<int>();
-  std::optional<MergePolicyDecision> policy;
-  if (request.contains("changedPaths")) {
-    if (!request["changedPaths"].is_array() || request["changedPaths"].size() > 4096)
+  if (!request.contains("changedPaths") || !request["changedPaths"].is_array() ||
+      request["changedPaths"].size() > 4096)
+    return failure(400, "invalid_changed_paths");
+  std::vector<std::string> paths;
+  for (const auto& item : request["changedPaths"]) {
+    if (!item.is_string() || item.get_ref<const std::string&>().size() > 4096)
       return failure(400, "invalid_changed_paths");
-    std::vector<std::string> paths;
-    for (const auto& item : request["changedPaths"]) {
-      if (!item.is_string() || item.get_ref<const std::string&>().size() > 4096)
-        return failure(400, "invalid_changed_paths");
-      paths.push_back(item.get<std::string>());
-    }
-    const bool model_escalated = request.value("modelEscalated", false);
-    policy = classify_merge_risk(paths, model_escalated);
+    paths.push_back(item.get<std::string>());
   }
+  if (request.contains("modelEscalated") && !request["modelEscalated"].is_boolean())
+    return failure(400, "invalid_model_escalated");
+  if (request.contains("humanApproved") && !request["humanApproved"].is_boolean())
+    return failure(400, "invalid_human_approved");
+  const bool model_escalated = request.value("modelEscalated", false);
+  const MergePolicyDecision policy = classify_merge_risk(paths, model_escalated);
 
   std::lock_guard<std::mutex> lk(mutex_);
   auto task = store_.get_factory_task(id);
@@ -1236,12 +1238,12 @@ FactoryResponse FactoryService::record_merge_receipt(const std::string& id, cons
   if (task.contains("mergePolicy") && task["mergePolicy"].is_object() &&
       task["mergePolicy"].value("autonomous", true) == false && !human_approved)
     return failure(409, "high_risk_merge_requires_human");
-  if (policy && !policy->autonomous && !human_approved)
-    return failure(409, "high_risk_merge_requires_human");
+  if (!policy.autonomous && !human_approved) return failure(409, "high_risk_merge_requires_human");
 
   const auto now = now_iso8601();
-  if (policy)
-    task["mergePolicy"] = {{"autonomous", policy->autonomous}, {"reasons", policy->reasons}};
+  task["mergePolicy"] = {{"autonomous", policy.autonomous},
+                         {"reasons", policy.reasons},
+                         {"modelEscalated", model_escalated}};
   task["mergeReceipt"] = {{"mergedSha", merged_sha},
                           {"prHead", pr_head},
                           {"generation", generation},

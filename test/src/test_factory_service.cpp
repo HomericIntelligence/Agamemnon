@@ -1916,11 +1916,31 @@ TEST(FactoryServiceMergeReceipt, RequiresDriveGreenLeaseBoundHeadAndRecordsRecei
   EXPECT_EQ(invalid_sha.status, 400);
   EXPECT_EQ(invalid_sha.body["error"], "invalid_merged_sha");
 
+  auto missing_paths = base;
+  const auto missing_paths_response = env.service->record_merge_receipt(id, missing_paths);
+  EXPECT_EQ(missing_paths_response.status, 400);
+  EXPECT_EQ(missing_paths_response.body["error"], "invalid_changed_paths");
+
+  auto bad_flag = base;
+  bad_flag["changedPaths"] = json::array({"src/app.cpp"});
+  bad_flag["modelEscalated"] = "yes";
+  const auto bad_flag_response = env.service->record_merge_receipt(id, bad_flag);
+  EXPECT_EQ(bad_flag_response.status, 400);
+  EXPECT_EQ(bad_flag_response.body["error"], "invalid_model_escalated");
+
   auto stale = base;
+  stale["changedPaths"] = json::array({"src/app.cpp"});
   stale["prHead"] = "deadbeef1234";
   const auto stale_head = env.service->record_merge_receipt(id, stale);
   EXPECT_EQ(stale_head.status, 409);
   EXPECT_EQ(stale_head.body["error"], "stale_pr_head");
+
+  auto modeled = base;
+  modeled["changedPaths"] = json::array({"src/app.cpp"});
+  modeled["modelEscalated"] = true;
+  const auto escalated = env.service->record_merge_receipt(id, modeled);
+  EXPECT_EQ(escalated.status, 409);
+  EXPECT_EQ(escalated.body["error"], "high_risk_merge_requires_human");
 
   auto high_risk = base;
   high_risk["changedPaths"] = json::array({"docs/adr/027-contract.md"});
