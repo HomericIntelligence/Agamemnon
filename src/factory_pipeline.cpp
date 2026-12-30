@@ -282,6 +282,54 @@ MergePolicyDecision classify_merge_risk(const std::vector<std::string>& paths, b
   return decision;
 }
 
+MergeGateDecision evaluate_merge_gate(const MergeGateReadback& readback,
+                                      const std::string& expected_head,
+                                      const std::string& expected_merged_sha,
+                                      const std::string& expected_auto_merge_actor) {
+  std::set<std::string> reasons;
+  if (!readback.merged) reasons.insert("pull_request_not_merged");
+  if (readback.head_sha != expected_head) reasons.insert("stale_pr_head");
+  if (!expected_merged_sha.empty() && readback.merge_commit_sha != expected_merged_sha)
+    reasons.insert("merge_sha_mismatch");
+  if (!readback.checks_complete) reasons.insert("checks_incomplete");
+  auto check_passes = [](const MergeGateCheck& check) {
+    return check.status == "COMPLETED" &&
+           (check.conclusion == "SUCCESS" || check.conclusion == "SKIPPED" ||
+            check.conclusion == "NEUTRAL");
+  };
+  for (const auto& required : readback.required_checks) {
+    bool found = false;
+    bool failed = false;
+    for (const auto& check : readback.checks) {
+      if (check.name != required) continue;
+      found = true;
+      if (!check_passes(check)) failed = true;
+    }
+    if (!found)
+      reasons.insert("required_check_missing:" + required);
+    else if (failed)
+      reasons.insert("required_check_failed:" + required);
+  }
+  if (!readback.review_threads_complete) reasons.insert("review_threads_incomplete");
+  if (readback.unresolved_review_threads > 0) reasons.insert("unresolved_review_threads");
+  if (readback.required_approving_reviews > 0) {
+    if (!readback.reviews_complete) reasons.insert("reviews_incomplete");
+    if (readback.approving_reviews < readback.required_approving_reviews)
+      reasons.insert("required_reviews_missing");
+  }
+  if (readback.required_signatures && !readback.signature_valid)
+    reasons.insert("signature_required");
+  if (readback.requires_merge_queue && !readback.merge_queue_used)
+    reasons.insert("merge_queue_required");
+  if (readback.auto_merge_enabled &&
+      (expected_auto_merge_actor.empty() || readback.auto_merge_actor != expected_auto_merge_actor))
+    reasons.insert("auto_merge_owner_mismatch");
+  MergeGateDecision decision;
+  decision.reasons.assign(reasons.begin(), reasons.end());
+  decision.approved = decision.reasons.empty();
+  return decision;
+}
+
 std::optional<ClarificationOutcome> resolve_clarification_answer(const ClarificationState& question,
                                                                  const ClarificationAnswer& answer,
                                                                  ClarificationAnswerError* error) {

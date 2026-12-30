@@ -1882,11 +1882,28 @@ TEST(FactoryServiceRework, ReworkRequestsConsumeStageRemediationBudget) {
   }
 }
 
+MergeGateReadback valid_merge_gate(const std::string& pr_head) {
+  MergeGateReadback readback;
+  readback.head_sha = pr_head;
+  readback.state = "MERGED";
+  readback.merge_commit_sha = "abcdef123456";
+  readback.base_ref = "main";
+  readback.merged = true;
+  readback.required_signatures = true;
+  readback.signature_valid = true;
+  readback.requires_merge_queue = true;
+  readback.merge_queue_used = true;
+  readback.required_checks = {"lint", "unit-tests"};
+  readback.checks = {{"lint", "COMPLETED", "SUCCESS"}, {"unit-tests", "COMPLETED", "SUCCESS"}};
+  return readback;
+}
+
 TEST(FactoryServiceMergeReceipt, RequiresDriveGreenLeaseBoundHeadAndRecordsReceipt) {
   FactoryOutboxEnv env;
   const auto head = drive_to_pr_head(env);
   const auto id = head["id"].get<std::string>();
   const auto pr_head = head["head"].get<std::string>();
+  env.gh->merge_gate_readback = valid_merge_gate(pr_head);
   const auto implementation_go =
       env.service->record_verdict(id, {{"kind", "implementation-go"},
                                        {"artifact", pr_head},
@@ -1904,17 +1921,22 @@ TEST(FactoryServiceMergeReceipt, RequiresDriveGreenLeaseBoundHeadAndRecordsRecei
                                                     {"leaseSeconds", 60}});
   ASSERT_EQ(claimed.status, 200) << claimed.body.dump();
   const auto lease_id = claimed.body["claim"].value("leaseId", "");
-  const auto base = json{{"generation", generation},
-                         {"leaseId", lease_id},
-                         {"workerId", "worker-green"},
-                         {"mergedSha", "abcdef123456"},
-                         {"prHead", pr_head}};
+  const auto base =
+      json{{"generation", generation}, {"leaseId", lease_id},         {"workerId", "worker-green"},
+           {"prNumber", 42},           {"mergedSha", "abcdef123456"}, {"prHead", pr_head}};
 
   auto invalid = base;
   invalid["mergedSha"] = "not-a-sha";
   const auto invalid_sha = env.service->record_merge_receipt(id, invalid);
   EXPECT_EQ(invalid_sha.status, 400);
   EXPECT_EQ(invalid_sha.body["error"], "invalid_merged_sha");
+
+  auto missing_pr = base;
+  missing_pr["changedPaths"] = json::array({"src/app.cpp"});
+  missing_pr.erase("prNumber");
+  const auto missing_pr_response = env.service->record_merge_receipt(id, missing_pr);
+  EXPECT_EQ(missing_pr_response.status, 400);
+  EXPECT_EQ(missing_pr_response.body["error"], "invalid_pr_number");
 
   auto missing_paths = base;
   const auto missing_paths_response = env.service->record_merge_receipt(id, missing_paths);
@@ -1948,12 +1970,35 @@ TEST(FactoryServiceMergeReceipt, RequiresDriveGreenLeaseBoundHeadAndRecordsRecei
   EXPECT_EQ(denied.status, 409);
   EXPECT_EQ(denied.body["error"], "high_risk_merge_requires_human");
 
+  auto auto_request = base;
+  auto_request["changedPaths"] = json::array({"src/app.cpp"});
+  env.gh->fail_merge_gate_readback = true;
+  const auto unavailable = env.service->record_merge_receipt(id, auto_request);
+  EXPECT_EQ(unavailable.status, 503);
+  EXPECT_EQ(unavailable.body["error"], "merge_gate_unavailable");
+  env.gh->fail_merge_gate_readback = false;
+
+  auto gate_facts = valid_merge_gate(pr_head);
+  gate_facts.unresolved_review_threads = 1;
+  env.gh->merge_gate_readback = gate_facts;
+  const auto gate_denied = env.service->record_merge_receipt(id, auto_request);
+  EXPECT_EQ(gate_denied.status, 409);
+  EXPECT_EQ(gate_denied.body["error"], "merge_gate_denied");
+  EXPECT_NE(std::find(gate_denied.body["reasons"].begin(), gate_denied.body["reasons"].end(),
+                      "unresolved_review_threads"),
+            gate_denied.body["reasons"].end());
+  env.gh->merge_gate_readback = valid_merge_gate(pr_head);
+
   high_risk["humanApproved"] = true;
   const auto recorded = env.service->record_merge_receipt(id, high_risk);
   ASSERT_EQ(recorded.status, 200) << recorded.body.dump();
   EXPECT_TRUE(recorded.body["completed"].get<bool>());
   EXPECT_EQ(recorded.body["mergeReceipt"]["mergedSha"], "abcdef123456");
   EXPECT_EQ(recorded.body["mergeReceipt"]["prHead"], pr_head);
+  EXPECT_EQ(recorded.body["mergeReceipt"]["prNumber"], 42);
+  EXPECT_EQ(recorded.body["mergeReceipt"]["gate"]["requiredChecks"],
+            json::array({"lint", "unit-tests"}));
+  EXPECT_TRUE(recorded.body["mergeReceipt"]["gate"]["mergeQueueUsed"].get<bool>());
   EXPECT_TRUE(recorded.body["claim"].is_null());
   EXPECT_FALSE(recorded.body["pendingAdmission"].get<bool>());
   EXPECT_EQ(recorded.body["mergePolicy"]["autonomous"], false);

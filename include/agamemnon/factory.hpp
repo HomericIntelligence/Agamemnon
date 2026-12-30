@@ -23,6 +23,7 @@ struct FactoryConfig {
   std::string factory_assignee;
   std::vector<std::string> allowed_repositories;
   int remediation_budget = 3;
+  std::string merge_identity;
 };
 
 struct FactoryResponse {

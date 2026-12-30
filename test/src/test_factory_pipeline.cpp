@@ -1,5 +1,6 @@
 #include "agamemnon/factory_pipeline.hpp"
 
+#include <algorithm>
 #include <array>
 #include <string>
 #include <vector>
@@ -440,6 +441,97 @@ TEST(FactoryPipelineTest, MergePolicyDeniesProtectedSecretAndInvalidPaths) {
   EXPECT_FALSE(classify_merge_risk({"../outside.txt"}).autonomous);
   EXPECT_FALSE(classify_merge_risk({"src/ok.cpp"}, true).autonomous);
   EXPECT_FALSE(classify_merge_risk({"infra/main.tf"}, false, {"infra/"}).autonomous);
+}
+
+TEST(FactoryPipelineTest, MergeGateAcceptsVerifiedMergedDelivery) {
+  MergeGateReadback readback;
+  readback.head_sha = std::string(40, 'a');
+  readback.merge_commit_sha = std::string(40, 'b');
+  readback.merged = true;
+  readback.required_signatures = true;
+  readback.signature_valid = true;
+  readback.requires_merge_queue = true;
+  readback.merge_queue_used = true;
+  readback.required_checks = {"lint", "unit-tests"};
+  readback.checks = {{"lint", "COMPLETED", "SUCCESS"},
+                     {"unit-tests", "COMPLETED", "SUCCESS"},
+                     {"optional", "COMPLETED", "SKIPPED"}};
+  const auto decision =
+      evaluate_merge_gate(readback, std::string(40, 'a'), std::string(40, 'b'), "factory-bot");
+  EXPECT_TRUE(decision.approved);
+  EXPECT_TRUE(decision.reasons.empty());
+}
+
+TEST(FactoryPipelineTest, MergeGateDeniesUnverifiedChecksThreadsAndSignatures) {
+  MergeGateReadback readback;
+  readback.head_sha = std::string(40, 'a');
+  readback.merge_commit_sha = std::string(40, 'b');
+  readback.merged = true;
+  readback.required_checks = {"lint", "deploy"};
+  readback.checks = {{"lint", "IN_PROGRESS", ""}, {"deploy", "COMPLETED", "FAILURE"}};
+  readback.checks_complete = false;
+  readback.unresolved_review_threads = 1;
+  readback.review_threads_complete = false;
+  readback.required_signatures = true;
+  readback.requires_merge_queue = true;
+  const auto decision = evaluate_merge_gate(readback, std::string(40, 'a'), std::string(40, 'c'));
+  EXPECT_FALSE(decision.approved);
+  const std::vector<std::string> reasons = decision.reasons;
+  EXPECT_NE(std::find(reasons.begin(), reasons.end(), "merge_sha_mismatch"), reasons.end());
+  EXPECT_NE(std::find(reasons.begin(), reasons.end(), "checks_incomplete"), reasons.end());
+  EXPECT_NE(std::find(reasons.begin(), reasons.end(), "required_check_failed:lint"), reasons.end());
+  EXPECT_NE(std::find(reasons.begin(), reasons.end(), "required_check_failed:deploy"),
+            reasons.end());
+  EXPECT_NE(std::find(reasons.begin(), reasons.end(), "unresolved_review_threads"), reasons.end());
+  EXPECT_NE(std::find(reasons.begin(), reasons.end(), "review_threads_incomplete"), reasons.end());
+  EXPECT_NE(std::find(reasons.begin(), reasons.end(), "signature_required"), reasons.end());
+  EXPECT_NE(std::find(reasons.begin(), reasons.end(), "merge_queue_required"), reasons.end());
+}
+
+TEST(FactoryPipelineTest, MergeGateDeniesMissingChecksAndStaleHead) {
+  MergeGateReadback readback;
+  readback.head_sha = std::string(40, 'a');
+  readback.merged = false;
+  readback.required_checks = {"lint"};
+  const auto decision = evaluate_merge_gate(readback, std::string(40, 'a'));
+  EXPECT_FALSE(decision.approved);
+  const std::vector<std::string> reasons = decision.reasons;
+  EXPECT_NE(std::find(reasons.begin(), reasons.end(), "pull_request_not_merged"), reasons.end());
+  EXPECT_NE(std::find(reasons.begin(), reasons.end(), "required_check_missing:lint"),
+            reasons.end());
+  readback.merged = true;
+  readback.checks = {{"lint", "COMPLETED", "SKIPPED"}};
+  EXPECT_TRUE(evaluate_merge_gate(readback, std::string(40, 'a')).approved);
+  EXPECT_FALSE(evaluate_merge_gate(readback, std::string(40, 'd')).approved);
+}
+
+TEST(FactoryPipelineTest, MergeGateDeniesUnownedAutoMergeAndMissingReviews) {
+  MergeGateReadback readback;
+  readback.head_sha = std::string(40, 'a');
+  readback.merge_commit_sha = std::string(40, 'b');
+  readback.merged = true;
+  readback.auto_merge_enabled = true;
+  readback.auto_merge_actor = "someone-else";
+  readback.required_approving_reviews = 1;
+  readback.approving_reviews = 0;
+  readback.reviews_complete = false;
+  const auto denied =
+      evaluate_merge_gate(readback, std::string(40, 'a'), std::string(40, 'b'), "factory-bot");
+  EXPECT_FALSE(denied.approved);
+  const std::vector<std::string> reasons = denied.reasons;
+  EXPECT_NE(std::find(reasons.begin(), reasons.end(), "auto_merge_owner_mismatch"), reasons.end());
+  EXPECT_NE(std::find(reasons.begin(), reasons.end(), "required_reviews_missing"), reasons.end());
+  EXPECT_NE(std::find(reasons.begin(), reasons.end(), "reviews_incomplete"), reasons.end());
+
+  readback.auto_merge_actor = "factory-bot";
+  readback.approving_reviews = 1;
+  readback.reviews_complete = true;
+  EXPECT_TRUE(
+      evaluate_merge_gate(readback, std::string(40, 'a'), std::string(40, 'b'), "factory-bot")
+          .approved);
+  EXPECT_FALSE(evaluate_merge_gate(readback, std::string(40, 'a'), std::string(40, 'b')).approved);
+  readback.auto_merge_enabled = false;
+  EXPECT_TRUE(evaluate_merge_gate(readback, std::string(40, 'a'), std::string(40, 'b')).approved);
 }
 
 }  // namespace agamemnon::test

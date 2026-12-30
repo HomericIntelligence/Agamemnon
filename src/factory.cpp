@@ -1195,6 +1195,10 @@ FactoryResponse FactoryService::record_merge_receipt(const std::string& id, cons
   if (!request.contains("generation") || !request["generation"].is_number_integer())
     return failure(400, "missing_generation");
   const int generation = request["generation"].get<int>();
+  if (!request.contains("prNumber") || !request["prNumber"].is_number_integer() ||
+      request["prNumber"].get<int>() <= 0)
+    return failure(400, "invalid_pr_number");
+  const int pr_number = request["prNumber"].get<int>();
   if (!request.contains("changedPaths") || !request["changedPaths"].is_array() ||
       request["changedPaths"].size() > 4096)
     return failure(400, "invalid_changed_paths");
@@ -1240,14 +1244,36 @@ FactoryResponse FactoryService::record_merge_receipt(const std::string& id, cons
     return failure(409, "high_risk_merge_requires_human");
   if (!policy.autonomous && !human_approved) return failure(409, "high_risk_merge_requires_human");
 
+  MergeGateReadback readback;
+  try {
+    readback = store_.github_client()->factory_merge_gate_readback(
+        task.value("repository", std::string{}), pr_number, pr_head);
+  } catch (const std::exception&) {
+    return failure(503, "merge_gate_unavailable");
+  }
+  const auto gate = evaluate_merge_gate(readback, pr_head, merged_sha, config_.merge_identity);
+  if (!gate.approved) return {409, {{"error", "merge_gate_denied"}, {"reasons", gate.reasons}}};
+
   const auto now = now_iso8601();
   task["mergePolicy"] = {{"autonomous", policy.autonomous},
                          {"reasons", policy.reasons},
                          {"modelEscalated", model_escalated}};
   task["mergeReceipt"] = {{"mergedSha", merged_sha},
                           {"prHead", pr_head},
+                          {"prNumber", pr_number},
                           {"generation", generation},
                           {"workerId", claim.value("workerId", std::string{})},
+                          {"gate",
+                           {{"requiredChecks", readback.required_checks},
+                            {"requiredSignatures", readback.required_signatures},
+                            {"signatureValid", readback.signature_valid},
+                            {"unresolvedReviewThreads", readback.unresolved_review_threads},
+                            {"requiresMergeQueue", readback.requires_merge_queue},
+                            {"mergeQueueUsed", readback.merge_queue_used},
+                            {"autoMergeEnabled", readback.auto_merge_enabled},
+                            {"autoMergeActor", readback.auto_merge_actor},
+                            {"requiredApprovingReviews", readback.required_approving_reviews},
+                            {"approvingReviews", readback.approving_reviews}}},
                           {"recordedAt", now}};
   task["completed"] = true;
   task["completedAt"] = now;

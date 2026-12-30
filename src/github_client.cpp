@@ -444,6 +444,345 @@ std::vector<std::string> CurlGitHubClient::apply_issue_labels(const std::string&
   return readback;
 }
 
+MergeGateReadback CurlGitHubClient::factory_merge_gate_readback(const std::string& repository,
+                                                                int pull_request,
+                                                                const std::string& head_sha) {
+  if (repository.empty() || pull_request <= 0)
+    throw std::invalid_argument("invalid GitHub merge gate readback request");
+  const auto slash = repository.find('/');
+  auto valid_part = [](std::string_view part) {
+    return !part.empty() && part.size() <= 100 && part != "." && part != ".." &&
+           std::all_of(part.begin(), part.end(), [](unsigned char c) {
+             return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                    c == '-' || c == '_' || c == '.';
+           });
+  };
+  if (slash == std::string::npos || repository.find('/', slash + 1) != std::string::npos ||
+      !valid_part(repository.substr(0, slash)) || !valid_part(repository.substr(slash + 1)))
+    throw std::invalid_argument("invalid GitHub merge gate repository");
+
+  const std::string owner = repository.substr(0, slash);
+  const std::string name = repository.substr(slash + 1);
+  const std::string query = R"graphql(
+query($owner: String!, $name: String!, $number: Int!) {
+  repository(owner: $owner, name: $name) {
+    pullRequest(number: $number) {
+      merged
+      state
+      headRefOid
+      baseRefName
+      mergeCommit { oid }
+      author { login }
+      reviewThreads(first: 100) {
+        pageInfo { hasNextPage }
+        nodes { isResolved }
+      }
+      reviews(last: 100) {
+        pageInfo { hasNextPage }
+        nodes { state author { login } commit { oid } }
+      }
+      commits(last: 1) {
+        nodes {
+          commit {
+            oid
+            signature { isValid }
+            statusCheckRollup {
+              contexts(first: 100) {
+                pageInfo { hasNextPage }
+                nodes {
+                  __typename
+                  ... on CheckRun { name status conclusion }
+                  ... on StatusContext { context state }
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}
+)graphql";
+  const auto data = graphql(query, {{"owner", owner}, {"name", name}, {"number", pull_request}});
+  auto str = [](const json& object, const char* key) -> std::string {
+    if (object.is_object() && object.contains(key) && object[key].is_string())
+      return object[key].get<std::string>();
+    return {};
+  };
+  auto boolean = [](const json& object, const char* key) -> bool {
+    return object.is_object() && object.contains(key) && object[key].is_boolean() &&
+           object[key].get<bool>();
+  };
+  auto integer = [](const json& object, const char* key) -> int {
+    if (object.is_object() && object.contains(key) && object[key].is_number_integer())
+      return object[key].get<int>();
+    return 0;
+  };
+  auto parse_json = [](const Response& response, const char* what) {
+    try {
+      return json::parse(response.body);
+    } catch (...) {
+      throw std::runtime_error(std::string("GitHub ") + what + " malformed JSON response");
+    }
+  };
+
+  if (!data.is_object() || !data.contains("repository") || !data["repository"].is_object())
+    throw std::runtime_error("GitHub merge gate readback missing repository");
+  const auto& repo_data = data["repository"];
+  if (!repo_data.contains("pullRequest") || !repo_data["pullRequest"].is_object())
+    throw std::runtime_error("GitHub merge gate readback missing pull request");
+  const auto& pr = repo_data["pullRequest"];
+  MergeGateReadback result;
+  result.head_sha = str(pr, "headRefOid");
+  result.state = str(pr, "state");
+  result.base_ref = str(pr, "baseRefName");
+  result.merged = boolean(pr, "merged");
+  if (pr.contains("mergeCommit") && pr["mergeCommit"].is_object())
+    result.merge_commit_sha = str(pr["mergeCommit"], "oid");
+  if (result.head_sha.empty() || result.base_ref.empty())
+    throw std::runtime_error("GitHub merge gate readback missing head or base ref");
+  if (!head_sha.empty() && result.head_sha != head_sha)
+    throw std::runtime_error("GitHub merge gate readback head mismatch");
+
+  if (!pr.contains("reviewThreads") || !pr["reviewThreads"].is_object())
+    throw std::runtime_error("GitHub merge gate readback missing review threads");
+  const auto& threads = pr["reviewThreads"];
+  result.review_threads_complete = false;
+  if (threads.contains("pageInfo") && threads["pageInfo"].is_object())
+    result.review_threads_complete = !boolean(threads["pageInfo"], "hasNextPage");
+  if (threads.contains("nodes") && threads["nodes"].is_array()) {
+    for (const auto& thread : threads["nodes"]) {
+      if (!thread.is_object() || !thread.contains("isResolved") ||
+          !thread["isResolved"].is_boolean())
+        throw std::runtime_error("GitHub merge gate readback malformed review thread");
+      if (!thread["isResolved"].get<bool>()) ++result.unresolved_review_threads;
+    }
+  } else {
+    throw std::runtime_error("GitHub merge gate readback missing review thread nodes");
+  }
+
+  if (!pr.contains("commits") || !pr["commits"].is_object())
+    throw std::runtime_error("GitHub merge gate readback missing commits");
+  const auto& commits = pr["commits"];
+  if (!commits.contains("nodes") || !commits["nodes"].is_array() || commits["nodes"].empty())
+    throw std::runtime_error("GitHub merge gate readback missing head commit");
+  const auto& last_commit_node = commits["nodes"].back();
+  if (!last_commit_node.is_object() || !last_commit_node.contains("commit") ||
+      !last_commit_node["commit"].is_object())
+    throw std::runtime_error("GitHub merge gate readback malformed head commit");
+  const auto& commit = last_commit_node["commit"];
+  const auto commit_oid = str(commit, "oid");
+  if (commit_oid != result.head_sha)
+    throw std::runtime_error("GitHub merge gate readback head commit mismatch");
+  if (commit.contains("signature") && commit["signature"].is_object())
+    result.signature_valid = boolean(commit["signature"], "isValid");
+  if (commit.contains("statusCheckRollup") && !commit["statusCheckRollup"].is_null()) {
+    if (!commit["statusCheckRollup"].is_object())
+      throw std::runtime_error("GitHub merge gate readback malformed status checks");
+    const auto& rollup = commit["statusCheckRollup"];
+    if (!rollup.contains("contexts") || !rollup["contexts"].is_object())
+      throw std::runtime_error("GitHub merge gate readback missing status contexts");
+    const auto& contexts = rollup["contexts"];
+    result.checks_complete = contexts.contains("pageInfo") && contexts["pageInfo"].is_object() &&
+                             !boolean(contexts["pageInfo"], "hasNextPage");
+    if (!contexts.contains("nodes") || !contexts["nodes"].is_array())
+      throw std::runtime_error("GitHub merge gate readback missing status context nodes");
+    for (const auto& node : contexts["nodes"]) {
+      if (!node.is_object()) continue;
+      MergeGateCheck check;
+      const auto kind = str(node, "__typename");
+      if (kind == "CheckRun") {
+        check.name = str(node, "name");
+        check.status = str(node, "status");
+        check.conclusion = str(node, "conclusion");
+      } else if (kind == "StatusContext") {
+        check.name = str(node, "context");
+        const auto state = str(node, "state");
+        if (state == "PENDING") {
+          check.status = "IN_PROGRESS";
+          check.conclusion = "PENDING";
+        } else if (state == "SUCCESS") {
+          check.status = "COMPLETED";
+          check.conclusion = "SUCCESS";
+        } else {
+          check.status = "COMPLETED";
+          check.conclusion = state.empty() ? "FAILURE" : state;
+        }
+      } else {
+        continue;
+      }
+      result.checks.push_back(std::move(check));
+    }
+  }
+
+  const std::string pr_author = pr.contains("author") && pr["author"].is_object()
+                                    ? str(pr["author"], "login")
+                                    : std::string{};
+  std::unordered_map<std::string, std::string> latest_review_state;
+  std::unordered_map<std::string, std::string> latest_review_commit;
+  if (pr.contains("reviews") && pr["reviews"].is_object()) {
+    const auto& reviews = pr["reviews"];
+    result.reviews_complete = reviews.contains("pageInfo") && reviews["pageInfo"].is_object() &&
+                              !boolean(reviews["pageInfo"], "hasNextPage");
+    if (reviews.contains("nodes") && reviews["nodes"].is_array()) {
+      for (const auto& review : reviews["nodes"]) {
+        if (!review.is_object()) continue;
+        const auto author = review.contains("author") && review["author"].is_object()
+                                ? str(review["author"], "login")
+                                : std::string{};
+        if (author.empty() || author == pr_author) continue;
+        latest_review_state[author] = str(review, "state");
+        latest_review_commit[author] = review.contains("commit") && review["commit"].is_object()
+                                           ? str(review["commit"], "oid")
+                                           : std::string{};
+      }
+    }
+  } else {
+    result.reviews_complete = false;
+  }
+
+  auto encode_segment = [](const std::string& value) {
+    static constexpr char kHex[] = "0123456789ABCDEF";
+    std::string out;
+    for (unsigned char c : value) {
+      if ((c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '-' ||
+          c == '_' || c == '.' || c == '~') {
+        out.push_back(static_cast<char>(c));
+      } else {
+        out.push_back('%');
+        out.push_back(kHex[c >> 4]);
+        out.push_back(kHex[c & 0x0F]);
+      }
+    }
+    return out;
+  };
+  const std::string repo_base = "https://api.github.com/repos/" + repository;
+  const std::string encoded_branch = encode_segment(result.base_ref);
+  auto read_optional = [&](const std::string& url, const char* what) -> std::optional<json> {
+    const auto response = do_get(url);
+    if (response.status == 404) return std::nullopt;
+    if (response.status != 200)
+      throw std::runtime_error(std::string("GitHub ") + what + " HTTP " +
+                               std::to_string(response.status));
+    return parse_json(response, what);
+  };
+
+  std::vector<std::string> required_checks;
+  auto add_required_check = [&](const std::string& context) {
+    if (context.empty()) return;
+    if (std::find(required_checks.begin(), required_checks.end(), context) == required_checks.end())
+      required_checks.push_back(context);
+  };
+  bool required_signatures = false;
+  bool requires_merge_queue = false;
+  bool dismiss_stale_reviews = false;
+  int required_reviews = 0;
+  const auto branch_rules =
+      read_optional(repo_base + "/rules/branches/" + encoded_branch, "branch rules");
+  if (branch_rules) {
+    if (!branch_rules->is_array())
+      throw std::runtime_error("GitHub branch rules response was not an array");
+    for (const auto& rule : *branch_rules) {
+      if (!rule.is_object()) continue;
+      const auto type = str(rule, "type");
+      const json parameters = rule.contains("parameters") && rule["parameters"].is_object()
+                                  ? rule["parameters"]
+                                  : json::object();
+      if (type == "required_status_checks") {
+        if (parameters.contains("required_status_checks") &&
+            parameters["required_status_checks"].is_array()) {
+          for (const auto& entry : parameters["required_status_checks"])
+            add_required_check(str(entry, "context"));
+        }
+      } else if (type == "required_signatures") {
+        required_signatures = true;
+      } else if (type == "merge_queue") {
+        requires_merge_queue = true;
+      } else if (type == "pull_request") {
+        required_reviews =
+            std::max(required_reviews, integer(parameters, "required_approving_review_count"));
+        dismiss_stale_reviews =
+            dismiss_stale_reviews || boolean(parameters, "dismiss_stale_reviews_on_push");
+      }
+    }
+  }
+  const auto protection =
+      read_optional(repo_base + "/branches/" + encoded_branch + "/protection", "branch protection");
+  if (protection) {
+    if (!protection->is_object())
+      throw std::runtime_error("GitHub branch protection response was not an object");
+    if (protection->contains("required_status_checks") &&
+        (*protection)["required_status_checks"].is_object()) {
+      const auto& checks = (*protection)["required_status_checks"];
+      if (checks.contains("contexts") && checks["contexts"].is_array()) {
+        for (const auto& context : checks["contexts"])
+          if (context.is_string()) add_required_check(context.get<std::string>());
+      }
+      if (checks.contains("checks") && checks["checks"].is_array()) {
+        for (const auto& entry : checks["checks"]) add_required_check(str(entry, "context"));
+      }
+    }
+    if (protection->contains("required_pull_request_reviews") &&
+        (*protection)["required_pull_request_reviews"].is_object()) {
+      const auto& reviews = (*protection)["required_pull_request_reviews"];
+      required_reviews =
+          std::max(required_reviews, integer(reviews, "required_approving_review_count"));
+      dismiss_stale_reviews = dismiss_stale_reviews || boolean(reviews, "dismiss_stale_reviews");
+    }
+    if (protection->contains("required_signatures") &&
+        (*protection)["required_signatures"].is_object())
+      required_signatures =
+          required_signatures || boolean((*protection)["required_signatures"], "enabled");
+  }
+  result.required_signatures = required_signatures;
+  result.requires_merge_queue = requires_merge_queue;
+  result.required_approving_reviews = required_reviews;
+  result.required_checks = std::move(required_checks);
+  for (const auto& [author, state] : latest_review_state) {
+    if (state != "APPROVED") continue;
+    if (dismiss_stale_reviews && latest_review_commit[author] != result.head_sha) continue;
+    ++result.approving_reviews;
+  }
+
+  bool added_to_queue = false;
+  bool removed_from_queue = false;
+  bool auto_merge_enabled = false;
+  std::string auto_merge_actor;
+  for (int page = 1;; ++page) {
+    if (page > 10) throw std::runtime_error("GitHub merge gate events truncated");
+    const auto response = do_get(repo_base + "/issues/" + std::to_string(pull_request) +
+                                 "/events?per_page=100&page=" + std::to_string(page));
+    if (response.status != 200)
+      throw std::runtime_error("GitHub merge gate events HTTP " + std::to_string(response.status));
+    const auto events = parse_json(response, "merge gate events");
+    if (!events.is_array())
+      throw std::runtime_error("GitHub merge gate events response was not an array");
+    for (const auto& event : events) {
+      if (!event.is_object()) continue;
+      const auto type = str(event, "event");
+      const auto actor = event.contains("actor") && event["actor"].is_object()
+                             ? str(event["actor"], "login")
+                             : std::string{};
+      if (type == "added_to_merge_queue") {
+        added_to_queue = true;
+      } else if (type == "removed_from_merge_queue") {
+        if (added_to_queue) removed_from_queue = true;
+      } else if (type == "auto_merge_enabled") {
+        auto_merge_enabled = true;
+        auto_merge_actor = actor;
+      } else if (type == "auto_merge_disabled") {
+        auto_merge_enabled = false;
+        auto_merge_actor.clear();
+      }
+    }
+    if (events.size() < 100) break;
+  }
+  result.merge_queue_used = added_to_queue && removed_from_queue;
+  result.auto_merge_enabled = auto_merge_enabled;
+  result.auto_merge_actor = auto_merge_actor;
+  return result;
+}
+
 }  // namespace agamemnon
 
 namespace agamemnon {

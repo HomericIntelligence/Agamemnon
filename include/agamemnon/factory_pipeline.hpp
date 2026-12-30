@@ -208,6 +208,51 @@ MergePolicyDecision classify_merge_risk(const std::vector<std::string>& paths,
                                         bool model_escalated = false,
                                         const std::vector<std::string>& protected_paths = {});
 
+// ── Current-head merge gate readback ────────────────────────────────────────
+
+struct MergeGateCheck {
+  std::string name;
+  std::string status;
+  std::string conclusion;
+};
+
+// GitHub facts read back immediately before accepting a merge receipt.
+struct MergeGateReadback {
+  std::string head_sha;
+  std::string state;
+  std::string merge_commit_sha;
+  std::string base_ref;
+  bool merged = false;
+  bool required_signatures = false;
+  bool signature_valid = false;
+  bool review_threads_complete = true;
+  int unresolved_review_threads = 0;
+  bool requires_merge_queue = false;
+  bool merge_queue_used = false;
+  bool auto_merge_enabled = false;
+  std::string auto_merge_actor;
+  int required_approving_reviews = 0;
+  int approving_reviews = 0;
+  bool reviews_complete = true;
+  std::vector<MergeGateCheck> checks;
+  bool checks_complete = true;
+  std::vector<std::string> required_checks;
+};
+
+struct MergeGateDecision {
+  bool approved = false;
+  std::vector<std::string> reasons;
+};
+
+// Evaluate current-head required checks, review threads, approvals,
+// signatures, merge queue use, and auto-merge ownership. The expected auto
+// merge actor is empty when no factory actor is configured, which denies any
+// auto-merge owned by an unknown actor. Direct merges without auto-merge pass.
+MergeGateDecision evaluate_merge_gate(const MergeGateReadback& readback,
+                                      const std::string& expected_head,
+                                      const std::string& expected_merged_sha = {},
+                                      const std::string& expected_auto_merge_actor = {});
+
 // ── Clarification pause/resume ──────────────────────────────────────────────
 
 struct ClarificationState {

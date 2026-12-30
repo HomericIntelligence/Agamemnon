@@ -256,6 +256,123 @@ TEST(GitHubClientRetryTest, ExponentialBackoffScheduleIsDoubling) {
   }
 }
 
+TEST(FactoryMergeGateReadback, ReadsCurrentHeadChecksRulesSignaturesQueueAndAutoMerge) {
+  class ReadbackClient : public CurlGitHubClient {
+   public:
+    ReadbackClient() : CurlGitHubClient("example/control", "test-token") {}
+    Response post_response{200, R"({"data":{}})", ""};
+    Response rules_response{200, "[]", ""};
+    Response protection_response{404, "{}", ""};
+    Response events_response{200, "[]", ""};
+
+   protected:
+    Response do_post(const std::string&, const std::string&) const override {
+      return post_response;
+    }
+    Response do_get(const std::string& url) const override {
+      if (url.find("/rules/branches/") != std::string::npos) return rules_response;
+      if (url.find("/protection") != std::string::npos) return protection_response;
+      if (url.find("/events?") != std::string::npos) return events_response;
+      return {404, "{}", ""};
+    }
+  } client;
+  const std::string head(40, 'a');
+  const std::string merged(40, 'b');
+  nlohmann::json contexts = {
+      {"pageInfo", {{"hasNextPage", false}}},
+      {"nodes",
+       nlohmann::json::array(
+           {{{"__typename", "CheckRun"},
+             {"name", "lint"},
+             {"status", "COMPLETED"},
+             {"conclusion", "SUCCESS"}},
+            {{"__typename", "StatusContext"}, {"context", "legacy"}, {"state", "SUCCESS"}}})}};
+  nlohmann::json commit = {
+      {"oid", head},
+      {"signature", {{"isValid", true}}},
+      {"statusCheckRollup", {{"contexts", contexts}}},
+  };
+  nlohmann::json pr = {
+      {"merged", true},
+      {"state", "MERGED"},
+      {"headRefOid", head},
+      {"baseRefName", "main"},
+      {"mergeCommit", {{"oid", merged}}},
+      {"author", {{"login", "pr-author"}}},
+  };
+  pr["reviewThreads"] = {{"pageInfo", {{"hasNextPage", false}}},
+                         {"nodes", nlohmann::json::array({{{"isResolved", true}}})}};
+  pr["reviews"] = {{"pageInfo", {{"hasNextPage", false}}},
+                   {"nodes", nlohmann::json::array({{{"state", "APPROVED"},
+                                                     {"author", {{"login", "reviewer"}}},
+                                                     {"commit", {{"oid", head}}}}})}};
+  pr["commits"] = {{"nodes", nlohmann::json::array({{{"commit", commit}}})}};
+  client.post_response.body =
+      nlohmann::json({{"data", {{"repository", {{"pullRequest", pr}}}}}}).dump();
+  client.rules_response.body =
+      nlohmann::json::array(
+          {{{"type", "required_signatures"}, {"parameters", nullptr}},
+           {{"type", "merge_queue"}, {"parameters", nlohmann::json::object()}},
+           {{"type", "pull_request"},
+            {"parameters",
+             {{"required_approving_review_count", 1}, {"dismiss_stale_reviews_on_push", true}}}},
+           {{"type", "required_status_checks"},
+            {"parameters",
+             {{"required_status_checks", nlohmann::json::array({{{"context", "lint"}}})}}}}})
+          .dump();
+  client.protection_response = {
+      200,
+      nlohmann::json({{"required_status_checks", {{"contexts", nlohmann::json::array({"legacy"})}}},
+                      {"required_pull_request_reviews", {{"required_approving_review_count", 1}}},
+                      {"required_signatures", {{"enabled", true}}}})
+          .dump(),
+      ""};
+  client.events_response.body =
+      nlohmann::json::array(
+          {{{"event", "added_to_merge_queue"}, {"actor", {{"login", "factory-bot"}}}},
+           {{"event", "removed_from_merge_queue"},
+            {"actor", {{"login", "github-merge-queue[bot]"}}}},
+           {{"event", "auto_merge_enabled"}, {"actor", {{"login", "factory-bot"}}}}})
+          .dump();
+  const auto readback = client.factory_merge_gate_readback("example/control", 7, head);
+  EXPECT_TRUE(readback.merged);
+  EXPECT_EQ(readback.head_sha, head);
+  EXPECT_EQ(readback.merge_commit_sha, merged);
+  EXPECT_EQ(readback.required_checks, (std::vector<std::string>{"lint", "legacy"}));
+  EXPECT_TRUE(readback.checks_complete);
+  EXPECT_EQ(readback.checks.size(), 2u);
+  EXPECT_TRUE(readback.review_threads_complete);
+  EXPECT_EQ(readback.unresolved_review_threads, 0);
+  EXPECT_TRUE(readback.required_signatures);
+  EXPECT_TRUE(readback.signature_valid);
+  EXPECT_TRUE(readback.requires_merge_queue);
+  EXPECT_TRUE(readback.merge_queue_used);
+  EXPECT_TRUE(readback.auto_merge_enabled);
+  EXPECT_EQ(readback.auto_merge_actor, "factory-bot");
+  EXPECT_EQ(readback.required_approving_reviews, 1);
+  EXPECT_EQ(readback.approving_reviews, 1);
+  const auto decision = evaluate_merge_gate(readback, head, merged, "factory-bot");
+  EXPECT_TRUE(decision.approved) << decision.reasons.front();
+}
+
+TEST(FactoryMergeGateReadback, FailsClosedOnTransportAndHeadMismatch) {
+  class FailureClient : public CurlGitHubClient {
+   public:
+    FailureClient() : CurlGitHubClient("example/control", "test-token") {}
+    Response post_response{200, R"({"data":{}})", ""};
+    Response get_response{500, "{}", ""};
+
+   protected:
+    Response do_post(const std::string&, const std::string&) const override {
+      return post_response;
+    }
+    Response do_get(const std::string&) const override { return get_response; }
+  } client;
+  EXPECT_THROW(client.factory_merge_gate_readback("example/control", 7, std::string(40, 'a')),
+               std::runtime_error);
+  EXPECT_THROW(client.factory_merge_gate_readback("bad repo", 7, ""), std::invalid_argument);
+}
+
 }  // namespace agamemnon::test
 
 namespace agamemnon::test {
