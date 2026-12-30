@@ -220,6 +220,15 @@ MergePolicyDecision classify_merge_risk(const std::vector<std::string>& paths, b
     return path.starts_with(prefix + "/");
   };
   auto secret_path = [](const std::string& path) {
+    for (size_t start = 0; start <= path.size();) {
+      const auto next = path.find('/', start);
+      auto segment =
+          path.substr(start, next == std::string::npos ? std::string::npos : next - start);
+      for (auto& c : segment) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+      if (segment == "secrets" || segment == ".secrets") return true;
+      if (next == std::string::npos) break;
+      start = next + 1;
+    }
     const auto slash = path.rfind('/');
     std::string name = slash == std::string::npos ? path : path.substr(slash + 1);
     std::string lower = name;

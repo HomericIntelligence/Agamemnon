@@ -433,6 +433,9 @@ TEST(FactoryPipelineTest, MergePolicyDeniesProtectedSecretAndInvalidPaths) {
   EXPECT_FALSE(classify_merge_risk({"configs/nomad/client.hcl"}).autonomous);
   EXPECT_FALSE(classify_merge_risk({".gitmodules"}).autonomous);
   EXPECT_FALSE(classify_merge_risk({"deploy/credentials.json"}).autonomous);
+  EXPECT_FALSE(classify_merge_risk({"secrets/token.txt"}).autonomous);
+  EXPECT_FALSE(classify_merge_risk({".secrets/config"}).autonomous);
+  EXPECT_FALSE(classify_merge_risk({"config/app-secret.json"}).autonomous);
   EXPECT_FALSE(classify_merge_risk({"certs/server.key"}).autonomous);
   EXPECT_FALSE(classify_merge_risk({"../outside.txt"}).autonomous);
   EXPECT_FALSE(classify_merge_risk({"src/ok.cpp"}, true).autonomous);
