@@ -2087,6 +2087,7 @@ MergeGateReadback valid_merge_gate(const std::string& pr_head) {
 }
 
 TEST(FactoryServiceMergeReceipt, RequiresDriveGreenLeaseBoundHeadAndRecordsReceipt) {
+  // Prepare a drive-green claim bound to the current PR head.
   FactoryOutboxEnv env;
   const auto head = drive_to_pr_head(env);
   const auto id = head["id"].get<std::string>();
@@ -2113,6 +2114,7 @@ TEST(FactoryServiceMergeReceipt, RequiresDriveGreenLeaseBoundHeadAndRecordsRecei
       json{{"generation", generation}, {"leaseId", lease_id},         {"workerId", "worker-green"},
            {"prNumber", 42},           {"mergedSha", "abcdef123456"}, {"prHead", pr_head}};
 
+  // Reject malformed receipt inputs, stale heads, and high-risk changes.
   auto invalid = base;
   invalid["mergedSha"] = "not-a-sha";
   const auto invalid_sha = env.service->record_merge_receipt(id, invalid);
@@ -2166,6 +2168,7 @@ TEST(FactoryServiceMergeReceipt, RequiresDriveGreenLeaseBoundHeadAndRecordsRecei
   EXPECT_EQ(unavailable.body["error"], "merge_gate_unavailable");
   env.gh->fail_merge_gate_readback = false;
 
+  // Gate readback failure and unresolved threads also deny the receipt.
   auto gate_facts = valid_merge_gate(pr_head);
   gate_facts.unresolved_review_threads = 1;
   env.gh->merge_gate_readback = gate_facts;
@@ -2177,6 +2180,7 @@ TEST(FactoryServiceMergeReceipt, RequiresDriveGreenLeaseBoundHeadAndRecordsRecei
             gate_denied.body["reasons"].end());
   env.gh->merge_gate_readback = valid_merge_gate(pr_head);
 
+  // Human approval permits a high-risk receipt; replay is idempotent.
   high_risk["humanApproved"] = true;
   const auto recorded = env.service->record_merge_receipt(id, high_risk);
   ASSERT_EQ(recorded.status, 200) << recorded.body.dump();

@@ -447,6 +447,7 @@ std::vector<std::string> CurlGitHubClient::apply_issue_labels(const std::string&
 MergeGateReadback CurlGitHubClient::factory_merge_gate_readback(const std::string& repository,
                                                                 int pull_request,
                                                                 const std::string& head_sha) {
+  // Reject malformed repository and PR inputs before making GitHub requests.
   if (repository.empty() || pull_request <= 0)
     throw std::invalid_argument("invalid GitHub merge gate readback request");
   const auto slash = repository.find('/');
@@ -503,6 +504,7 @@ query($owner: String!, $name: String!, $number: Int!) {
   }
 }
 )graphql";
+  // Fetch the PR snapshot: head, review threads, reviews, and status rollup.
   const auto data = graphql(query, {{"owner", owner}, {"name", name}, {"number", pull_request}});
   auto str = [](const json& object, const char* key) -> std::string {
     if (object.is_object() && object.contains(key) && object[key].is_string())
@@ -532,6 +534,7 @@ query($owner: String!, $name: String!, $number: Int!) {
   if (!repo_data.contains("pullRequest") || !repo_data["pullRequest"].is_object())
     throw std::runtime_error("GitHub merge gate readback missing pull request");
   const auto& pr = repo_data["pullRequest"];
+  // Bind the snapshot to the reviewed head and reject incomplete identity.
   MergeGateReadback result;
   result.head_sha = str(pr, "headRefOid");
   result.state = str(pr, "state");
@@ -544,6 +547,7 @@ query($owner: String!, $name: String!, $number: Int!) {
   if (!head_sha.empty() && result.head_sha != head_sha)
     throw std::runtime_error("GitHub merge gate readback head mismatch");
 
+  // Count unresolved review threads and detect truncated pagination.
   if (!pr.contains("reviewThreads") || !pr["reviewThreads"].is_object())
     throw std::runtime_error("GitHub merge gate readback missing review threads");
   const auto& threads = pr["reviewThreads"];
@@ -561,6 +565,7 @@ query($owner: String!, $name: String!, $number: Int!) {
     throw std::runtime_error("GitHub merge gate readback missing review thread nodes");
   }
 
+  // The last commit must match the advertised PR head and its signature.
   if (!pr.contains("commits") || !pr["commits"].is_object())
     throw std::runtime_error("GitHub merge gate readback missing commits");
   const auto& commits = pr["commits"];
@@ -576,6 +581,7 @@ query($owner: String!, $name: String!, $number: Int!) {
     throw std::runtime_error("GitHub merge gate readback head commit mismatch");
   if (commit.contains("signature") && commit["signature"].is_object())
     result.signature_valid = boolean(commit["signature"], "isValid");
+  // Normalize check runs and status contexts into one check model.
   if (commit.contains("statusCheckRollup") && !commit["statusCheckRollup"].is_null()) {
     if (!commit["statusCheckRollup"].is_object())
       throw std::runtime_error("GitHub merge gate readback malformed status checks");
@@ -615,6 +621,7 @@ query($owner: String!, $name: String!, $number: Int!) {
     }
   }
 
+  // Keep only the latest review from each non-author reviewer.
   const std::string pr_author = pr.contains("author") && pr["author"].is_object()
                                     ? str(pr["author"], "login")
                                     : std::string{};
@@ -667,6 +674,7 @@ query($owner: String!, $name: String!, $number: Int!) {
     return parse_json(response, what);
   };
 
+  // Combine repository rulesets with classic branch protection.
   std::vector<std::string> required_checks;
   auto add_required_check = [&](const std::string& context) {
     if (context.empty()) return;
@@ -744,6 +752,7 @@ query($owner: String!, $name: String!, $number: Int!) {
     ++result.approving_reviews;
   }
 
+  // Derive merge-queue use and auto-merge ownership from issue events.
   bool added_to_queue = false;
   bool removed_from_queue = false;
   bool auto_merge_enabled = false;
