@@ -166,6 +166,7 @@ struct ClaimContext {
   std::string session_id;
   std::string worker_id;
   int max_budget = 1;
+  bool claim_expired = false;
 };
 
 struct WorkRequest {
@@ -195,6 +196,7 @@ enum class WorkRequestError : int {
   MissingIdentity,
   MissingRequester,
   ClaimInactive,
+  ClaimExpired,
   StaleGeneration,
   ArtifactMismatch,
   UnknownStage,

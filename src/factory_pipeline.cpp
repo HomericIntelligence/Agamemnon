@@ -225,9 +225,9 @@ std::optional<WorkRequestError> validate_work_request(const WorkRequest& request
   if (request.requested_role != expected_role) return WorkRequestError::RoleMismatch;
   if (!claim.role.empty() && request.requester_role != claim.role)
     return WorkRequestError::RoleMismatch;
-  if ((!claim.agent_id.empty() && request.requester_agent != claim.agent_id) ||
-      (!claim.session_id.empty() && request.requester_session != claim.session_id) ||
-      (!claim.worker_id.empty() && request.requester_worker != claim.worker_id))
+  // A review runs in a fresh agent session under the same worker claim, so
+  // bind the requester worker (and role above) rather than the stage session.
+  if (!claim.worker_id.empty() && request.requester_worker != claim.worker_id)
     return WorkRequestError::RequesterMismatch;
   if (request.requested_budget < 1) return WorkRequestError::InvalidBudget;
   if (request.requested_budget > claim.max_budget) return WorkRequestError::BudgetExceeded;
@@ -239,6 +239,7 @@ std::optional<WorkRequestError> validate_work_request(const WorkRequest& request
     return WorkRequestError::MissingClarification;
   if (request.causation_id.empty() || request.correlation_id.empty())
     return WorkRequestError::MissingTracing;
+  if (claim.claim_expired) return WorkRequestError::ClaimExpired;
   if (!claim.claim_active) return WorkRequestError::ClaimInactive;
   if (request.attempt_generation != claim.generation) return WorkRequestError::StaleGeneration;
   if (request.artifact != claim.artifact) return WorkRequestError::ArtifactMismatch;

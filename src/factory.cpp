@@ -880,6 +880,12 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
   claim.generation = std::to_string(task.value("generation", 0));
   claim.artifact = task.value("artifact", "");
   claim.claim_active = !task.value("paused", false) && !task["claim"].is_null();
+  if (task["claim"].is_object()) {
+    const auto lease_id = task["claim"].value("leaseId", std::string{});
+    if (!lease_id.empty() &&
+        task["claim"].value("leaseExpiresAtEpoch", int64_t{0}) <= epoch_seconds_now())
+      claim.claim_expired = true;
+  }
   claim.role = task["claim"].is_object() ? task["claim"].value("role", std::string{}) : "";
   claim.agent_id = task["claim"].is_object() ? task["claim"].value("agentId", std::string{}) : "";
   claim.session_id =
@@ -933,6 +939,8 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
       return failure(409, "request_budget_exceeded");
     case WorkRequestError::ClaimInactive:
       return failure(409, "claim_inactive");
+    case WorkRequestError::ClaimExpired:
+      return failure(409, "claim_expired");
     case WorkRequestError::StaleGeneration:
       return failure(409, "stale_generation");
     case WorkRequestError::ArtifactMismatch:
@@ -964,13 +972,20 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
       task["approvals"]["plan"] = invalidated.plan;
       task["approvals"]["implementation"] = invalidated.implementation;
       task["state"] = target_label;
-      json verdict_record = {{"kind", verdict_kind_name(route.verdict)},
-                             {"state", label},
-                             {"artifact", work_request.artifact},
-                             {"requester", work_request.requester_agent},
-                             {"findingsRef", work_request.findings_ref},
-                             {"scope", *scope},
-                             {"at", now}};
+      json verdict_record = {
+          {"verdictId", "rework-" + work_request.id},
+          {"kind", verdict_kind_name(route.verdict)},
+          {"stage", review_stage_for_verdict(route.verdict)},
+          {"generation", task.value("generation", 0)},
+          {"attempt", task.value("attempt", 1)},
+          {"role", claim.role},
+          {"state", label},
+          {"artifactKind", artifact_kind_name(expected_artifact_kind(route.verdict))},
+          {"artifact", work_request.artifact},
+          {"requester", work_request.requester_agent},
+          {"findingsRef", work_request.findings_ref},
+          {"scope", *scope},
+          {"at", now}};
       if (exhausted) verdict_record["routedState"] = target_label;
       task["verdicts"].push_back(std::move(verdict_record));
       task["transitions"].push_back(

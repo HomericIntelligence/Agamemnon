@@ -379,6 +379,11 @@ TEST(FactoryPipelineTest, WorkRequestRequiresRequesterRoleScopeBudgetAndTracing)
   wrong_requester.requester_worker = "other-worker";
   EXPECT_EQ(validate_work_request(wrong_requester, claim), WorkRequestError::RequesterMismatch);
 
+  WorkRequest fresh_review_context = make_request();
+  fresh_review_context.requester_agent = "reviewer-agent:review-session";
+  fresh_review_context.requester_session = "review-session";
+  EXPECT_EQ(validate_work_request(fresh_review_context, claim), WorkRequestError::None);
+
   WorkRequest wrong_role = make_request();
   wrong_role.requester_role = "plan";
   EXPECT_EQ(validate_work_request(wrong_role, claim), WorkRequestError::RoleMismatch);
@@ -407,6 +412,10 @@ TEST(FactoryPipelineTest, WorkRequestRequiresRequesterRoleScopeBudgetAndTracing)
   plan_request.requested_stage = "state:plan-no-go";
   plan_request.requested_role = "plan";
   EXPECT_EQ(validate_work_request(plan_request, claim), WorkRequestError::None);
+
+  ClaimContext expired = claim;
+  expired.claim_expired = true;
+  EXPECT_EQ(validate_work_request(make_request(), expired), WorkRequestError::ClaimExpired);
 }
 
 // ── Clarification pause/resume ──────────────────────────────────────────────
