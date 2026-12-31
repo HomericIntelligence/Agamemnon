@@ -57,6 +57,14 @@ class FactoryService {
   FactoryResponse heartbeat_task(const std::string& id, const nlohmann::json& request);
   FactoryResponse release_task(const std::string& id, const nlohmann::json& request);
 
+  /// Operator controls. Pause releases the claim and stops admission until
+  /// resume re-admits the same stage. Retry resets the exhausted stage budget
+  /// and reopens that stage. Cancel terminates the task in state:skip.
+  FactoryResponse pause_task(const std::string& id, const nlohmann::json& request);
+  FactoryResponse resume_task(const std::string& id, const nlohmann::json& request);
+  FactoryResponse retry_task(const std::string& id, const nlohmann::json& request);
+  FactoryResponse cancel_task(const std::string& id, const nlohmann::json& request);
+
   /// Applies an issues webhook payload to factory intake. Only an allowlisted
   /// repository assigned to the configured factory identity with an eligible
   /// state label admits work; duplicate events are idempotent.
