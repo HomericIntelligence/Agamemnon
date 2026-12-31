@@ -1424,6 +1424,15 @@ FactoryResponse FactoryService::record_merge_receipt(const std::string& id, cons
   const auto gate = evaluate_merge_gate(readback, pr_head, merged_sha, config_.merge_identity);
   if (!gate.approved) return {409, {{"error", "merge_gate_denied"}, {"reasons", gate.reasons}}};
 
+  FactoryIssueReadback issue_readback;
+  try {
+    issue_readback = store_.github_client()->factory_issue_readback(
+        task.value("repository", std::string{}), task.value("issue", 0));
+  } catch (const std::exception&) {
+    return failure(503, "merge_issue_unavailable");
+  }
+  if (issue_readback.state != "closed") return failure(409, "merge_issue_not_closed");
+
   const auto now = now_iso8601();
   task["mergePolicy"] = {{"autonomous", policy.autonomous},
                          {"reasons", policy.reasons},
@@ -1432,6 +1441,7 @@ FactoryResponse FactoryService::record_merge_receipt(const std::string& id, cons
                           {"prHead", pr_head},
                           {"prNumber", pr_number},
                           {"generation", generation},
+                          {"issueClosed", true},
                           {"workerId", claim.value("workerId", std::string{})},
                           {"gate",
                            {{"requiredChecks", readback.required_checks},
