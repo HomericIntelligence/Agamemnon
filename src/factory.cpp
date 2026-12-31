@@ -879,6 +879,14 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
   const auto type_value = request.value("type", std::string{});
   const auto type = parse_request_type(type_value);
   if (!type) return failure(400, "invalid_request_type");
+  std::string escalation_reason;
+  if (*type == WorkRequestType::Escalation) {
+    if (!request.contains("reason")) return failure(400, "missing_escalation_reason");
+    if (!request["reason"].is_string()) return failure(400, "invalid_escalation_reason");
+    escalation_reason = request["reason"].get<std::string>();
+    if (escalation_reason.empty()) return failure(400, "missing_escalation_reason");
+    if (!valid_control_reason(escalation_reason)) return failure(400, "invalid_escalation_reason");
+  }
 
   std::lock_guard<std::mutex> lk(mutex_);
   auto task = store_.get_factory_task(id);
@@ -1075,11 +1083,23 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
       return failure(409, "clarification_not_pending");
     }
     case WorkRequestType::Escalation: {
+      const auto target_label = factory_state_label(FactoryState::NeedsHuman);
       task["escalations"].push_back({{"requestId", work_request.id},
                                      {"requester", work_request.requester_agent},
-                                     {"reason", request.value("reason", std::string{})},
+                                     {"requesterRole", work_request.requester_role},
+                                     {"requesterWorker", work_request.requester_worker},
+                                     {"role", claim.role},
+                                     {"reason", escalation_reason},
                                      {"artifact", work_request.artifact},
                                      {"generation", task.value("generation", 0)},
+                                     {"at", now}});
+      task["state"] = target_label;
+      task["pendingAdmission"] = false;
+      task["claim"] = nullptr;
+      supersede_pending_outbox(task, "escalation_requested", now);
+      task["transitions"].push_back({{"from", previous_state},
+                                     {"to", target_label},
+                                     {"reason", "escalation_requested"},
                                      {"at", now}});
       break;
     }

@@ -119,6 +119,10 @@ repeated request `id` returns the stored result; a conflicting equivalent
 request returns `409 equivalent_request_active`. Successful requests persist the
 request, transition, and outbox record before dispatch.
 
+An `escalation` request requires a bounded non-empty `reason` and routes the
+task to `state:needs-human`, releases the claim, cancels pending admission
+dispatch, and records the requester, role, reason, artifact, and generation.
+
 ## Verdicts and merge receipts
 
 A verdict binds to the current research digest, plan digest, or exact PR head.
