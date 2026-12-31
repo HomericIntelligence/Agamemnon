@@ -2241,6 +2241,8 @@ TEST(FactoryServiceMergeReceipt, RequiresDriveGreenLeaseBoundHeadAndRecordsRecei
   const auto id = head["id"].get<std::string>();
   const auto pr_head = head["head"].get<std::string>();
   env.gh->merge_gate_readback = valid_merge_gate(pr_head);
+  seed_issue_readback(*env.gh, 27, "state:implementation-go", "HomericIntelligence/Odysseus",
+                      "open");
   const auto implementation_go =
       env.service->record_verdict(id, {{"kind", "implementation-go"},
                                        {"artifact", pr_head},
@@ -2328,6 +2330,19 @@ TEST(FactoryServiceMergeReceipt, RequiresDriveGreenLeaseBoundHeadAndRecordsRecei
             gate_denied.body["reasons"].end());
   env.gh->merge_gate_readback = valid_merge_gate(pr_head);
 
+  // Completion requires verified issue closure readback.
+  const auto open_issue = env.service->record_merge_receipt(id, auto_request);
+  EXPECT_EQ(open_issue.status, 409);
+  EXPECT_EQ(open_issue.body["error"], "merge_issue_not_closed");
+  EXPECT_FALSE(env.service->get_task(id).body.value("completed", false));
+  env.gh->fail_factory_issue_readback = true;
+  const auto issue_unavailable = env.service->record_merge_receipt(id, auto_request);
+  EXPECT_EQ(issue_unavailable.status, 503);
+  EXPECT_EQ(issue_unavailable.body["error"], "merge_issue_unavailable");
+  env.gh->fail_factory_issue_readback = false;
+  seed_issue_readback(*env.gh, 27, "state:implementation-go", "HomericIntelligence/Odysseus",
+                      "closed");
+
   // Human approval permits a high-risk receipt; replay is idempotent.
   high_risk["humanApproved"] = true;
   const auto recorded = env.service->record_merge_receipt(id, high_risk);
@@ -2336,6 +2351,7 @@ TEST(FactoryServiceMergeReceipt, RequiresDriveGreenLeaseBoundHeadAndRecordsRecei
   EXPECT_EQ(recorded.body["mergeReceipt"]["mergedSha"], "abcdef123456");
   EXPECT_EQ(recorded.body["mergeReceipt"]["prHead"], pr_head);
   EXPECT_EQ(recorded.body["mergeReceipt"]["prNumber"], 42);
+  EXPECT_TRUE(recorded.body["mergeReceipt"]["issueClosed"].get<bool>());
   EXPECT_EQ(recorded.body["mergeReceipt"]["gate"]["requiredChecks"],
             json::array({"lint", "unit-tests"}));
   EXPECT_TRUE(recorded.body["mergeReceipt"]["gate"]["mergeQueueUsed"].get<bool>());
