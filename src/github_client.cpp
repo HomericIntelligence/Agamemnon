@@ -444,6 +444,53 @@ std::vector<std::string> CurlGitHubClient::apply_issue_labels(const std::string&
   return readback;
 }
 
+FactoryIssueReadback CurlGitHubClient::factory_issue_readback(const std::string& repository,
+                                                              int issue) {
+  if (repository.empty() || issue <= 0)
+    throw std::invalid_argument("invalid GitHub issue readback request");
+  const auto slash = repository.find('/');
+  auto valid_part = [](std::string_view part) {
+    return !part.empty() && part.size() <= 100 && part != "." && part != ".." &&
+           std::all_of(part.begin(), part.end(), [](unsigned char c) {
+             return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                    c == '-' || c == '_' || c == '.';
+           });
+  };
+  if (slash == std::string::npos || repository.find('/', slash + 1) != std::string::npos ||
+      !valid_part(repository.substr(0, slash)) || !valid_part(repository.substr(slash + 1)))
+    throw std::invalid_argument("invalid GitHub issue readback repository");
+
+  const std::string url =
+      "https://api.github.com/repos/" + repository + "/issues/" + std::to_string(issue);
+  const Response response = do_get(url);
+  if (response.status != 200)
+    throw std::runtime_error("GitHub issue readback HTTP " + std::to_string(response.status));
+  json parsed;
+  try {
+    parsed = json::parse(response.body);
+  } catch (...) {
+    throw std::runtime_error("GitHub issue readback: malformed JSON response");
+  }
+  if (!parsed.is_object() || !parsed.contains("state") || !parsed["state"].is_string() ||
+      !parsed.contains("assignees") || !parsed["assignees"].is_array() ||
+      !parsed.contains("labels") || !parsed["labels"].is_array())
+    throw std::runtime_error("GitHub issue readback: incomplete response");
+
+  FactoryIssueReadback readback;
+  readback.state = parsed["state"].get<std::string>();
+  for (const auto& assignee : parsed["assignees"]) {
+    if (!assignee.is_object() || !assignee.contains("login") || !assignee["login"].is_string())
+      throw std::runtime_error("GitHub issue readback: malformed assignee");
+    readback.assignees.push_back(assignee["login"].get<std::string>());
+  }
+  for (const auto& label : parsed["labels"]) {
+    if (!label.is_object() || !label.contains("name") || !label["name"].is_string())
+      throw std::runtime_error("GitHub issue readback: malformed label");
+    readback.labels.push_back(label["name"].get<std::string>());
+  }
+  return readback;
+}
+
 MergeGateReadback CurlGitHubClient::factory_merge_gate_readback(const std::string& repository,
                                                                 int pull_request,
                                                                 const std::string& head_sha) {

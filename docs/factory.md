@@ -123,7 +123,14 @@ merged SHA and PR head is idempotent; a different receipt returns
 
 Asking a clarification stores one pending question with a stable `questionId`
 and `scopeRevision`, pauses the task, releases the claim, and projects
-`attention:clarification`. Repeated matching answers are idempotent; a changed
-answer or ineligible task is rejected. A clarification-only answer resumes the
-saved stage. An answer with `changesRequirements: true` reroutes to research,
-invalidates affected approvals, and retains the task as paused when ineligible.
+`attention:clarification`. Before applying a pending answer, Agamemnon reads
+the issue back from GitHub and requires the repository to be allowlisted, the
+issue to be open, assigned to the configured factory identity, and carrying
+exactly one known `state:*` label matching the saved stage. An ineligible issue
+returns `409 clarification_issue_ineligible` with the failing reasons; a
+readback failure returns `503 factory_issue_unavailable`. The task remains
+paused in both cases. Repeated matching answers to already-recorded questions
+are idempotent; a changed answer or ineligible task is rejected. A
+clarification-only answer resumes the saved stage. An answer with
+`changesRequirements: true` reroutes to research, invalidates affected
+approvals, and retains the task as paused when ineligible.

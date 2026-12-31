@@ -373,6 +373,48 @@ TEST(FactoryMergeGateReadback, FailsClosedOnTransportAndHeadMismatch) {
   EXPECT_THROW(client.factory_merge_gate_readback("bad repo", 7, ""), std::invalid_argument);
 }
 
+TEST(FactoryIssueReadback, ParsesIssueStateAssigneesAndLabels) {
+  class ReadbackClient : public CurlGitHubClient {
+   public:
+    ReadbackClient() : CurlGitHubClient("example/control", "test-token") {}
+    Response get_response{
+        200,
+        R"({"state":"open","assignees":[{"login":"factory-bot"}],"labels":[{"name":"state:needs-research"},{"name":"attention:clarification"}]})",
+        ""};
+
+   protected:
+    Response do_get(const std::string&) const override { return get_response; }
+  } client;
+  const auto readback = client.factory_issue_readback("example/control", 42);
+  EXPECT_EQ(readback.state, "open");
+  EXPECT_EQ(readback.assignees, (std::vector<std::string>{"factory-bot"}));
+  EXPECT_EQ(readback.labels,
+            (std::vector<std::string>{"state:needs-research", "attention:clarification"}));
+}
+
+TEST(FactoryIssueReadback, FailsClosedOnTransportAndMalformedResponse) {
+  class FailureClient : public CurlGitHubClient {
+   public:
+    FailureClient() : CurlGitHubClient("example/control", "test-token") {}
+    Response get_response{500, "{}", ""};
+
+   protected:
+    Response do_get(const std::string&) const override { return get_response; }
+  } failure;
+  EXPECT_THROW(failure.factory_issue_readback("example/control", 7), std::runtime_error);
+  EXPECT_THROW(failure.factory_issue_readback("bad repo", 7), std::invalid_argument);
+
+  class MalformedClient : public CurlGitHubClient {
+   public:
+    MalformedClient() : CurlGitHubClient("example/control", "test-token") {}
+    Response get_response{200, R"({"state":"open"})", ""};
+
+   protected:
+    Response do_get(const std::string&) const override { return get_response; }
+  } malformed;
+  EXPECT_THROW(malformed.factory_issue_readback("example/control", 7), std::runtime_error);
+}
+
 }  // namespace agamemnon::test
 
 namespace agamemnon::test {

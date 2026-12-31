@@ -495,6 +495,51 @@ TEST(FactoryPipelineTest, AnswerForDifferentQuestionOrScopeIsRejected) {
   EXPECT_EQ(error, ClarificationAnswerError::ScopeMismatch);
 }
 
+// ── Clarification answer eligibility readback ───────────────────────────────
+
+TEST(FactoryPipelineTest, EligibleIssueReadbackPasses) {
+  FactoryIssueReadback readback;
+  readback.state = "open";
+  readback.assignees = {"factory-bot"};
+  readback.labels = {"bug", "state:needs-research", "attention:clarification"};
+  const auto decision = evaluate_factory_issue_eligibility(
+      readback, "HomericIntelligence/Odysseus", FactoryState::NeedsResearch, "factory-bot",
+      {"HomericIntelligence/Odysseus"});
+  EXPECT_TRUE(decision.eligible) << decision.reasons.front();
+  EXPECT_TRUE(decision.reasons.empty());
+}
+
+TEST(FactoryPipelineTest, IneligibleIssueReadbackReportsEveryReason) {
+  FactoryIssueReadback readback;
+  readback.state = "closed";
+  readback.assignees = {"someone-else"};
+  readback.labels = {"state:plan-go"};
+  const auto decision =
+      evaluate_factory_issue_eligibility(readback, "homeric/other", FactoryState::NeedsResearch,
+                                         "factory-bot", {"HomericIntelligence/Odysseus"});
+  EXPECT_FALSE(decision.eligible);
+  EXPECT_EQ(decision.reasons,
+            (std::vector<std::string>{"issue_not_open", "not_assigned_to_factory",
+                                      "repository_not_allowed", "state_label_mismatch"}));
+}
+
+TEST(FactoryPipelineTest, IneligibleIssueReadbackRejectsBadStateLabels) {
+  FactoryIssueReadback readback;
+  readback.state = "open";
+  readback.assignees = {"factory-bot"};
+  const std::vector<std::string> allowed{"HomericIntelligence/Odysseus"};
+  auto reasons_for = [&](std::vector<std::string> labels) {
+    readback.labels = std::move(labels);
+    return evaluate_factory_issue_eligibility(readback, "HomericIntelligence/Odysseus",
+                                              FactoryState::NeedsResearch, "factory-bot", allowed)
+        .reasons;
+  };
+  EXPECT_EQ(reasons_for({"bug"}), (std::vector<std::string>{"missing_state_label"}));
+  EXPECT_EQ(reasons_for({"state:needs-research", "state:needs-plan"}),
+            (std::vector<std::string>{"duplicate_state_label"}));
+  EXPECT_EQ(reasons_for({"state:bogus"}), (std::vector<std::string>{"unknown_state_label"}));
+}
+
 TEST(FactoryPipelineTest, LowRiskMergePolicyAllowsOrdinaryPaths) {
   const auto decision = classify_merge_risk({"src/app.cpp", "tests/test_app.cpp"});
   EXPECT_TRUE(decision.autonomous);

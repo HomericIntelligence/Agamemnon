@@ -45,6 +45,21 @@ void rehydrate(MockGitHubClient& gh, const std::string& label) {
   }
 }
 
+FactoryConfig factory_config() {
+  return FactoryConfig{"factory-bot", {"HomericIntelligence/Odysseus", "homeric/repo"}};
+}
+
+void seed_issue_readback(MockGitHubClient& gh, int issue, const std::string& state_label,
+                         const std::string& repository = "HomericIntelligence/Odysseus",
+                         const std::string& state = "open",
+                         const std::string& assignee = "factory-bot") {
+  FactoryIssueReadback readback;
+  readback.state = state;
+  if (!assignee.empty()) readback.assignees.push_back(assignee);
+  if (!state_label.empty()) readback.labels.push_back(state_label);
+  gh.factory_issue_readbacks[repository + "#" + std::to_string(issue)] = readback;
+}
+
 struct FactoryEnv {
   std::shared_ptr<MockGitHubClient> gh = std::make_shared<MockGitHubClient>();
   std::unique_ptr<Store> store;
@@ -53,7 +68,7 @@ struct FactoryEnv {
 
   FactoryEnv() {
     store = std::make_unique<Store>(gh);
-    service = std::make_unique<FactoryService>(*store, auth);
+    service = std::make_unique<FactoryService>(*store, auth, factory_config());
   }
 };
 
@@ -202,7 +217,7 @@ struct FactoryOutboxEnv {
 
   FactoryOutboxEnv() {
     store = std::make_unique<Store>(gh);
-    service = std::make_unique<FactoryService>(*store, auth, FactoryConfig{}, &publisher);
+    service = std::make_unique<FactoryService>(*store, auth, factory_config(), &publisher);
   }
 };
 
@@ -336,6 +351,7 @@ TEST(FactoryServiceOutbox, PauseAndVerdictSupersedeStalePendingAdmissions) {
   EXPECT_EQ(asked.body["outbox"][0]["supersededReason"], "clarification_asked");
 
   env.gh->fail_label_projection = false;
+  seed_issue_readback(*env.gh, 27, "state:needs-research");
   const auto answered = env.service->answer_clarification(id, "Q-1", {{"scopeRevision", "rev-1"}});
   ASSERT_EQ(answered.status, 200) << answered.body.dump();
   const auto reconciled = env.service->reconcile_labels();
@@ -1329,6 +1345,7 @@ TEST(FactoryServiceRework, RejectsStaleWorkRequestLease) {
 
 TEST(FactoryServiceClarification, PausesClaimAndResumesOnlyScopedAnswer) {
   FactoryEnv env;
+  seed_issue_readback(*env.gh, 27, "state:needs-research");
   const auto task = admitted_with_artifact(env, "research-digest", "sha256:research-1");
   const auto id = task["id"].get<std::string>();
 
@@ -1397,8 +1414,91 @@ TEST(FactoryServiceClarification, PausesClaimAndResumesOnlyScopedAnswer) {
   EXPECT_EQ(conflicting_replay.body["error"], "question_not_pending");
 }
 
+TEST(FactoryServiceClarification, AnswerRequiresEligibleIssueReadbackAndStaysPaused) {
+  FactoryEnv env;
+  seed_issue_readback(*env.gh, 27, "state:needs-research");
+  const auto task = admitted_with_artifact(env, "research-digest", "sha256:research-1");
+  const auto id = task["id"].get<std::string>();
+  ASSERT_EQ(
+      env.service
+          ->ask_clarification(
+              id, {{"questionId", "Q-1"}, {"scopeRevision", "rev-1"}, {"question", "Which scope?"}})
+          .status,
+      201);
+  const std::string key = "HomericIntelligence/Odysseus#27";
+  auto readback = env.gh->factory_issue_readbacks.at(key);
+
+  auto expect_rejected = [&](const std::vector<std::string>& reasons) {
+    const auto rejected =
+        env.service->answer_clarification(id, "Q-1", {{"scopeRevision", "rev-1"}});
+    EXPECT_EQ(rejected.status, 409);
+    EXPECT_EQ(rejected.body["error"], "clarification_issue_ineligible");
+    EXPECT_EQ(rejected.body["reasons"], json(reasons));
+    const auto current = env.service->get_task(id);
+    ASSERT_EQ(current.status, 200);
+    EXPECT_TRUE(current.body["paused"].get<bool>());
+    EXPECT_EQ(current.body["pendingQuestion"]["questionId"], "Q-1");
+    EXPECT_TRUE(current.body["questions"].empty());
+  };
+
+  readback.state = "closed";
+  env.gh->factory_issue_readbacks[key] = readback;
+  expect_rejected({"issue_not_open"});
+
+  readback.state = "open";
+  readback.assignees = {"someone-else"};
+  env.gh->factory_issue_readbacks[key] = readback;
+  expect_rejected({"not_assigned_to_factory"});
+
+  readback.assignees = {"factory-bot"};
+  readback.labels = {"state:needs-human"};
+  env.gh->factory_issue_readbacks[key] = readback;
+  expect_rejected({"state_label_mismatch"});
+
+  readback.labels = {"state:needs-research", "attention:clarification"};
+  env.gh->factory_issue_readbacks[key] = readback;
+  const auto answered = env.service->answer_clarification(id, "Q-1", {{"scopeRevision", "rev-1"}});
+  ASSERT_EQ(answered.status, 200) << answered.body.dump();
+  EXPECT_FALSE(answered.body["paused"].get<bool>());
+
+  // Replaying an answered question stays idempotent after the issue moves on.
+  readback.state = "closed";
+  env.gh->factory_issue_readbacks[key] = readback;
+  const auto replay = env.service->answer_clarification(id, "Q-1", {{"scopeRevision", "rev-1"}});
+  EXPECT_EQ(replay.status, 200);
+  EXPECT_EQ(replay.body["questions"].size(), 1u);
+}
+
+TEST(FactoryServiceClarification, AnswerFailsClosedWhenIssueReadbackUnavailable) {
+  FactoryEnv env;
+  seed_issue_readback(*env.gh, 27, "state:needs-research");
+  const auto task = admitted_with_artifact(env, "research-digest", "sha256:research-1");
+  const auto id = task["id"].get<std::string>();
+  ASSERT_EQ(
+      env.service
+          ->ask_clarification(
+              id, {{"questionId", "Q-1"}, {"scopeRevision", "rev-1"}, {"question", "Which scope?"}})
+          .status,
+      201);
+
+  env.gh->fail_factory_issue_readback = true;
+  const auto failed = env.service->answer_clarification(id, "Q-1", {{"scopeRevision", "rev-1"}});
+  EXPECT_EQ(failed.status, 503);
+  EXPECT_EQ(failed.body["error"], "factory_issue_unavailable");
+  const auto paused = env.service->get_task(id);
+  ASSERT_EQ(paused.status, 200);
+  EXPECT_TRUE(paused.body["paused"].get<bool>());
+  EXPECT_EQ(paused.body["pendingQuestion"]["questionId"], "Q-1");
+
+  env.gh->fail_factory_issue_readback = false;
+  const auto answered = env.service->answer_clarification(id, "Q-1", {{"scopeRevision", "rev-1"}});
+  ASSERT_EQ(answered.status, 200) << answered.body.dump();
+  EXPECT_FALSE(answered.body["paused"].get<bool>());
+}
+
 TEST(FactoryServiceClarification, RequirementsChangeReroutesAndInvalidatesAllApprovals) {
   FactoryEnv env;
+  seed_issue_readback(*env.gh, 27, "state:plan-go");
   const auto head = drive_to_pr_head(env);
   const auto id = head["id"].get<std::string>();
 
@@ -1440,6 +1540,7 @@ TEST(FactoryServiceClarification, RequiresActiveClaimAndWellFormedQuestion) {
 
 TEST(FactoryServicePersistence, PausedClarificationSurvivesRestartAndStoreFailureIsReported) {
   FactoryEnv env;
+  seed_issue_readback(*env.gh, 27, "state:needs-research");
   const auto task = admitted_with_artifact(env, "research-digest", "sha256:research-1");
   const auto id = task["id"].get<std::string>();
   ASSERT_EQ(env.service
@@ -1451,7 +1552,7 @@ TEST(FactoryServicePersistence, PausedClarificationSurvivesRestartAndStoreFailur
 
   rehydrate(*env.gh, "agamemnon-factory-task");
   Store restarted_store(env.gh);
-  FactoryService restarted(restarted_store, env.auth);
+  FactoryService restarted(restarted_store, env.auth, factory_config());
   const auto fetched = restarted.get_task(id);
   ASSERT_EQ(fetched.status, 200) << fetched.body.dump();
   EXPECT_TRUE(fetched.body["paused"].get<bool>());
@@ -1495,6 +1596,7 @@ TEST(FactoryServiceFailure, CreateReportsUncertainPersistenceWhenGitHubFails) {
 
 TEST(FactoryServiceLabelProjection, WritesSingleStateAndClarificationWithReadback) {
   FactoryEnv env;
+  seed_issue_readback(*env.gh, 27, "state:needs-research");
   const std::string key = "HomericIntelligence/Odysseus#27";
   env.gh->issue_labels[key] = {"bug", "state:needs-research", "factory"};
   const auto id = create_id(env);
@@ -1706,9 +1808,10 @@ class FactoryRoutesTest : public ::testing::Test {
  protected:
   void SetUp() override {
     gh_ = std::make_shared<MockGitHubClient>();
+    seed_issue_readback(*gh_, 27, "state:needs-research");
     store_ = std::make_unique<Store>(gh_);
     auth_ = std::make_unique<AuthMiddleware>("route-key");
-    service_ = std::make_shared<FactoryService>(*store_, *auth_, FactoryConfig{}, &publisher_);
+    service_ = std::make_shared<FactoryService>(*store_, *auth_, factory_config(), &publisher_);
     server_ = std::make_unique<httplib::Server>();
     server_->set_pre_routing_handler([this](const httplib::Request& req, httplib::Response& res) {
       if (!auth_->validate(req)) {
