@@ -280,6 +280,28 @@ MergeGateDecision evaluate_merge_gate(const MergeGateReadback& readback,
                                       const std::string& expected_merged_sha = {},
                                       const std::string& expected_auto_merge_actor = {});
 
+// ── Clarification answer eligibility readback ───────────────────────────────
+
+// GitHub issue facts read back before applying a clarification answer.
+struct FactoryIssueReadback {
+  std::string state;
+  std::vector<std::string> assignees;
+  std::vector<std::string> labels;
+};
+
+struct FactoryIssueEligibilityDecision {
+  bool eligible = false;
+  std::vector<std::string> reasons;
+};
+
+// Verify the issue remains eligible for execution: allowlisted repository,
+// open, assigned to the configured factory identity, and carrying exactly one
+// known state:* label matching the task's saved stage.
+FactoryIssueEligibilityDecision evaluate_factory_issue_eligibility(
+    const FactoryIssueReadback& readback, const std::string& repository,
+    FactoryState expected_state, const std::string& factory_assignee,
+    const std::vector<std::string>& allowed_repositories);
+
 // ── Clarification pause/resume ──────────────────────────────────────────────
 
 struct ClarificationState {

@@ -1167,6 +1167,19 @@ FactoryResponse FactoryService::answer_clarification(const std::string& id,
     }
   }
 
+  FactoryIssueReadback issue_readback;
+  try {
+    issue_readback = store_.github_client()->factory_issue_readback(
+        task.value("repository", std::string{}), task.value("issue", 0));
+  } catch (const std::exception&) {
+    return failure(503, "factory_issue_unavailable");
+  }
+  const auto eligibility = evaluate_factory_issue_eligibility(
+      issue_readback, task.value("repository", std::string{}), *saved_state,
+      config_.factory_assignee, config_.allowed_repositories);
+  if (!eligibility.eligible)
+    return {409, {{"error", "clarification_issue_ineligible"}, {"reasons", eligibility.reasons}}};
+
   const auto now = now_iso8601();
   const auto previous_state = task.value("state", std::string{});
   json history = pending;

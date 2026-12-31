@@ -369,6 +369,45 @@ MergeGateDecision evaluate_merge_gate(const MergeGateReadback& readback,
   return decision;
 }
 
+FactoryIssueEligibilityDecision evaluate_factory_issue_eligibility(
+    const FactoryIssueReadback& readback, const std::string& repository,
+    FactoryState expected_state, const std::string& factory_assignee,
+    const std::vector<std::string>& allowed_repositories) {
+  std::set<std::string> reasons;
+  if (allowed_repositories.empty() ||
+      std::find(allowed_repositories.begin(), allowed_repositories.end(), repository) ==
+          allowed_repositories.end())
+    reasons.insert("repository_not_allowed");
+  if (factory_assignee.empty() || std::find(readback.assignees.begin(), readback.assignees.end(),
+                                            factory_assignee) == readback.assignees.end())
+    reasons.insert("not_assigned_to_factory");
+  if (readback.state != "open") reasons.insert("issue_not_open");
+  LabelSetError label_error = LabelSetError::None;
+  const auto parsed = parse_factory_labels(readback.labels, &label_error);
+  if (!parsed) {
+    switch (label_error) {
+      case LabelSetError::MissingState:
+        reasons.insert("missing_state_label");
+        break;
+      case LabelSetError::DuplicateState:
+        reasons.insert("duplicate_state_label");
+        break;
+      case LabelSetError::UnknownState:
+        reasons.insert("unknown_state_label");
+        break;
+      case LabelSetError::None:
+        reasons.insert("invalid_labels");
+        break;
+    }
+  } else if (parsed->state != expected_state) {
+    reasons.insert("state_label_mismatch");
+  }
+  FactoryIssueEligibilityDecision decision;
+  decision.reasons.assign(reasons.begin(), reasons.end());
+  decision.eligible = decision.reasons.empty();
+  return decision;
+}
+
 std::optional<ClarificationOutcome> resolve_clarification_answer(const ClarificationState& question,
                                                                  const ClarificationAnswer& answer,
                                                                  ClarificationAnswerError* error) {

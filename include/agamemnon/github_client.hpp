@@ -102,6 +102,13 @@ class IGitHubClient {
   virtual json graphql(const std::string&, const json&) {
     throw std::runtime_error("GitHub GraphQL is unsupported");
   }
+  /// Reads current issue state, assignees, and labels from GitHub. Transport or
+  /// malformed-response errors must throw so callers fail closed.
+  virtual FactoryIssueReadback factory_issue_readback(const std::string& repository, int issue) {
+    (void)repository;
+    (void)issue;
+    throw std::runtime_error("GitHub issue readback is unsupported");
+  }
   /// Reads current-head merge gates from GitHub. Transport, GraphQL, rules,
   /// protection, or event uncertainty must throw so callers fail closed.
   virtual MergeGateReadback factory_merge_gate_readback(const std::string& repository,
@@ -231,6 +238,17 @@ class MockGitHubClient : public IGitHubClient {
     return *merge_gate_readback;
   }
 
+  FactoryIssueReadback factory_issue_readback(const std::string& repository, int issue) override {
+    calls.push_back({"factory_issue_readback", repository, std::to_string(issue), {}});
+    if (fail_factory_issue_readback)
+      throw std::runtime_error("simulated GitHub issue readback failure");
+    const auto key = repository + "#" + std::to_string(issue);
+    const auto found = factory_issue_readbacks.find(key);
+    if (found == factory_issue_readbacks.end())
+      throw std::runtime_error("simulated missing GitHub issue readback");
+    return found->second;
+  }
+
   /// Seeded labels keyed by "owner/name#issue".
   std::unordered_map<std::string, std::vector<std::string>> issue_labels;
   /// When set, apply_issue_labels reports these labels instead of what it wrote
@@ -239,6 +257,8 @@ class MockGitHubClient : public IGitHubClient {
   bool fail_label_projection = false;
   std::optional<MergeGateReadback> merge_gate_readback;
   bool fail_merge_gate_readback = false;
+  std::unordered_map<std::string, FactoryIssueReadback> factory_issue_readbacks;
+  bool fail_factory_issue_readback = false;
 
   /// Seed data: map label -> list of full issue JSON objects (with "body" field).
   std::unordered_map<std::string, std::vector<json>> seed_issues;
@@ -288,6 +308,7 @@ class CurlGitHubClient : public IGitHubClient {
                                               bool clarification) override;
   MergeGateReadback factory_merge_gate_readback(const std::string& repository, int pull_request,
                                                 const std::string& head_sha) override;
+  FactoryIssueReadback factory_issue_readback(const std::string& repository, int issue) override;
   json graphql(const std::string& query, const json& variables) override;
   json import_work_issue(const std::string& owner, const std::string& name, int number,
                          ImportContext& context) override;
