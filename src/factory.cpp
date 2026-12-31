@@ -509,6 +509,7 @@ FactoryResponse FactoryService::create_task(const json& request) {
         {"artifact", artifact},
         {"artifacts", {{"researchDigest", ""}, {"planDigest", ""}, {"headSha", ""}}},
         {"artifactHistory", json::array()},
+        {"artifactAuthors", json::object()},
         {"approvals", {{"research", false}, {"plan", false}, {"implementation", false}}},
         {"paused", false},
         {"operatorPaused", false},
@@ -591,6 +592,11 @@ FactoryResponse FactoryService::record_artifact(const std::string& id, const jso
   const auto expected = expected_kind_for_role(task["claim"].value("role", ""), &allowed);
   if (!allowed || *kind != expected) return failure(409, "artifact_kind_mismatch");
 
+  const auto& claim = task["claim"];
+  const auto author_worker = claim.value("workerId", std::string{});
+  const auto author_session = claim.value("sessionId", std::string{});
+  const auto author_agent = claim.value("agentId", std::string{});
+
   const auto now = now_iso8601();
   const std::string field = artifact_field(*kind);
   const bool changed = task.value("artifact", std::string{}) != artifact;
@@ -600,6 +606,16 @@ FactoryResponse FactoryService::record_artifact(const std::string& id, const jso
                                      {"artifact", artifact},
                                      {"generation", generation},
                                      {"at", now}});
+  if (!author_worker.empty() && !author_session.empty()) {
+    if (!task.contains("artifactAuthors") || !task["artifactAuthors"].is_object())
+      task["artifactAuthors"] = json::object();
+    task["artifactAuthors"][field] = {{"identity", author_worker + ":" + author_session},
+                                      {"workerId", author_worker},
+                                      {"sessionId", author_session},
+                                      {"agentId", author_agent},
+                                      {"generation", generation},
+                                      {"at", now}};
+  }
   if (changed) {
     switch (*kind) {
       case ArtifactKind::ResearchDigest:
@@ -626,6 +642,9 @@ FactoryResponse FactoryService::record_artifact(const std::string& id, const jso
 
 FactoryResponse FactoryService::record_verdict(const std::string& id, const json& request) {
   if (!request.is_object()) return failure(400, "invalid_request");
+  if ((request.contains("reviewer") && !request["reviewer"].is_string()) ||
+      (request.contains("author") && !request["author"].is_string()))
+    return failure(400, "invalid_verdict_identity");
   const auto kind = parse_verdict_kind(request.value("kind", std::string{}));
   if (!kind) return failure(400, "invalid_verdict_kind");
   ArtifactKind artifact_kind = expected_artifact_kind(*kind);
@@ -641,6 +660,9 @@ FactoryResponse FactoryService::record_verdict(const std::string& id, const json
   verdict.artifact = request.value("artifact", std::string{});
   verdict.reviewer = request.value("reviewer", std::string{});
   verdict.author = request.value("author", std::string{});
+  if ((!verdict.reviewer.empty() && !valid_identifier(verdict.reviewer)) ||
+      (!verdict.author.empty() && !valid_identifier(verdict.author)))
+    return failure(400, "invalid_verdict_identity");
   std::string verdict_id;
   if (request.contains("verdictId")) {
     if (!request["verdictId"].is_string() ||
@@ -706,6 +728,26 @@ FactoryResponse FactoryService::record_verdict(const std::string& id, const json
       return failure(409, "self_review");
     case VerdictError::None:
       break;
+  }
+
+  if (!claim.value("leaseId", std::string{}).empty()) {
+    const auto claimant_worker = claim.value("workerId", std::string{});
+    const auto claimant_session = claim.value("sessionId", std::string{});
+    const auto reviewer_prefix = claimant_worker + ":";
+    if (claimant_worker.empty() || claimant_session.empty() ||
+        !verdict.reviewer.starts_with(reviewer_prefix) ||
+        verdict.reviewer.size() <= reviewer_prefix.size())
+      return failure(409, "reviewer_identity_mismatch");
+
+    const auto field = artifact_field(artifact_kind);
+    bool author_matches = false;
+    if (task.contains("artifactAuthors") && task["artifactAuthors"].is_object()) {
+      const auto& authors = task["artifactAuthors"];
+      const auto it = authors.find(field);
+      if (it != authors.end() && it->is_object())
+        author_matches = it->value("identity", std::string{}) == verdict.author;
+    }
+    if (!author_matches) return failure(409, "author_identity_mismatch");
   }
 
   const auto now = now_iso8601();
@@ -1141,6 +1183,10 @@ FactoryResponse FactoryService::answer_clarification(const std::string& id,
   if (!request.is_object()) return failure(400, "invalid_request");
   const auto scope_revision = request.value("scopeRevision", std::string{});
   if (!valid_identifier(scope_revision)) return failure(400, "missing_scope_revision");
+  if (!request.contains("responder") || !request["responder"].is_string())
+    return failure(400, "missing_responder");
+  const auto responder = request["responder"].get<std::string>();
+  if (!valid_identifier(responder)) return failure(400, "invalid_responder");
   const bool changes = request.value("changesRequirements", false);
 
   std::lock_guard<std::mutex> lk(mutex_);
@@ -1152,6 +1198,7 @@ FactoryResponse FactoryService::answer_clarification(const std::string& id,
     if (task.contains("questions") && task["questions"].is_array()) {
       for (auto it = task["questions"].rbegin(); it != task["questions"].rend(); ++it) {
         if (!it->is_object() || it->value("questionId", "") != question_id) continue;
+        if (it->value("superseded", false)) return failure(409, "question_not_pending");
         const auto answer = it->contains("answer") && (*it)["answer"].is_object() ? (*it)["answer"]
                                                                                   : json::object();
         if (answer.value("scopeRevision", "") != scope_revision)
@@ -1203,9 +1250,19 @@ FactoryResponse FactoryService::answer_clarification(const std::string& id,
   const auto now = now_iso8601();
   const auto previous_state = task.value("state", std::string{});
   json history = pending;
-  history["answer"] = {
-      {"scopeRevision", scope_revision}, {"changesRequirements", changes}, {"answeredAt", now}};
+  history["answer"] = {{"scopeRevision", scope_revision},
+                       {"changesRequirements", changes},
+                       {"responder", responder},
+                       {"answeredAt", now}};
   history["outcome"] = outcome->resume ? "resumed" : "rerouted_to_research";
+  if (outcome->reroute_to_research && task["questions"].is_array()) {
+    for (auto& prior : task["questions"]) {
+      if (!prior.is_object() || prior.value("superseded", false)) continue;
+      prior["superseded"] = true;
+      prior["supersededAt"] = now;
+      prior["supersededBy"] = question_id;
+    }
+  }
   task["questions"].push_back(history);
   task["pendingQuestion"] = nullptr;
   task["paused"] = false;
