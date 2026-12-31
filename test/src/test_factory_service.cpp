@@ -1990,6 +1990,54 @@ TEST_F(FactoryRoutesTest, ClaimsHeartbeatsAndReleasesWorkerLeaseThroughHttp) {
   EXPECT_FALSE(json::parse(release->body)["claim"].contains("leaseId"));
 }
 
+TEST_F(FactoryRoutesTest, OperatorControlsPauseResumeCancelThroughHttp) {
+  const auto created = Post("/v1/factory/tasks", task_request());
+  ASSERT_TRUE(created);
+  ASSERT_EQ(created->status, 201) << created->body;
+  const auto id = json::parse(created->body).value("id", "");
+  const auto admitted = Post("/v1/factory/tasks/" + id + "/admit", json::object());
+  ASSERT_TRUE(admitted);
+  ASSERT_EQ(admitted->status, 200) << admitted->body;
+
+  const auto unauthorized =
+      client_->Post("/v1/factory/tasks/" + id + "/pause", "{}", "application/json");
+  ASSERT_TRUE(unauthorized);
+  EXPECT_EQ(unauthorized->status, 401);
+
+  const auto malformed =
+      client_->Post("/v1/factory/tasks/" + id + "/pause", auth_headers(), "{", "application/json");
+  ASSERT_TRUE(malformed);
+  EXPECT_EQ(malformed->status, 400);
+  EXPECT_EQ(json::parse(malformed->body)["error"], "invalid_json");
+
+  const auto paused = Post("/v1/factory/tasks/" + id + "/pause", json{{"reason", "maintenance"}});
+  ASSERT_TRUE(paused);
+  ASSERT_EQ(paused->status, 200) << paused->body;
+  EXPECT_TRUE(json::parse(paused->body)["operatorPaused"].get<bool>());
+  EXPECT_FALSE(json::parse(paused->body)["pendingAdmission"].get<bool>());
+
+  const auto resumed = Post("/v1/factory/tasks/" + id + "/resume", json::object());
+  ASSERT_TRUE(resumed);
+  ASSERT_EQ(resumed->status, 200) << resumed->body;
+  EXPECT_FALSE(json::parse(resumed->body)["operatorPaused"].get<bool>());
+  EXPECT_TRUE(json::parse(resumed->body)["pendingAdmission"].get<bool>());
+
+  const auto retry = Post("/v1/factory/tasks/" + id + "/retry", json::object());
+  ASSERT_TRUE(retry);
+  EXPECT_EQ(retry->status, 409);
+  EXPECT_EQ(json::parse(retry->body)["error"], "retry_not_eligible");
+
+  const auto canceled = Post("/v1/factory/tasks/" + id + "/cancel", json{{"reason", "stop"}});
+  ASSERT_TRUE(canceled);
+  ASSERT_EQ(canceled->status, 200) << canceled->body;
+  EXPECT_EQ(json::parse(canceled->body)["state"], "state:skip");
+  EXPECT_TRUE(json::parse(canceled->body)["canceled"].get<bool>());
+
+  const auto missing = Post("/v1/factory/tasks/nope/cancel", json::object());
+  ASSERT_TRUE(missing);
+  EXPECT_EQ(missing->status, 404);
+}
+
 TEST(FactoryWebhookRoute, AppliesSignedFactoryIntakeAndRejectsInvalidSignature) {
   auto gh = std::make_shared<MockGitHubClient>();
   Store store(gh);
@@ -2368,6 +2416,158 @@ TEST(FactoryServiceMergeReceipt, RequiresDriveGreenLeaseBoundHeadAndRecordsRecei
   const auto conflict_response = env.service->record_merge_receipt(id, conflict);
   EXPECT_EQ(conflict_response.status, 409);
   EXPECT_EQ(conflict_response.body["error"], "merge_receipt_conflict");
+}
+
+TEST(FactoryServiceOperatorControls, PauseReleasesClaimBlocksMutationsAndResumeReadmits) {
+  FactoryOutboxEnv env;
+  const auto id = create_id(env);
+  auto admitted = env.service->admit(id, json::object());
+  ASSERT_EQ(admitted.status, 200) << admitted.body.dump();
+  const int generation = admitted.body.value("generation", 0);
+  const auto claimed = env.service->claim_task(id, {{"generation", generation},
+                                                    {"role", "research"},
+                                                    {"agentId", "agent-1"},
+                                                    {"workerId", "worker-1"},
+                                                    {"sessionId", "session-1"},
+                                                    {"leaseSeconds", 60}});
+  ASSERT_EQ(claimed.status, 200) << claimed.body.dump();
+  const auto lease_id = claimed.body["claim"].value("leaseId", "");
+  ASSERT_FALSE(lease_id.empty());
+
+  const auto paused = env.service->pause_task(id, {{"reason", "operator maintenance"}});
+  ASSERT_EQ(paused.status, 200) << paused.body.dump();
+  EXPECT_TRUE(paused.body.value("operatorPaused", false));
+  EXPECT_EQ(paused.body["operatorPause"]["reason"], "operator maintenance");
+  EXPECT_TRUE(paused.body["claim"].is_null());
+  EXPECT_FALSE(paused.body.value("pendingAdmission", false));
+  EXPECT_EQ(paused.body["transitions"].back()["reason"], "operator_paused");
+  const auto replay_pause = env.service->pause_task(id, json::object());
+  ASSERT_EQ(replay_pause.status, 200) << replay_pause.body.dump();
+  EXPECT_TRUE(replay_pause.body.value("operatorPaused", false));
+
+  const auto artifact_on_pause = env.service->record_artifact(
+      id,
+      {{"artifactKind", "research-digest"}, {"artifact", "sha256:r"}, {"generation", generation}});
+  EXPECT_EQ(artifact_on_pause.status, 409);
+  EXPECT_EQ(artifact_on_pause.body["error"], "task_paused");
+  const auto heartbeat_on_pause =
+      env.service->heartbeat_task(id, {{"generation", generation}, {"leaseId", lease_id}});
+  EXPECT_EQ(heartbeat_on_pause.status, 409);
+  EXPECT_EQ(heartbeat_on_pause.body["error"], "task_paused");
+  const auto claim_on_pause = env.service->claim_task(id, {{"generation", generation},
+                                                           {"role", "research"},
+                                                           {"agentId", "agent-2"},
+                                                           {"workerId", "worker-2"},
+                                                           {"sessionId", "session-2"},
+                                                           {"leaseSeconds", 60}});
+  EXPECT_EQ(claim_on_pause.status, 409);
+  EXPECT_EQ(claim_on_pause.body["error"], "task_paused");
+  const auto reconcile_while_paused = env.service->reconcile_admissions();
+  ASSERT_EQ(reconcile_while_paused.status, 200) << reconcile_while_paused.body.dump();
+  EXPECT_EQ(reconcile_while_paused.body["admitted"], 0);
+
+  const auto resumed = env.service->resume_task(id, json::object());
+  ASSERT_EQ(resumed.status, 200) << resumed.body.dump();
+  EXPECT_FALSE(resumed.body.value("operatorPaused", false));
+  EXPECT_TRUE(resumed.body.value("pendingAdmission", false));
+  EXPECT_TRUE(resumed.body["claim"].is_null());
+  EXPECT_EQ(resumed.body["transitions"].back()["reason"], "operator_resumed");
+  const auto replay_resume = env.service->resume_task(id, json::object());
+  ASSERT_EQ(replay_resume.status, 200) << replay_resume.body.dump();
+  EXPECT_TRUE(replay_resume.body.value("pendingAdmission", false));
+
+  const auto readmitted = env.service->reconcile_admissions();
+  ASSERT_EQ(readmitted.status, 200) << readmitted.body.dump();
+  EXPECT_EQ(readmitted.body["admitted"], 1);
+  const auto task = env.service->get_task(id);
+  ASSERT_EQ(task.status, 200) << task.body.dump();
+  EXPECT_EQ(task.body["generation"], 3);
+  EXPECT_FALSE(task.body.value("operatorPaused", false));
+  EXPECT_EQ(task.body["claim"]["role"], "research");
+
+  // A pending clarification blocks operator pause; resume also cannot bypass it.
+  const auto asked = env.service->ask_clarification(
+      id, {{"questionId", "Q-pause"}, {"scopeRevision", "rev-1"}, {"question", "Which?"}});
+  ASSERT_EQ(asked.status, 201) << asked.body.dump();
+  const auto pause_clarification = env.service->pause_task(id, json::object());
+  EXPECT_EQ(pause_clarification.status, 409);
+  EXPECT_EQ(pause_clarification.body["error"], "clarification_pending");
+}
+
+TEST(FactoryServiceOperatorControls, RetryReopensExhaustedStageAndCancelTerminates) {
+  FactoryEnv env;
+  const auto id = create_id(env);
+  auto admitted = env.service->admit(id, json::object());
+  ASSERT_EQ(admitted.status, 200) << admitted.body.dump();
+  int generation = admitted.body.value("generation", 0);
+  const auto artifact = env.service->record_artifact(
+      id,
+      {{"artifactKind", "research-digest"}, {"artifact", "sha256:r"}, {"generation", generation}});
+  ASSERT_EQ(artifact.status, 200) << artifact.body.dump();
+  for (int round = 1; round <= 4; ++round) {
+    const auto verdict = env.service->record_verdict(
+        id, {{"kind", "research-no-go"},
+             {"artifact", "sha256:r"},
+             {"reviewer", "reviewer-1"},
+             {"author", "research-worker"},
+             {"findingsRef", "reviews/no-go-" + std::to_string(round)}});
+    ASSERT_EQ(verdict.status, 200) << verdict.body.dump();
+    if (round < 4) {
+      admitted = env.service->admit(id, json::object());
+      ASSERT_EQ(admitted.status, 200) << admitted.body.dump();
+      generation = admitted.body.value("generation", 0);
+    }
+  }
+  ASSERT_EQ(env.service->get_task(id).body["state"], "state:needs-human");
+
+  const auto other = create_id(env, task_request("HomericIntelligence/Odysseus", 28));
+  const auto not_eligible = env.service->retry_task(other, json::object());
+  EXPECT_EQ(not_eligible.status, 409);
+  EXPECT_EQ(not_eligible.body["error"], "retry_not_eligible");
+
+  const auto retried = env.service->retry_task(id, json::object());
+  ASSERT_EQ(retried.status, 200) << retried.body.dump();
+  EXPECT_EQ(retried.body["state"], "state:research-no-go");
+  EXPECT_TRUE(retried.body.value("pendingAdmission", false));
+  EXPECT_EQ(retried.body["remediation"]["used"]["research"], 0);
+  EXPECT_TRUE(retried.body["claim"].is_null());
+  EXPECT_EQ(retried.body["transitions"].back()["reason"], "operator_retry");
+  EXPECT_TRUE(retried.body["escalations"].back().contains("retriedAt"));
+  const auto readmitted = env.service->admit(id, json::object());
+  ASSERT_EQ(readmitted.status, 200) << readmitted.body.dump();
+  EXPECT_EQ(readmitted.body["state"], "state:needs-research");
+  EXPECT_EQ(readmitted.body["attempt"], 5);
+
+  const auto cancel_id =
+      create_id(env, task_request("HomericIntelligence/Odysseus", 29, {"state:needs-research"}));
+  seed_issue_readback(*env.gh, 29, "state:needs-research");
+  auto cancel_admitted = env.service->admit(cancel_id, json::object());
+  ASSERT_EQ(cancel_admitted.status, 200) << cancel_admitted.body.dump();
+  const auto cancel_question =
+      env.service->ask_clarification(cancel_id, {{"questionId", "Q-cancel"},
+                                                 {"scopeRevision", "rev-1"},
+                                                 {"question", "Should this proceed?"}});
+  ASSERT_EQ(cancel_question.status, 201) << cancel_question.body.dump();
+
+  const auto invalid = env.service->cancel_task(cancel_id, {{"reason", "bad\nreason"}});
+  EXPECT_EQ(invalid.status, 400);
+  EXPECT_EQ(invalid.body["error"], "invalid_reason");
+  const auto canceled = env.service->cancel_task(cancel_id, {{"reason", "no longer needed"}});
+  ASSERT_EQ(canceled.status, 200) << canceled.body.dump();
+  EXPECT_EQ(canceled.body["state"], "state:skip");
+  EXPECT_TRUE(canceled.body.value("canceled", false));
+  EXPECT_TRUE(canceled.body["claim"].is_null());
+  EXPECT_FALSE(canceled.body.value("pendingAdmission", false));
+  EXPECT_TRUE(canceled.body["pendingQuestion"].is_null());
+  EXPECT_EQ(canceled.body["questions"].back()["outcome"], "cancelled");
+  EXPECT_EQ(canceled.body["cancelReason"], "no longer needed");
+  EXPECT_EQ(canceled.body["labelProjection"]["state"], "state:skip");
+  const auto replay_cancel = env.service->cancel_task(cancel_id, json::object());
+  ASSERT_EQ(replay_cancel.status, 200) << replay_cancel.body.dump();
+  EXPECT_TRUE(replay_cancel.body.value("canceled", false));
+  EXPECT_EQ(env.service->pause_task(cancel_id, json::object()).status, 409);
+  EXPECT_EQ(env.service->resume_task(cancel_id, json::object()).status, 409);
+  EXPECT_EQ(env.service->retry_task(cancel_id, json::object()).status, 409);
 }
 
 }  // namespace agamemnon::test

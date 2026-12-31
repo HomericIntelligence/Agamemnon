@@ -65,6 +65,10 @@ rework invalidates affected downstream approvals.
 | `POST /v1/factory/tasks/{id}/claim` | Claim a generation for one worker/agent/session lease |
 | `POST /v1/factory/tasks/{id}/heartbeat` | Renew a live lease |
 | `POST /v1/factory/tasks/{id}/release` | Release a claim |
+| `POST /v1/factory/tasks/{id}/pause` | Operator pause: release the claim and stop admission |
+| `POST /v1/factory/tasks/{id}/resume` | Operator resume: reopen admission for the same stage |
+| `POST /v1/factory/tasks/{id}/retry` | Reset the exhausted stage budget from needs-human |
+| `POST /v1/factory/tasks/{id}/cancel` | Operator cancel: terminate the task in `state:skip` |
 | `POST /v1/factory/tasks/{id}/artifacts` | Bind a research/plan digest or PR head to the task |
 | `POST /v1/factory/tasks/{id}/work-requests` | Submit a WorkRequest for admission or rework |
 | `POST /v1/factory/tasks/{id}/verdicts` | Record an independent review verdict |
@@ -76,6 +80,26 @@ rework invalidates affected downstream approvals.
 | `POST /v1/factory/reconcile-outbox` | Dispatch pending admission outbox entries |
 | `POST /v1/factory/reconcile` | Run labels, admissions, and outbox reconciliation in order |
 | `POST /v1/github/webhook` | Accept signed GitHub issues events for intake |
+
+## Operator controls
+
+`pause` and `resume` are idempotent and separate from clarification pauses.
+Pausing rejects completed, canceled, and non-admissible tasks, releases the
+active claim, supersedes pending admission outbox entries, records
+`operatorPaused` with an optional `reason`, and rejects worker mutations with
+`409 task_paused` until resumed. Resuming clears the operator pause, marks
+admission pending for the same state, and lets label/admission reconciliation
+admit a fresh generation. Resume does not bypass a pending clarification.
+
+`retry` is accepted only in `state:needs-human` after a remediation budget
+exhaustion. It resets the exhausted stage's used count, restores that stage's
+verdict state, annotates the escalation with `retriedAt`, and reopens
+admission; other tasks return `409 retry_not_eligible`.
+
+`cancel` terminates any incomplete task in `state:skip`, releases the claim,
+clears and records any pending clarification as `cancelled`, supersedes
+pending admissions, and projects the `state:skip` label. Repeated cancel is
+idempotent; completed tasks return `409 task_ineligible`.
 
 ## WorkRequest contract
 

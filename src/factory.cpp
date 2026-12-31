@@ -133,6 +133,17 @@ bool valid_identifier(const std::string& value) {
          value.find_first_of("\r\n\t ") == std::string::npos;
 }
 
+bool valid_control_reason(const std::string& value) {
+  return value.size() <= 320 && value.find_first_of("\r\n") == std::string::npos;
+}
+
+std::optional<FactoryState> retry_state_for_stage(const std::string& stage) {
+  if (stage == "research") return FactoryState::ResearchNoGo;
+  if (stage == "plan") return FactoryState::PlanNoGo;
+  if (stage == "implementation") return FactoryState::ImplementationNoGo;
+  return std::nullopt;
+}
+
 json projection(const json& record) {
   json out = record;
   if (out.is_object()) out.erase("_github_issue");
@@ -389,7 +400,7 @@ FactoryResponse FactoryService::dispatch_outbox_(const std::string& id, json& ta
     const bool stale = generation != task.value("generation", 0) || task["claim"].is_null() ||
                        task["claim"].value("generation", 0) != generation ||
                        entry.value("role", "") != task["claim"].value("role", "") ||
-                       task.value("paused", false);
+                       task.value("paused", false) || task.value("operatorPaused", false);
     if (stale) {
       entry["status"] = "superseded";
       entry["supersededAt"] = now;
@@ -500,6 +511,9 @@ FactoryResponse FactoryService::create_task(const json& request) {
         {"artifactHistory", json::array()},
         {"approvals", {{"research", false}, {"plan", false}, {"implementation", false}}},
         {"paused", false},
+        {"operatorPaused", false},
+        {"operatorPause", nullptr},
+        {"canceled", false},
         {"labelProjection",
          {{"state", state_label},
           {"clarification", false},
@@ -566,6 +580,7 @@ FactoryResponse FactoryService::record_artifact(const std::string& id, const jso
   auto task = store_.get_factory_task(id);
   if (task.is_null()) return failure(404, "task_not_found");
   if (task.value("paused", false)) return failure(409, "clarification_pending");
+  if (task.value("operatorPaused", false)) return failure(409, "task_paused");
   if (task["claim"].is_null()) return failure(409, "claim_inactive");
   if (task["claim"].value("generation", 0) != generation ||
       task.value("generation", 0) != generation)
@@ -660,6 +675,7 @@ FactoryResponse FactoryService::record_verdict(const std::string& id, const json
     }
   }
   if (task.value("paused", false)) return failure(409, "clarification_pending");
+  if (task.value("operatorPaused", false)) return failure(409, "task_paused");
   if (task["claim"].is_null()) return failure(409, "claim_inactive");
   const auto& claim = task["claim"];
   if (task.value("generation", 0) != claim.value("generation", 0))
@@ -764,6 +780,7 @@ FactoryResponse FactoryService::record_verdict(const std::string& id, const json
 
 FactoryResponse FactoryService::admit_locked_(const std::string& id, json& task) {
   if (task.value("paused", false)) return failure(409, "clarification_pending");
+  if (task.value("operatorPaused", false)) return failure(409, "task_paused");
   if (!task.value("pendingAdmission", false)) return failure(409, "already_admitted");
   const auto state = parse_factory_state(task.value("state", ""));
   if (!state) return failure(409, "not_admissible");
@@ -880,7 +897,8 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
   ClaimContext claim;
   claim.generation = std::to_string(task.value("generation", 0));
   claim.artifact = task.value("artifact", "");
-  claim.claim_active = !task.value("paused", false) && !task["claim"].is_null();
+  claim.claim_active = !task.value("paused", false) && !task.value("operatorPaused", false) &&
+                       !task["claim"].is_null();
   if (task["claim"].is_object()) {
     claim.lease_id = task["claim"].value("leaseId", std::string{});
     if (!claim.lease_id.empty() &&
@@ -1087,6 +1105,7 @@ FactoryResponse FactoryService::ask_clarification(const std::string& id, const j
       return {200, projection(task)};
     return failure(409, "clarification_pending");
   }
+  if (task.value("operatorPaused", false)) return failure(409, "task_paused");
   if (task["claim"].is_null() || task.value("paused", false)) return failure(409, "claim_inactive");
   if (const char* lease_error = claim_lease_error(task, request, epoch_seconds_now()))
     return failure(409, lease_error);
@@ -1127,7 +1146,8 @@ FactoryResponse FactoryService::answer_clarification(const std::string& id,
   std::lock_guard<std::mutex> lk(mutex_);
   auto task = store_.get_factory_task(id);
   if (task.is_null()) return failure(404, "task_not_found");
-  if (task.value("completed", false)) return failure(409, "task_ineligible");
+  if (task.value("completed", false) || task.value("canceled", false))
+    return failure(409, "task_ineligible");
   if (!task["pendingQuestion"].is_object()) {
     if (task.contains("questions") && task["questions"].is_array()) {
       for (auto it = task["questions"].rbegin(); it != task["questions"].rend(); ++it) {
@@ -1236,6 +1256,7 @@ FactoryResponse FactoryService::claim_task(const std::string& id, const json& re
   auto task = store_.get_factory_task(id);
   if (task.is_null()) return failure(404, "task_not_found");
   if (task.value("paused", false)) return failure(409, "clarification_pending");
+  if (task.value("operatorPaused", false)) return failure(409, "task_paused");
   if (task["claim"].is_null()) return failure(409, "claim_inactive");
   if (task.value("generation", 0) != generation ||
       task["claim"].value("generation", 0) != generation)
@@ -1289,6 +1310,7 @@ FactoryResponse FactoryService::heartbeat_task(const std::string& id, const json
   auto task = store_.get_factory_task(id);
   if (task.is_null()) return failure(404, "task_not_found");
   if (task.value("paused", false)) return failure(409, "clarification_pending");
+  if (task.value("operatorPaused", false)) return failure(409, "task_paused");
   if (task["claim"].is_null()) return failure(409, "claim_inactive");
   if (task.value("generation", 0) != generation ||
       task["claim"].value("generation", 0) != generation)
@@ -1324,6 +1346,7 @@ FactoryResponse FactoryService::release_task(const std::string& id, const json& 
   auto task = store_.get_factory_task(id);
   if (task.is_null()) return failure(404, "task_not_found");
   if (task.value("paused", false)) return failure(409, "clarification_pending");
+  if (task.value("operatorPaused", false)) return failure(409, "task_paused");
   if (task["claim"].is_null()) return failure(409, "claim_inactive");
   if (task.value("generation", 0) != generation ||
       task["claim"].value("generation", 0) != generation)
@@ -1354,6 +1377,155 @@ FactoryResponse FactoryService::release_task(const std::string& id, const json& 
       {{"from", task["state"]}, {"to", task["state"]}, {"reason", "worker_released"}, {"at", now}});
   task["updatedAt"] = now;
   return persist_update(store_, id, task);
+}
+
+FactoryResponse FactoryService::pause_task(const std::string& id, const json& request) {
+  if (!request.is_object()) return failure(400, "invalid_request");
+  std::string reason;
+  if (request.contains("reason")) {
+    if (!request["reason"].is_string() ||
+        !valid_control_reason(request["reason"].get<std::string>()))
+      return failure(400, "invalid_reason");
+    reason = request["reason"].get<std::string>();
+  }
+
+  std::lock_guard<std::mutex> lk(mutex_);
+  auto task = store_.get_factory_task(id);
+  if (task.is_null()) return failure(404, "task_not_found");
+  if (task.value("completed", false) || task.value("canceled", false))
+    return failure(409, "task_ineligible");
+  if (task.value("paused", false)) return failure(409, "clarification_pending");
+  if (task.value("operatorPaused", false)) return {200, projection(task)};
+  const auto state = parse_factory_state(task.value("state", std::string{}));
+  if (!state || !admission_for_state(*state)) return failure(409, "task_ineligible");
+
+  const auto now = now_iso8601();
+  const auto state_label = task.value("state", std::string{});
+  task["operatorPaused"] = true;
+  task["operatorPause"] = {{"reason", reason}, {"pausedAt", now}};
+  task["pendingAdmission"] = false;
+  task["claim"] = nullptr;
+  supersede_pending_outbox(task, "operator_paused", now);
+  task["transitions"].push_back(
+      {{"from", state_label}, {"to", state_label}, {"reason", "operator_paused"}, {"at", now}});
+  task["updatedAt"] = now;
+  return persist_update(store_, id, task);
+}
+
+FactoryResponse FactoryService::resume_task(const std::string& id, const json& request) {
+  if (!request.is_object()) return failure(400, "invalid_request");
+  std::lock_guard<std::mutex> lk(mutex_);
+  auto task = store_.get_factory_task(id);
+  if (task.is_null()) return failure(404, "task_not_found");
+  if (task.value("completed", false) || task.value("canceled", false))
+    return failure(409, "task_ineligible");
+  if (task.value("paused", false)) return failure(409, "clarification_pending");
+  if (!task.value("operatorPaused", false)) return {200, projection(task)};
+  const auto state = parse_factory_state(task.value("state", std::string{}));
+  if (!state || !admission_for_state(*state)) return failure(409, "task_ineligible");
+
+  const auto now = now_iso8601();
+  const auto state_label = task.value("state", std::string{});
+  task["operatorPaused"] = false;
+  task["operatorPause"] = nullptr;
+  task["pendingAdmission"] = true;
+  task["claim"] = nullptr;
+  supersede_pending_outbox(task, "operator_resumed", now);
+  task["transitions"].push_back(
+      {{"from", state_label}, {"to", state_label}, {"reason", "operator_resumed"}, {"at", now}});
+  task["updatedAt"] = now;
+  return persist_update(store_, id, task);
+}
+
+FactoryResponse FactoryService::retry_task(const std::string& id, const json& request) {
+  if (!request.is_object()) return failure(400, "invalid_request");
+  std::lock_guard<std::mutex> lk(mutex_);
+  auto task = store_.get_factory_task(id);
+  if (task.is_null()) return failure(404, "task_not_found");
+  if (task.value("completed", false) || task.value("canceled", false))
+    return failure(409, "task_ineligible");
+  if (task.value("paused", false)) return failure(409, "clarification_pending");
+  if (task.value("operatorPaused", false)) return failure(409, "task_paused");
+  if (task.value("state", std::string{}) != factory_state_label(FactoryState::NeedsHuman))
+    return failure(409, "retry_not_eligible");
+
+  std::string stage;
+  if (task.contains("escalations") && task["escalations"].is_array()) {
+    for (auto it = task["escalations"].rbegin(); it != task["escalations"].rend(); ++it) {
+      if (!it->is_object() || it->value("reason", "") != "remediation_budget_exhausted") continue;
+      stage = it->value("stage", std::string{});
+      break;
+    }
+  }
+  const auto next_state = retry_state_for_stage(stage);
+  if (!next_state) return failure(409, "retry_not_eligible");
+
+  const auto now = now_iso8601();
+  const auto previous_state = task.value("state", std::string{});
+  const auto state_label = factory_state_label(*next_state);
+  task["state"] = state_label;
+  task["remediation"]["used"][stage] = 0;
+  task["pendingAdmission"] = true;
+  task["claim"] = nullptr;
+  if (task.contains("escalations") && task["escalations"].is_array()) {
+    for (auto it = task["escalations"].rbegin(); it != task["escalations"].rend(); ++it) {
+      if (!it->is_object() || it->value("reason", "") != "remediation_budget_exhausted") continue;
+      (*it)["retriedAt"] = now;
+      break;
+    }
+  }
+  supersede_pending_outbox(task, "operator_retry", now);
+  task["transitions"].push_back(
+      {{"from", previous_state}, {"to", state_label}, {"reason", "operator_retry"}, {"at", now}});
+  task["updatedAt"] = now;
+  auto response = persist_update(store_, id, task);
+  if (response.status == 200) return finalize_label_projection_(id, task, std::move(response));
+  return response;
+}
+
+FactoryResponse FactoryService::cancel_task(const std::string& id, const json& request) {
+  if (!request.is_object()) return failure(400, "invalid_request");
+  std::string reason;
+  if (request.contains("reason")) {
+    if (!request["reason"].is_string() ||
+        !valid_control_reason(request["reason"].get<std::string>()))
+      return failure(400, "invalid_reason");
+    reason = request["reason"].get<std::string>();
+  }
+
+  std::lock_guard<std::mutex> lk(mutex_);
+  auto task = store_.get_factory_task(id);
+  if (task.is_null()) return failure(404, "task_not_found");
+  if (task.value("completed", false)) return failure(409, "task_ineligible");
+  if (task.value("canceled", false)) return {200, projection(task)};
+
+  const auto now = now_iso8601();
+  const auto previous_state = task.value("state", std::string{});
+  if (task["pendingQuestion"].is_object()) {
+    json history = task["pendingQuestion"];
+    history["outcome"] = "cancelled";
+    history["cancelledAt"] = now;
+    task["questions"].push_back(history);
+    task["pendingQuestion"] = nullptr;
+  }
+  task["state"] = factory_state_label(FactoryState::Skip);
+  task["paused"] = false;
+  task["operatorPaused"] = false;
+  task["operatorPause"] = nullptr;
+  task["pendingAdmission"] = false;
+  task["claim"] = nullptr;
+  task["canceled"] = true;
+  task["canceledAt"] = now;
+  if (!reason.empty()) task["cancelReason"] = reason;
+  supersede_pending_outbox(task, "operator_cancelled", now);
+  task["transitions"].push_back({{"from", previous_state},
+                                 {"to", task["state"]},
+                                 {"reason", "operator_cancelled"},
+                                 {"at", now}});
+  task["updatedAt"] = now;
+  auto response = persist_update(store_, id, task);
+  if (response.status == 200) return finalize_label_projection_(id, task, std::move(response));
+  return response;
 }
 
 FactoryResponse FactoryService::record_merge_receipt(const std::string& id, const json& request) {
@@ -1395,6 +1567,7 @@ FactoryResponse FactoryService::record_merge_receipt(const std::string& id, cons
     return failure(409, "merge_receipt_conflict");
   }
   if (task.value("paused", false)) return failure(409, "clarification_pending");
+  if (task.value("operatorPaused", false)) return failure(409, "task_paused");
   if (task["claim"].is_null()) return failure(409, "claim_inactive");
   const auto& claim = task["claim"];
   if (task.value("generation", 0) != generation || claim.value("generation", 0) != generation)
@@ -1574,7 +1747,9 @@ FactoryResponse FactoryService::reconcile_admissions() {
     auto listed = store_.list_factory_tasks();
     for (auto task : listed["tasks"]) {
       ++checked;
-      if (!task.value("pendingAdmission", false) || task.value("paused", false)) continue;
+      if (!task.value("pendingAdmission", false) || task.value("paused", false) ||
+          task.value("operatorPaused", false))
+        continue;
       if (!label_projection_applied(task)) {
         ++pending;
         continue;
@@ -1876,6 +2051,71 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
           return;
         }
         const auto result = service->release_task(request.matches[1], *body);
+        reply(response, result.status, result.body);
+      });
+
+  // Operator controls pause, resume, retry, and cancel one factory task.
+  server.Post(
+      R"(/v1/factory/tasks/([^/]+)/pause)",
+      [service, reply, parse_body](const httplib::Request& request, httplib::Response& response) {
+        if (!service) {
+          reply(response, 503, {{"error", "factory_unavailable"}});
+          return;
+        }
+        const auto body = parse_body(request);
+        if (!body) {
+          reply(response, 400, {{"error", "invalid_json"}});
+          return;
+        }
+        const auto result = service->pause_task(request.matches[1], *body);
+        reply(response, result.status, result.body);
+      });
+
+  server.Post(
+      R"(/v1/factory/tasks/([^/]+)/resume)",
+      [service, reply, parse_body](const httplib::Request& request, httplib::Response& response) {
+        if (!service) {
+          reply(response, 503, {{"error", "factory_unavailable"}});
+          return;
+        }
+        const auto body = parse_body(request);
+        if (!body) {
+          reply(response, 400, {{"error", "invalid_json"}});
+          return;
+        }
+        const auto result = service->resume_task(request.matches[1], *body);
+        reply(response, result.status, result.body);
+      });
+
+  server.Post(
+      R"(/v1/factory/tasks/([^/]+)/retry)",
+      [service, reply, parse_body](const httplib::Request& request, httplib::Response& response) {
+        if (!service) {
+          reply(response, 503, {{"error", "factory_unavailable"}});
+          return;
+        }
+        const auto body = parse_body(request);
+        if (!body) {
+          reply(response, 400, {{"error", "invalid_json"}});
+          return;
+        }
+        const auto result = service->retry_task(request.matches[1], *body);
+        reply(response, result.status, result.body);
+      });
+
+  server.Post(
+      R"(/v1/factory/tasks/([^/]+)/cancel)",
+      [service, reply, parse_body](const httplib::Request& request, httplib::Response& response) {
+        if (!service) {
+          reply(response, 503, {{"error", "factory_unavailable"}});
+          return;
+        }
+        const auto body = parse_body(request);
+        if (!body) {
+          reply(response, 400, {{"error", "invalid_json"}});
+          return;
+        }
+        const auto result = service->cancel_task(request.matches[1], *body);
         reply(response, result.status, result.body);
       });
 
