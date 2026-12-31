@@ -127,8 +127,13 @@ changed payload with the same id returns `409 verdict_conflict`, and a second
 verdict for the same stage/attempt/artifact returns `409 duplicate_verdict`.
 Verdict records persist `verdictId`, `kind`, `stage`, `generation`, `attempt`,
 `role`, `artifactKind`, `artifact`, reviewer, and author. Author and reviewer
-identities must differ. A no-go verdict consumes the stage remediation budget;
-exhaustion routes to `state:needs-human` with reason
+identities must differ. When the current claim carries a worker lease, the
+reviewer identity must be bound to that claim's `workerId` as
+`<workerId>:<session>` and the author must match the identity recorded when the
+current artifact was written; mismatches return `409 reviewer_identity_mismatch`
+or `409 author_identity_mismatch`. Legacy claims without a lease retain the
+string independence check. A no-go verdict consumes the stage remediation
+budget; exhaustion routes to `state:needs-human` with reason
 `remediation_budget_exhausted`.
 
 A merge receipt requires valid `mergedSha` and `prHead` commit SHAs,
@@ -156,8 +161,13 @@ issue to be open, assigned to the configured factory identity, and carrying
 exactly one known `state:*` label matching the saved stage. An ineligible issue
 returns `409 clarification_issue_ineligible` with the failing reasons; a
 readback failure returns `503 factory_issue_unavailable`. The task remains
-paused in both cases. Repeated matching answers to already-recorded questions
-are idempotent; a changed answer or ineligible task is rejected. A
+paused in both cases. Authorization is enforced by the authenticated API
+boundary, and answers must include a non-empty `responder` identity that is
+validated and persisted with the answer record. Repeated matching answers to
+already-recorded questions are idempotent; a changed answer or ineligible task
+is rejected. A
 clarification-only answer resumes the saved stage. An answer with
 `changesRequirements: true` reroutes to research, invalidates affected
-approvals, and retains the task as paused when ineligible.
+approvals, marks earlier question records superseded, and retains the task as
+paused when ineligible. Late answers to superseded questions return
+`409 question_not_pending`.

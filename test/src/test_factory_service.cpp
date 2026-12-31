@@ -352,7 +352,8 @@ TEST(FactoryServiceOutbox, PauseAndVerdictSupersedeStalePendingAdmissions) {
 
   env.gh->fail_label_projection = false;
   seed_issue_readback(*env.gh, 27, "state:needs-research");
-  const auto answered = env.service->answer_clarification(id, "Q-1", {{"scopeRevision", "rev-1"}});
+  const auto answered = env.service->answer_clarification(
+      id, "Q-1", {{"scopeRevision", "rev-1"}, {"responder", "operator-1"}});
   ASSERT_EQ(answered.status, 200) << answered.body.dump();
   const auto reconciled = env.service->reconcile_labels();
   ASSERT_EQ(reconciled.status, 200) << reconciled.body.dump();
@@ -1060,6 +1061,17 @@ TEST(FactoryServiceVerdicts, DurableVerdictIdentityReplaysAndRejectsConflicts) {
   const auto invalid_response = env.service->record_verdict(id, invalid);
   EXPECT_EQ(invalid_response.status, 400);
   EXPECT_EQ(invalid_response.body["error"], "invalid_verdict_id");
+
+  auto bad_type = request;
+  bad_type["verdictId"] = "verdict-2";
+  bad_type["reviewer"] = 7;
+  EXPECT_EQ(env.service->record_verdict(id, bad_type).status, 400);
+  auto bad_identity = request;
+  bad_identity["verdictId"] = "verdict-3";
+  bad_identity["reviewer"] = "reviewer with space";
+  const auto bad_identity_response = env.service->record_verdict(id, bad_identity);
+  EXPECT_EQ(bad_identity_response.status, 400);
+  EXPECT_EQ(bad_identity_response.body["error"], "invalid_verdict_identity");
 }
 
 TEST(FactoryServiceVerdicts, DriveRoleHandoffAcrossResearchPlanImplementationAndGreen) {
@@ -1385,17 +1397,18 @@ TEST(FactoryServiceClarification, PausesClaimAndResumesOnlyScopedAnswer) {
   ASSERT_EQ(recorded_request.status, 201) << recorded_request.body.dump();
   EXPECT_EQ(recorded_request.body["state"], "state:needs-research");
 
-  const auto wrong_question =
-      env.service->answer_clarification(id, "Q-other", {{"scopeRevision", "rev-1"}});
+  const auto wrong_question = env.service->answer_clarification(
+      id, "Q-other", {{"scopeRevision", "rev-1"}, {"responder", "operator-1"}});
   EXPECT_EQ(wrong_question.status, 404);
   EXPECT_EQ(wrong_question.body["error"], "unknown_question");
 
-  const auto wrong_scope =
-      env.service->answer_clarification(id, "Q-1", {{"scopeRevision", "rev-2"}});
+  const auto wrong_scope = env.service->answer_clarification(
+      id, "Q-1", {{"scopeRevision", "rev-2"}, {"responder", "operator-1"}});
   EXPECT_EQ(wrong_scope.status, 409);
   EXPECT_EQ(wrong_scope.body["error"], "scope_mismatch");
 
-  const auto answered = env.service->answer_clarification(id, "Q-1", {{"scopeRevision", "rev-1"}});
+  const auto answered = env.service->answer_clarification(
+      id, "Q-1", {{"scopeRevision", "rev-1"}, {"responder", "operator-1"}});
   ASSERT_EQ(answered.status, 200) << answered.body.dump();
   EXPECT_FALSE(answered.body["paused"].get<bool>());
   EXPECT_TRUE(answered.body["pendingQuestion"].is_null());
@@ -1403,13 +1416,16 @@ TEST(FactoryServiceClarification, PausesClaimAndResumesOnlyScopedAnswer) {
   EXPECT_TRUE(answered.body["pendingAdmission"].get<bool>());
   ASSERT_EQ(answered.body["questions"].size(), 1u);
   EXPECT_EQ(answered.body["questions"][0]["outcome"], "resumed");
+  EXPECT_EQ(answered.body["questions"][0]["answer"]["responder"], "operator-1");
 
-  const auto late = env.service->answer_clarification(id, "Q-1", {{"scopeRevision", "rev-1"}});
+  const auto late = env.service->answer_clarification(
+      id, "Q-1", {{"scopeRevision", "rev-1"}, {"responder", "operator-1"}});
   EXPECT_EQ(late.status, 200);
   EXPECT_EQ(late.body["state"], "state:needs-research");
   EXPECT_EQ(late.body["questions"].size(), 1u);
   const auto conflicting_replay = env.service->answer_clarification(
-      id, "Q-1", {{"scopeRevision", "rev-1"}, {"changesRequirements", true}});
+      id, "Q-1",
+      {{"scopeRevision", "rev-1"}, {"changesRequirements", true}, {"responder", "operator-1"}});
   EXPECT_EQ(conflicting_replay.status, 409);
   EXPECT_EQ(conflicting_replay.body["error"], "question_not_pending");
 }
@@ -1429,8 +1445,8 @@ TEST(FactoryServiceClarification, AnswerRequiresEligibleIssueReadbackAndStaysPau
   auto readback = env.gh->factory_issue_readbacks.at(key);
 
   auto expect_rejected = [&](const std::vector<std::string>& reasons) {
-    const auto rejected =
-        env.service->answer_clarification(id, "Q-1", {{"scopeRevision", "rev-1"}});
+    const auto rejected = env.service->answer_clarification(
+        id, "Q-1", {{"scopeRevision", "rev-1"}, {"responder", "operator-1"}});
     EXPECT_EQ(rejected.status, 409);
     EXPECT_EQ(rejected.body["error"], "clarification_issue_ineligible");
     EXPECT_EQ(rejected.body["reasons"], json(reasons));
@@ -1457,14 +1473,16 @@ TEST(FactoryServiceClarification, AnswerRequiresEligibleIssueReadbackAndStaysPau
 
   readback.labels = {"state:needs-research", "attention:clarification"};
   env.gh->factory_issue_readbacks[key] = readback;
-  const auto answered = env.service->answer_clarification(id, "Q-1", {{"scopeRevision", "rev-1"}});
+  const auto answered = env.service->answer_clarification(
+      id, "Q-1", {{"scopeRevision", "rev-1"}, {"responder", "operator-1"}});
   ASSERT_EQ(answered.status, 200) << answered.body.dump();
   EXPECT_FALSE(answered.body["paused"].get<bool>());
 
   // Replaying an answered question stays idempotent after the issue moves on.
   readback.state = "closed";
   env.gh->factory_issue_readbacks[key] = readback;
-  const auto replay = env.service->answer_clarification(id, "Q-1", {{"scopeRevision", "rev-1"}});
+  const auto replay = env.service->answer_clarification(
+      id, "Q-1", {{"scopeRevision", "rev-1"}, {"responder", "operator-1"}});
   EXPECT_EQ(replay.status, 200);
   EXPECT_EQ(replay.body["questions"].size(), 1u);
 }
@@ -1482,7 +1500,8 @@ TEST(FactoryServiceClarification, AnswerFailsClosedWhenIssueReadbackUnavailable)
       201);
 
   env.gh->fail_factory_issue_readback = true;
-  const auto failed = env.service->answer_clarification(id, "Q-1", {{"scopeRevision", "rev-1"}});
+  const auto failed = env.service->answer_clarification(
+      id, "Q-1", {{"scopeRevision", "rev-1"}, {"responder", "operator-1"}});
   EXPECT_EQ(failed.status, 503);
   EXPECT_EQ(failed.body["error"], "factory_issue_unavailable");
   const auto paused = env.service->get_task(id);
@@ -1491,7 +1510,8 @@ TEST(FactoryServiceClarification, AnswerFailsClosedWhenIssueReadbackUnavailable)
   EXPECT_EQ(paused.body["pendingQuestion"]["questionId"], "Q-1");
 
   env.gh->fail_factory_issue_readback = false;
-  const auto answered = env.service->answer_clarification(id, "Q-1", {{"scopeRevision", "rev-1"}});
+  const auto answered = env.service->answer_clarification(
+      id, "Q-1", {{"scopeRevision", "rev-1"}, {"responder", "operator-1"}});
   ASSERT_EQ(answered.status, 200) << answered.body.dump();
   EXPECT_FALSE(answered.body["paused"].get<bool>());
 }
@@ -1509,7 +1529,8 @@ TEST(FactoryServiceClarification, RequirementsChangeReroutesAndInvalidatesAllApp
   EXPECT_EQ(asked.body["pendingQuestion"]["savedState"], "state:plan-go");
 
   const auto answered = env.service->answer_clarification(
-      id, "Q-req", {{"scopeRevision", "rev-req"}, {"changesRequirements", true}});
+      id, "Q-req",
+      {{"scopeRevision", "rev-req"}, {"changesRequirements", true}, {"responder", "operator-1"}});
   ASSERT_EQ(answered.status, 200) << answered.body.dump();
   EXPECT_EQ(answered.body["state"], "state:needs-research");
   EXPECT_FALSE(answered.body["paused"].get<bool>());
@@ -1518,6 +1539,45 @@ TEST(FactoryServiceClarification, RequirementsChangeReroutesAndInvalidatesAllApp
   EXPECT_FALSE(answered.body["approvals"]["implementation"].get<bool>());
   EXPECT_TRUE(answered.body["pendingAdmission"].get<bool>());
   EXPECT_EQ(answered.body["transitions"].back()["reason"], "clarification_requirements_changed");
+}
+
+TEST(FactoryServiceClarification, RequirementsChangeSupersedesEarlierQuestionRecords) {
+  FactoryEnv env;
+  seed_issue_readback(*env.gh, 27, "state:needs-research");
+  const auto task = admitted_with_artifact(env, "research-digest", "sha256:research-1");
+  const auto id = task["id"].get<std::string>();
+
+  const auto first = env.service->ask_clarification(
+      id, {{"questionId", "Q-1"}, {"scopeRevision", "rev-1"}, {"question", "First?"}});
+  ASSERT_EQ(first.status, 201) << first.body.dump();
+  const auto first_answer = env.service->answer_clarification(
+      id, "Q-1", {{"scopeRevision", "rev-1"}, {"responder", "operator-1"}});
+  ASSERT_EQ(first_answer.status, 200) << first_answer.body.dump();
+  const auto readmitted = env.service->admit(id, json::object());
+  ASSERT_EQ(readmitted.status, 200) << readmitted.body.dump();
+
+  const auto second = env.service->ask_clarification(
+      id, {{"questionId", "Q-2"}, {"scopeRevision", "rev-2"}, {"question", "Change scope?"}});
+  ASSERT_EQ(second.status, 201) << second.body.dump();
+  const auto changed = env.service->answer_clarification(
+      id, "Q-2",
+      {{"scopeRevision", "rev-2"}, {"changesRequirements", true}, {"responder", "operator-1"}});
+  ASSERT_EQ(changed.status, 200) << changed.body.dump();
+  ASSERT_EQ(changed.body["questions"].size(), 2u);
+  EXPECT_TRUE(changed.body["questions"][0]["superseded"].get<bool>());
+  EXPECT_EQ(changed.body["questions"][0]["supersededBy"], "Q-2");
+  EXPECT_FALSE(changed.body["questions"][1].value("superseded", false));
+
+  const auto late = env.service->answer_clarification(
+      id, "Q-1", {{"scopeRevision", "rev-1"}, {"responder", "operator-1"}});
+  EXPECT_EQ(late.status, 409);
+  EXPECT_EQ(late.body["error"], "question_not_pending");
+
+  const auto replay = env.service->answer_clarification(
+      id, "Q-2",
+      {{"scopeRevision", "rev-2"}, {"changesRequirements", true}, {"responder", "operator-1"}});
+  EXPECT_EQ(replay.status, 200);
+  EXPECT_EQ(replay.body["questions"].size(), 2u);
 }
 
 TEST(FactoryServiceClarification, RequiresActiveClaimAndWellFormedQuestion) {
@@ -1536,6 +1596,39 @@ TEST(FactoryServiceClarification, RequiresActiveClaimAndWellFormedQuestion) {
   const auto missing_question = env.service->ask_clarification(id, {{"scopeRevision", "rev-1"}});
   EXPECT_EQ(missing_question.status, 400);
   EXPECT_EQ(missing_question.body["error"], "missing_question");
+}
+
+TEST(FactoryServiceClarification, AnswerRequiresResponderIdentity) {
+  FactoryEnv env;
+  seed_issue_readback(*env.gh, 27, "state:needs-research");
+  const auto task = admitted_with_artifact(env, "research-digest", "sha256:research-1");
+  const auto id = task["id"].get<std::string>();
+  ASSERT_EQ(
+      env.service
+          ->ask_clarification(
+              id, {{"questionId", "Q-1"}, {"scopeRevision", "rev-1"}, {"question", "Which scope?"}})
+          .status,
+      201);
+
+  const auto missing = env.service->answer_clarification(id, "Q-1", {{"scopeRevision", "rev-1"}});
+  EXPECT_EQ(missing.status, 400);
+  EXPECT_EQ(missing.body["error"], "missing_responder");
+  const auto wrong_type =
+      env.service->answer_clarification(id, "Q-1", {{"scopeRevision", "rev-1"}, {"responder", 7}});
+  EXPECT_EQ(wrong_type.status, 400);
+  EXPECT_EQ(wrong_type.body["error"], "missing_responder");
+  const auto invalid = env.service->answer_clarification(
+      id, "Q-1", {{"scopeRevision", "rev-1"}, {"responder", "operator with space"}});
+  EXPECT_EQ(invalid.status, 400);
+  EXPECT_EQ(invalid.body["error"], "invalid_responder");
+  const auto still_paused = env.service->get_task(id);
+  ASSERT_EQ(still_paused.status, 200);
+  EXPECT_TRUE(still_paused.body["paused"].get<bool>());
+
+  const auto answered = env.service->answer_clarification(
+      id, "Q-1", {{"scopeRevision", "rev-1"}, {"responder", "operator-1"}});
+  ASSERT_EQ(answered.status, 200) << answered.body.dump();
+  EXPECT_EQ(answered.body["questions"][0]["answer"]["responder"], "operator-1");
 }
 
 TEST(FactoryServicePersistence, PausedClarificationSurvivesRestartAndStoreFailureIsReported) {
@@ -1557,8 +1650,8 @@ TEST(FactoryServicePersistence, PausedClarificationSurvivesRestartAndStoreFailur
   ASSERT_EQ(fetched.status, 200) << fetched.body.dump();
   EXPECT_TRUE(fetched.body["paused"].get<bool>());
   EXPECT_EQ(fetched.body["pendingQuestion"]["questionId"], "Q-durable");
-  const auto answered =
-      restarted.answer_clarification(id, "Q-durable", {{"scopeRevision", "rev-durable"}});
+  const auto answered = restarted.answer_clarification(
+      id, "Q-durable", {{"scopeRevision", "rev-durable"}, {"responder", "operator-1"}});
   ASSERT_EQ(answered.status, 200) << answered.body.dump();
   EXPECT_FALSE(answered.body["paused"].get<bool>());
 
@@ -1625,7 +1718,8 @@ TEST(FactoryServiceLabelProjection, WritesSingleStateAndClarificationWithReadbac
   EXPECT_NE(std::find(paused_labels.begin(), paused_labels.end(), "state:needs-research"),
             paused_labels.end());
 
-  const auto answered = env.service->answer_clarification(id, "Q-1", {{"scopeRevision", "rev-1"}});
+  const auto answered = env.service->answer_clarification(
+      id, "Q-1", {{"scopeRevision", "rev-1"}, {"responder", "operator-1"}});
   ASSERT_EQ(answered.status, 200) << answered.body.dump();
   const auto resumed_labels = env.gh->issue_labels[key];
   EXPECT_EQ(std::find(resumed_labels.begin(), resumed_labels.end(), "attention:clarification"),
@@ -1907,7 +2001,7 @@ TEST_F(FactoryRoutesTest, ExercisesTaskLifecycleAndRejectsUnauthorizedAndMalform
   ASSERT_EQ(asked->status, 201) << asked->body;
 
   const auto answer = Post("/v1/factory/tasks/" + id + "/clarifications/Q-r/answer",
-                           json{{"scopeRevision", "rev-1"}});
+                           json{{"scopeRevision", "rev-1"}, {"responder", "operator-1"}});
   ASSERT_TRUE(answer);
   ASSERT_EQ(answer->status, 200) << answer->body;
   EXPECT_FALSE(json::parse(answer->body)["paused"].get<bool>());
@@ -2186,10 +2280,30 @@ TEST(FactoryServiceVerdicts, EnforceActiveClaimGenerationLeaseOwnerAndRole) {
   EXPECT_EQ(wrong_role.body["error"], "role_mismatch");
 
   request["kind"] = "research-go";
+  const auto reviewer_mismatch = env.service->record_verdict(id, request);
+  EXPECT_EQ(reviewer_mismatch.status, 409);
+  EXPECT_EQ(reviewer_mismatch.body["error"], "reviewer_identity_mismatch");
+
+  request["reviewer"] = "worker-1:review-1";
+  request["author"] = "worker-1:other";
+  const auto author_mismatch = env.service->record_verdict(id, request);
+  EXPECT_EQ(author_mismatch.status, 409);
+  EXPECT_EQ(author_mismatch.body["error"], "author_identity_mismatch");
+
+  request["author"] = "worker-1:session-1";
+  request["reviewer"] = "worker-1:session-1";
+  const auto self_review = env.service->record_verdict(id, request);
+  EXPECT_EQ(self_review.status, 409);
+  EXPECT_EQ(self_review.body["error"], "self_review");
+
+  request["reviewer"] = "worker-1:review-1";
   const auto accepted = env.service->record_verdict(id, request);
   ASSERT_EQ(accepted.status, 200) << accepted.body.dump();
   EXPECT_EQ(accepted.body["state"], "state:research-go");
   EXPECT_TRUE(accepted.body["claim"].is_null());
+  ASSERT_EQ(accepted.body["verdicts"].size(), 1u);
+  EXPECT_EQ(accepted.body["verdicts"][0]["reviewer"], "worker-1:review-1");
+  EXPECT_EQ(accepted.body["verdicts"][0]["author"], "worker-1:session-1");
 
   const auto duplicate = env.service->record_verdict(id, request);
   EXPECT_EQ(duplicate.status, 409);
