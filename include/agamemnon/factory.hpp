@@ -72,6 +72,10 @@ class FactoryService {
   /// Applies a pull_request webhook payload. A new head or base invalidates
   /// the recorded implementation approval and re-admits implementation review.
   FactoryResponse handle_github_pull_request_event(const nlohmann::json& payload);
+  /// Applies an issue_comment webhook payload. Only an explicitly formatted
+  /// answer comment authored by an authorized repository collaborator can
+  /// answer a pending clarification; unrelated comments are ignored.
+  FactoryResponse handle_github_issue_comment_event(const nlohmann::json& payload);
   /// Scans open issues in allowlisted repositories to recover lost or
   /// out-of-order intake webhooks. Idempotent against durable task state.
   FactoryResponse reconcile_intake();

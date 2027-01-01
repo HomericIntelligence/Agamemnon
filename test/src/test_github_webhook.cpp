@@ -225,4 +225,115 @@ TEST_F(GitHubWebhookTest, RejectsMalformedFactoryPullRequestEvent) {
   EXPECT_FALSE(normalize_factory_pull_request_event(payload).has_value());
 }
 
+TEST_F(GitHubWebhookTest, NormalizesFactoryIssueCommentEvent) {
+  const nlohmann::json payload = {{"action", "created"},
+                                  {"repository", {{"full_name", "HomericIntelligence/Odysseus"}}},
+                                  {"issue", {{"number", 27}}},
+                                  {"comment",
+                                   {{"body", "answer body"},
+                                    {"author_association", "MEMBER"},
+                                    {"user", {{"login", "operator-1"}}}}}};
+  const auto event = normalize_factory_issue_comment_event(payload);
+  ASSERT_TRUE(event.has_value());
+  EXPECT_EQ(event->action, "created");
+  EXPECT_EQ(event->repository, "HomericIntelligence/Odysseus");
+  EXPECT_EQ(event->issue, 27);
+  EXPECT_EQ(event->body, "answer body");
+  EXPECT_EQ(event->author_login, "operator-1");
+  EXPECT_EQ(event->author_association, "MEMBER");
+}
+
+TEST_F(GitHubWebhookTest, RejectsMalformedFactoryIssueCommentEvent) {
+  nlohmann::json payload = {{"action", "edited"},
+                            {"repository", {{"full_name", "HomericIntelligence/Odysseus"}}},
+                            {"issue", {{"number", 27}}},
+                            {"comment",
+                             {{"body", "answer body"},
+                              {"author_association", "MEMBER"},
+                              {"user", {{"login", "operator-1"}}}}}};
+  EXPECT_FALSE(normalize_factory_issue_comment_event(payload).has_value());
+  payload["action"] = "created";
+  payload["issue"]["number"] = 0;
+  EXPECT_FALSE(normalize_factory_issue_comment_event(payload).has_value());
+  payload["issue"]["number"] = 27;
+  payload["comment"]["author_association"] = "";
+  EXPECT_FALSE(normalize_factory_issue_comment_event(payload).has_value());
+  payload["comment"]["author_association"] = "MEMBER";
+  payload["comment"]["user"]["login"] = "";
+  EXPECT_FALSE(normalize_factory_issue_comment_event(payload).has_value());
+  payload["comment"]["user"]["login"] = "operator-1";
+  payload["comment"].erase("body");
+  EXPECT_FALSE(normalize_factory_issue_comment_event(payload).has_value());
+}
+
+TEST_F(GitHubWebhookTest, ParsesFactoryClarificationAnswerComment) {
+  const std::string body =
+      "Opening note\r\n"
+      "### Factory clarification answer\r\n"
+      "Question ID: `Q-1`\r\n"
+      "Scope revision: `rev-1`\r\n"
+      "Changes requirements: `TRUE`\r\n"
+      "\r\n"
+      "Use Odysseus\r\n"
+      "and keep the plan.\r\n";
+  const auto parsed = parse_factory_clarification_answer_comment(body);
+  ASSERT_TRUE(parsed.has_value());
+  EXPECT_EQ(parsed->question_id, "Q-1");
+  EXPECT_EQ(parsed->scope_revision, "rev-1");
+  EXPECT_TRUE(parsed->changes_requirements);
+  EXPECT_EQ(parsed->answer, "Use Odysseus\nand keep the plan.");
+
+  const std::string default_changes =
+      "### Factory clarification answer\n"
+      "Question ID: Q-2\n"
+      "Scope revision: rev-2\n"
+      "Continue.\n";
+  const auto defaulted = parse_factory_clarification_answer_comment(default_changes);
+  ASSERT_TRUE(defaulted.has_value());
+  EXPECT_EQ(defaulted->question_id, "Q-2");
+  EXPECT_EQ(defaulted->scope_revision, "rev-2");
+  EXPECT_FALSE(defaulted->changes_requirements);
+  EXPECT_EQ(defaulted->answer, "Continue.");
+}
+
+TEST_F(GitHubWebhookTest, RejectsMalformedFactoryClarificationAnswerComment) {
+  EXPECT_FALSE(parse_factory_clarification_answer_comment("unrelated comment").has_value());
+  const std::string valid =
+      "### Factory clarification answer\n"
+      "Question ID: `Q-1`\n"
+      "Scope revision: `rev-1`\n"
+      "Changes requirements: `false`\n\n"
+      "Use Odysseus\n";
+  EXPECT_TRUE(parse_factory_clarification_answer_comment(valid).has_value());
+  EXPECT_FALSE(parse_factory_clarification_answer_comment(
+                   "### Factory clarification answer\nScope revision: rev-1\nAnswer\n")
+                   .has_value());
+  EXPECT_FALSE(parse_factory_clarification_answer_comment(
+                   "### Factory clarification answer\nQuestion ID: Q-1\nAnswer\n")
+                   .has_value());
+  EXPECT_FALSE(parse_factory_clarification_answer_comment("### Factory clarification answer\n"
+                                                          "Question ID: Q-1\n"
+                                                          "Scope revision: rev-1\n"
+                                                          "Changes requirements: maybe\n\n"
+                                                          "Answer\n")
+                   .has_value());
+  EXPECT_FALSE(parse_factory_clarification_answer_comment("### Factory clarification answer\n"
+                                                          "Question ID: Q-1\n"
+                                                          "Question ID: Q-2\n"
+                                                          "Scope revision: rev-1\n\n"
+                                                          "Answer\n")
+                   .has_value());
+  EXPECT_FALSE(parse_factory_clarification_answer_comment("### Factory clarification answer\n"
+                                                          "### Factory clarification answer\n"
+                                                          "Question ID: Q-1\n"
+                                                          "Scope revision: rev-1\n\n"
+                                                          "Answer\n")
+                   .has_value());
+  EXPECT_FALSE(parse_factory_clarification_answer_comment("### Factory clarification answer\n"
+                                                          "Question ID: Q-1\n"
+                                                          "Scope revision: rev-1\n\n"
+                                                          "   \n")
+                   .has_value());
+}
+
 }  // namespace agamemnon

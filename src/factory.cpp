@@ -327,8 +327,18 @@ std::string clarification_comment_body(const json& pending, const std::string& t
   body += "Scope revision: `" + scope_revision + "`\n\n";
   body += "Stage: `" + saved_state + "`\n\n";
   if (!artifact.empty()) body += "Artifact: `" + artifact + "`\n\n";
-  body += "Task: `" + task_id + "`\n";
+  body += "Task: `" + task_id + "`\n\n";
+  body += "To answer, reply in a new comment with:\n\n";
+  body += "```\n### Factory clarification answer\n";
+  body += "Question ID: `" + question_id + "`\n";
+  body += "Scope revision: `" + scope_revision + "`\n";
+  body += "Changes requirements: `false`\n\n";
+  body += "<your answer>\n```\n";
   return body;
+}
+
+bool authorized_github_responder(const std::string& association) {
+  return association == "OWNER" || association == "MEMBER" || association == "COLLABORATOR";
 }
 
 std::optional<FactoryState> retry_state_for_stage(const std::string& stage) {
@@ -2323,6 +2333,57 @@ FactoryResponse FactoryService::handle_github_pull_request_event(const json& pay
   } catch (const std::exception&) {
     return failure(503, "factory_unavailable");
   }
+}
+
+FactoryResponse FactoryService::handle_github_issue_comment_event(const json& payload) {
+  const auto event = normalize_factory_issue_comment_event(payload);
+  if (!event) return {200, {{"ignored", "unsupported_event"}}};
+  if (config_.allowed_repositories.empty() ||
+      std::find(config_.allowed_repositories.begin(), config_.allowed_repositories.end(),
+                event->repository) == config_.allowed_repositories.end())
+    return {200, {{"ignored", "repository_not_allowed"}}};
+  if (event->body.find("<!-- agamemnon-factory-question:") != std::string::npos)
+    return {200, {{"ignored", "factory_question_comment"}}};
+  if (!config_.factory_assignee.empty() && event->author_login == config_.factory_assignee)
+    return {200, {{"ignored", "responder_not_authorized"}}};
+  if (!authorized_github_responder(event->author_association))
+    return {200, {{"ignored", "responder_not_authorized"}}};
+  const auto parsed = parse_factory_clarification_answer_comment(event->body);
+  if (!parsed) {
+    if (event->body.find("### Factory clarification answer") != std::string::npos)
+      return {200, {{"ignored", "malformed_answer"}}};
+    return {200, {{"ignored", "unsupported_event"}}};
+  }
+  std::string task_id;
+  try {
+    const auto task = store_.find_factory_task(event->repository, event->issue);
+    if (!task.has_value()) return {200, {{"ignored", "task_not_found"}}};
+    task_id = task->value("id", std::string{});
+  } catch (const std::exception&) {
+    return failure(503, "factory_unavailable");
+  }
+  if (task_id.empty()) return failure(503, "factory_persistence_uncertain");
+  const auto result = answer_clarification(task_id, parsed->question_id,
+                                           {{"scopeRevision", parsed->scope_revision},
+                                            {"changesRequirements", parsed->changes_requirements},
+                                            {"responder", event->author_login},
+                                            {"answer", parsed->answer}});
+  if (result.status == 200)
+    return {200,
+            {{"taskId", task_id},
+             {"questionId", parsed->question_id},
+             {"answered", true},
+             {"state", result.body.value("state", std::string{})}}};
+  if (result.status >= 500) return result;
+  json body = {{"ignored", "answer_rejected"},
+               {"taskId", task_id},
+               {"questionId", parsed->question_id},
+               {"status", result.status}};
+  if (result.body.is_object() && result.body.contains("error"))
+    body["error"] = result.body["error"];
+  if (result.body.is_object() && result.body.contains("reasons"))
+    body["reasons"] = result.body["reasons"];
+  return {200, std::move(body)};
 }
 
 FactoryResponse FactoryService::reconcile_pull_requests() {

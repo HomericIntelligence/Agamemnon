@@ -55,4 +55,37 @@ struct FactoryPullRequestEvent {
 std::optional<FactoryPullRequestEvent> normalize_factory_pull_request_event(
     const nlohmann::json& payload);
 
+/// Normalized issue_comment event consumed to ingest GitHub clarification
+/// answers. Only newly created comments on an issue are supported.
+struct FactoryIssueCommentEvent {
+  std::string action;
+  std::string repository;
+  int issue = 0;
+  std::string body;
+  std::string author_login;
+  std::string author_association;
+};
+
+/// Extract the factory-relevant view of an issue_comment webhook payload.
+/// Returns nullopt when the payload lacks identity, author, body, or is not a
+/// created comment.
+std::optional<FactoryIssueCommentEvent> normalize_factory_issue_comment_event(
+    const nlohmann::json& payload);
+
+/// Structured answer parsed from an explicit GitHub issue comment. The comment
+/// must carry the "### Factory clarification answer" heading followed by
+/// Question ID, Scope revision, optional Changes requirements metadata, and
+/// non-empty answer text.
+struct FactoryClarificationAnswerComment {
+  std::string question_id;
+  std::string scope_revision;
+  bool changes_requirements = false;
+  std::string answer;
+};
+
+/// Parse an explicit factory clarification answer comment. Returns nullopt for
+/// unrelated comments and malformed answer blocks.
+std::optional<FactoryClarificationAnswerComment> parse_factory_clarification_answer_comment(
+    std::string_view body);
+
 }  // namespace agamemnon
