@@ -1777,6 +1777,47 @@ FactoryResponse FactoryService::handle_github_issue_event(const json& payload) {
   return admitted;
 }
 
+FactoryResponse FactoryService::reconcile_intake() {
+  int repositories = 0;
+  int checked = 0;
+  int admitted = 0;
+  int ignored = 0;
+  for (const auto& repository : config_.allowed_repositories) {
+    std::vector<FactoryIntakeIssue> issues;
+    try {
+      issues = store_.github_client()->list_factory_issues(repository);
+    } catch (const std::exception&) {
+      return failure(503, "factory_intake_unavailable");
+    }
+    ++repositories;
+    for (const auto& issue : issues) {
+      ++checked;
+      const std::string action = issue.state == "closed" ? "closed" : "opened";
+      json payload = {{"action", action},
+                      {"repository", {{"full_name", repository}}},
+                      {"issue", {{"number", issue.issue}, {"state", issue.state}}}};
+      json labels = json::array();
+      for (const auto& label : issue.labels) labels.push_back({{"name", label}});
+      payload["issue"]["labels"] = std::move(labels);
+      json assignees = json::array();
+      for (const auto& assignee : issue.assignees) assignees.push_back({{"login", assignee}});
+      payload["issue"]["assignees"] = std::move(assignees);
+      const auto result = handle_github_issue_event(payload);
+      if (result.status == 200 && result.body.value("admitted", false))
+        ++admitted;
+      else if (result.status == 200 && result.body.contains("ignored"))
+        ++ignored;
+      else if (result.status != 200)
+        ++ignored;
+    }
+  }
+  return {200,
+          {{"repositories", repositories},
+           {"checked", checked},
+           {"admitted", admitted},
+           {"ignored", ignored}}};
+}
+
 FactoryResponse FactoryService::reconcile_labels() {
   std::lock_guard<std::mutex> lk(mutex_);
   int checked = 0;
@@ -1933,7 +1974,17 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
                reply(response, result.status, result.body);
              });
 
-  // Reconcile endpoints retry labels, admissions, and outbox dispatch independently.
+  // Reconcile endpoints retry intake, labels, admissions, and outbox independently.
+  server.Post("/v1/factory/reconcile-intake",
+              [service, reply](const httplib::Request&, httplib::Response& response) {
+                if (!service) {
+                  reply(response, 503, {{"error", "factory_unavailable"}});
+                  return;
+                }
+                const auto result = service->reconcile_intake();
+                reply(response, result.status, result.body);
+              });
+
   server.Post("/v1/factory/reconcile-labels",
               [service, reply](const httplib::Request&, httplib::Response& response) {
                 if (!service) {
@@ -1964,31 +2015,39 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
                 reply(response, result.status, result.body);
               });
 
-  // Combined reconcile runs the three idempotent repair passes in order.
-  server.Post("/v1/factory/reconcile", [service, reply](const httplib::Request&,
-                                                        httplib::Response& response) {
-    if (!service) {
-      reply(response, 503, {{"error", "factory_unavailable"}});
-      return;
-    }
-    const auto labels = service->reconcile_labels();
-    if (labels.status != 200) {
-      reply(response, labels.status, labels.body);
-      return;
-    }
-    const auto admissions = service->reconcile_admissions();
-    if (admissions.status != 200) {
-      reply(response, admissions.status, admissions.body);
-      return;
-    }
-    const auto outbox = service->reconcile_outbox();
-    if (outbox.status != 200) {
-      reply(response, outbox.status, outbox.body);
-      return;
-    }
-    reply(response, 200,
-          {{"labels", labels.body}, {"admissions", admissions.body}, {"outbox", outbox.body}});
-  });
+  // Combined reconcile runs the four idempotent repair passes in order.
+  server.Post("/v1/factory/reconcile",
+              [service, reply](const httplib::Request&, httplib::Response& response) {
+                if (!service) {
+                  reply(response, 503, {{"error", "factory_unavailable"}});
+                  return;
+                }
+                const auto intake = service->reconcile_intake();
+                if (intake.status != 200) {
+                  reply(response, intake.status, intake.body);
+                  return;
+                }
+                const auto labels = service->reconcile_labels();
+                if (labels.status != 200) {
+                  reply(response, labels.status, labels.body);
+                  return;
+                }
+                const auto admissions = service->reconcile_admissions();
+                if (admissions.status != 200) {
+                  reply(response, admissions.status, admissions.body);
+                  return;
+                }
+                const auto outbox = service->reconcile_outbox();
+                if (outbox.status != 200) {
+                  reply(response, outbox.status, outbox.body);
+                  return;
+                }
+                reply(response, 200,
+                      {{"intake", intake.body},
+                       {"labels", labels.body},
+                       {"admissions", admissions.body},
+                       {"outbox", outbox.body}});
+              });
 
   // Per-task routes read and mutate one durable factory task by id.
   server.Get(R"(/v1/factory/tasks/([^/]+))",

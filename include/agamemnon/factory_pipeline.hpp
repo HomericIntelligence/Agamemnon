@@ -289,6 +289,13 @@ struct FactoryIssueReadback {
   std::vector<std::string> labels;
 };
 
+struct FactoryIntakeIssue {
+  int issue = 0;
+  std::string state;
+  std::vector<std::string> labels;
+  std::vector<std::string> assignees;
+};
+
 struct FactoryIssueEligibilityDecision {
   bool eligible = false;
   std::vector<std::string> reasons;

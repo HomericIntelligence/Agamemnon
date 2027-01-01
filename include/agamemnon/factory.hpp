@@ -69,6 +69,9 @@ class FactoryService {
   /// repository assigned to the configured factory identity with an eligible
   /// state label admits work; duplicate events are idempotent.
   FactoryResponse handle_github_issue_event(const nlohmann::json& payload);
+  /// Scans open issues in allowlisted repositories to recover lost or
+  /// out-of-order intake webhooks. Idempotent against durable task state.
+  FactoryResponse reconcile_intake();
   /// Retries pending GitHub label projections from durable task state.
   FactoryResponse reconcile_labels();
   /// Admits tasks whose verdict/clarification transition is durably pending
