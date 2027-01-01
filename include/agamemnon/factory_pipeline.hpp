@@ -249,6 +249,7 @@ struct MergeGateReadback {
   std::string state;
   std::string merge_commit_sha;
   std::string base_ref;
+  std::string base_sha;
   bool merged = false;
   bool required_signatures = false;
   bool signature_valid = false;
@@ -276,13 +277,17 @@ struct MergeGateDecision {
 };
 
 // Evaluate current-head required checks, review threads, approvals,
-// signatures, merge queue use, and auto-merge ownership. The expected auto
-// merge actor is empty when no factory actor is configured, which denies any
-// auto-merge owned by an unknown actor. Direct merges without auto-merge pass.
+// signatures, merge queue use, auto-merge ownership, and optional bound PR base
+// identity. The expected auto merge actor is empty when no factory actor is
+// configured, which denies any auto-merge owned by an unknown actor. Direct
+// merges without auto-merge pass. Empty expected base fields skip base
+// comparison for tasks without a bound base.
 MergeGateDecision evaluate_merge_gate(const MergeGateReadback& readback,
                                       const std::string& expected_head,
                                       const std::string& expected_merged_sha = {},
-                                      const std::string& expected_auto_merge_actor = {});
+                                      const std::string& expected_auto_merge_actor = {},
+                                      const std::string& expected_base_ref = {},
+                                      const std::string& expected_base_sha = {});
 
 // ── Clarification answer eligibility readback ───────────────────────────────
 

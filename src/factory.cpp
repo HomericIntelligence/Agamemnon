@@ -2127,7 +2127,9 @@ FactoryResponse FactoryService::record_merge_receipt(const std::string& id, cons
   } catch (const std::exception&) {
     return failure(503, "merge_gate_unavailable");
   }
-  const auto gate = evaluate_merge_gate(readback, pr_head, merged_sha, config_.merge_identity);
+  const auto gate = evaluate_merge_gate(readback, pr_head, merged_sha, config_.merge_identity,
+                                        task.value("prBaseRef", std::string{}),
+                                        task.value("prBaseSha", std::string{}));
   if (!gate.approved) return {409, {{"error", "merge_gate_denied"}, {"reasons", gate.reasons}}};
 
   // Classify the union of caller-supplied and GitHub-read-back paths, treating
@@ -2161,6 +2163,8 @@ FactoryResponse FactoryService::record_merge_receipt(const std::string& id, cons
                          {"modelEscalated", model_escalated}};
   task["mergeReceipt"] = {{"mergedSha", merged_sha},
                           {"prHead", pr_head},
+                          {"prBaseRef", readback.base_ref},
+                          {"prBaseSha", readback.base_sha},
                           {"prNumber", pr_number},
                           {"generation", generation},
                           {"issueClosed", true},

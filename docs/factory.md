@@ -202,9 +202,11 @@ and deterministic low-risk policy must allow the change; model escalation or
 high-risk paths require `humanApproved`. The receipt `prNumber` must match any
 PR already bound to the task; mismatch returns `409 pr_number_mismatch`.
 Before recording, Agamemnon reads back
-the current PR head, required checks, review threads, approvals, signatures,
-merge queue use, and auto-merge ownership; readback failure or denial fails
-closed. It also reads back the PR's actual changed files (including prior paths
+the current PR head, base ref, base SHA, required checks, review threads,
+approvals, signatures, merge queue use, and auto-merge ownership; readback
+failure or denial fails closed. When the task has bound `prBaseRef` or
+`prBaseSha`, readback base mismatches deny the receipt with
+`pr_base_ref_mismatch` or `pr_base_sha_mismatch`. It also reads back the PR's actual changed files (including prior paths
 for renames) and the head `.gitmodules` submodule paths, combines them with the
 caller-supplied `changedPaths`, and treats submodule paths as repository-protected
 prefixes during low-risk classification. It also reads back the source issue and

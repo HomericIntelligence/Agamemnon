@@ -611,6 +611,28 @@ TEST(FactoryPipelineTest, MergeGateDeniesUnverifiedChecksThreadsAndSignatures) {
   EXPECT_NE(std::find(reasons.begin(), reasons.end(), "merge_queue_required"), reasons.end());
 }
 
+TEST(FactoryPipelineTest, MergeGateDeniesStaleBaseRefAndBaseSha) {
+  MergeGateReadback readback;
+  readback.head_sha = std::string(40, 'a');
+  readback.merge_commit_sha = std::string(40, 'b');
+  readback.base_ref = "main";
+  readback.base_sha = std::string(40, 'c');
+  readback.merged = true;
+  EXPECT_TRUE(evaluate_merge_gate(readback, std::string(40, 'a'), std::string(40, 'b'), {}, "main",
+                                  std::string(40, 'c'))
+                  .approved);
+  const auto retargeted = evaluate_merge_gate(readback, std::string(40, 'a'), std::string(40, 'b'),
+                                              {}, "release", std::string(40, 'c'));
+  EXPECT_FALSE(retargeted.approved);
+  EXPECT_NE(std::find(retargeted.reasons.begin(), retargeted.reasons.end(), "pr_base_ref_mismatch"),
+            retargeted.reasons.end());
+  const auto advanced = evaluate_merge_gate(readback, std::string(40, 'a'), std::string(40, 'b'),
+                                            {}, "main", std::string(40, 'd'));
+  EXPECT_FALSE(advanced.approved);
+  EXPECT_NE(std::find(advanced.reasons.begin(), advanced.reasons.end(), "pr_base_sha_mismatch"),
+            advanced.reasons.end());
+}
+
 TEST(FactoryPipelineTest, MergeGateDeniesMissingChecksAndStaleHead) {
   MergeGateReadback readback;
   readback.head_sha = std::string(40, 'a');

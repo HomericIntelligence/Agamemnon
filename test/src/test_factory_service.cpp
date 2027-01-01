@@ -3242,6 +3242,7 @@ MergeGateReadback valid_merge_gate(const std::string& pr_head) {
   readback.state = "MERGED";
   readback.merge_commit_sha = "abcdef123456";
   readback.base_ref = "main";
+  readback.base_sha = "111111111111";
   readback.merged = true;
   readback.required_signatures = true;
   readback.signature_valid = true;
@@ -3402,6 +3403,68 @@ TEST(FactoryServiceMergeReceipt, RequiresDriveGreenLeaseBoundHeadAndRecordsRecei
   const auto conflict_response = env.service->record_merge_receipt(id, conflict);
   EXPECT_EQ(conflict_response.status, 409);
   EXPECT_EQ(conflict_response.body["error"], "merge_receipt_conflict");
+}
+
+TEST(FactoryServiceMergeReceipt, DeniesMergeWhenBoundBaseRefOrShaDiffersFromReadback) {
+  FactoryOutboxEnv env;
+  env.gh->factory_pull_request_heads["HomericIntelligence/Odysseus#42"] =
+      FactoryPullRequestHead{42, "abc123def456", "open", "main", "111111111111"};
+  const auto head = drive_to_pr_head(env);
+  const auto id = head["id"].get<std::string>();
+  const auto pr_head = head["head"].get<std::string>();
+  const auto implementation_go =
+      env.service->record_verdict(id, {{"kind", "implementation-go"},
+                                       {"artifact", pr_head},
+                                       {"reviewer", "reviewer-3"},
+                                       {"author", "implementation-worker"}});
+  ASSERT_EQ(implementation_go.status, 200) << implementation_go.body.dump();
+  const auto green = env.service->admit(id, json::object());
+  ASSERT_EQ(green.status, 200) << green.body.dump();
+  const int generation = green.body.value("generation", 0);
+  const auto claimed = env.service->claim_task(id, {{"generation", generation},
+                                                    {"role", "drive-green"},
+                                                    {"agentId", "agent-green"},
+                                                    {"workerId", "worker-green"},
+                                                    {"sessionId", "session-green"},
+                                                    {"leaseSeconds", 60}});
+  ASSERT_EQ(claimed.status, 200) << claimed.body.dump();
+  const auto lease_id = claimed.body["claim"].value("leaseId", "");
+  seed_issue_readback(*env.gh, 27, "state:implementation-go", "HomericIntelligence/Odysseus",
+                      "closed");
+  const auto receipt = json{{"generation", generation},
+                            {"leaseId", lease_id},
+                            {"workerId", "worker-green"},
+                            {"prNumber", 42},
+                            {"mergedSha", "abcdef123456"},
+                            {"prHead", pr_head},
+                            {"changedPaths", json::array({"src/app.cpp"})}};
+
+  auto base_sha_changed = valid_merge_gate(pr_head);
+  base_sha_changed.base_sha = "222222222222";
+  env.gh->merge_gate_readback = base_sha_changed;
+  const auto stale_sha = env.service->record_merge_receipt(id, receipt);
+  EXPECT_EQ(stale_sha.status, 409);
+  EXPECT_EQ(stale_sha.body["error"], "merge_gate_denied");
+  EXPECT_NE(std::find(stale_sha.body["reasons"].begin(), stale_sha.body["reasons"].end(),
+                      "pr_base_sha_mismatch"),
+            stale_sha.body["reasons"].end());
+
+  auto base_ref_changed = valid_merge_gate(pr_head);
+  base_ref_changed.base_ref = "release";
+  env.gh->merge_gate_readback = base_ref_changed;
+  const auto retargeted = env.service->record_merge_receipt(id, receipt);
+  EXPECT_EQ(retargeted.status, 409);
+  EXPECT_EQ(retargeted.body["error"], "merge_gate_denied");
+  EXPECT_NE(std::find(retargeted.body["reasons"].begin(), retargeted.body["reasons"].end(),
+                      "pr_base_ref_mismatch"),
+            retargeted.body["reasons"].end());
+
+  env.gh->merge_gate_readback = valid_merge_gate(pr_head);
+  const auto recorded = env.service->record_merge_receipt(id, receipt);
+  ASSERT_EQ(recorded.status, 200) << recorded.body.dump();
+  EXPECT_TRUE(recorded.body["completed"].get<bool>());
+  EXPECT_EQ(recorded.body["mergeReceipt"]["prBaseRef"], "main");
+  EXPECT_EQ(recorded.body["mergeReceipt"]["prBaseSha"], "111111111111");
 }
 
 TEST(FactoryServiceOperatorControls, PauseReleasesClaimBlocksMutationsAndResumeReadmits) {

@@ -324,12 +324,18 @@ MergePolicyDecision classify_merge_risk(const std::vector<std::string>& paths, b
 MergeGateDecision evaluate_merge_gate(const MergeGateReadback& readback,
                                       const std::string& expected_head,
                                       const std::string& expected_merged_sha,
-                                      const std::string& expected_auto_merge_actor) {
+                                      const std::string& expected_auto_merge_actor,
+                                      const std::string& expected_base_ref,
+                                      const std::string& expected_base_sha) {
   std::set<std::string> reasons;
   if (!readback.merged) reasons.insert("pull_request_not_merged");
   if (readback.head_sha != expected_head) reasons.insert("stale_pr_head");
   if (!expected_merged_sha.empty() && readback.merge_commit_sha != expected_merged_sha)
     reasons.insert("merge_sha_mismatch");
+  if (!expected_base_ref.empty() && readback.base_ref != expected_base_ref)
+    reasons.insert("pr_base_ref_mismatch");
+  if (!expected_base_sha.empty() && readback.base_sha != expected_base_sha)
+    reasons.insert("pr_base_sha_mismatch");
   if (!readback.checks_complete) reasons.insert("checks_incomplete");
   auto check_passes = [](const MergeGateCheck& check) {
     return check.status == "COMPLETED" &&
