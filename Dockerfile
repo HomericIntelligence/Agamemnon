@@ -3,7 +3,7 @@
 # uv provides the CMake / Ninja / Conan build toolchain as locked wheels
 # (Odysseus ADR-018). Pinned by digest for reproducibility. This is a podman-safe
 # named stage — the `COPY --from=uv` below lifts only the static `uv` binary.
-FROM ghcr.io/astral-sh/uv:0.12.21@sha256:a7aed3216253ee804de3e2d8afa5073baa1a177335345d43845cd4165e43b711 AS uv
+FROM ghcr.io/astral-sh/uv:0.14.0@sha256:63f073253f2826c7776cfd6072c08003422c4ada0ed87c7edc734ad2358f2c7f AS uv
 
 FROM ubuntu:26.04@sha256:513c074113a871b51a8d16ab445c88779d6452d937a164fb5cc479f32668a41d AS builder
 
