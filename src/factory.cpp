@@ -139,6 +139,16 @@ bool valid_control_reason(const std::string& value) {
   return value.size() <= 320 && value.find_first_of("\r\n") == std::string::npos;
 }
 
+bool read_optional_string(const json& request, const char* key, std::string* out) {
+  if (!request.contains(key)) {
+    out->clear();
+    return true;
+  }
+  if (!request[key].is_string()) return false;
+  *out = request[key].get<std::string>();
+  return true;
+}
+
 constexpr std::size_t kMaxClarificationAnswerLength = 8000;
 constexpr std::size_t kMaxClarificationQuestionLength = 8000;
 constexpr std::size_t kMaxClarificationOptions = 20;
@@ -400,8 +410,10 @@ const char* claim_lease_error(const json& task, const json& request, int64_t now
   const auto lease_id = claim.value("leaseId", std::string{});
   if (lease_id.empty()) return nullptr;
   if (claim.value("leaseExpiresAtEpoch", int64_t{0}) <= now_epoch) return "claim_expired";
+  if (request.contains("leaseId") && !request["leaseId"].is_string()) return "claim_lease_mismatch";
   if (request.value("leaseId", std::string{}) != lease_id) return "claim_lease_mismatch";
-  if (request.contains("workerId") && request["workerId"].is_string()) {
+  if (request.contains("workerId")) {
+    if (!request["workerId"].is_string()) return "claim_owner_mismatch";
     const auto worker_id = claim.value("workerId", std::string{});
     if (!worker_id.empty() && request["workerId"].get<std::string>() != worker_id)
       return "claim_owner_mismatch";
@@ -738,8 +750,9 @@ FactoryResponse FactoryService::dispatch_outbox_(const std::string& id, json& ta
 
 FactoryResponse FactoryService::create_task(const json& request) {
   if (!request.is_object()) return failure(400, "invalid_request");
-  const auto repository = request.value("repository", std::string{});
-  if (!valid_repository(repository)) return failure(400, "invalid_repository");
+  std::string repository;
+  if (!read_optional_string(request, "repository", &repository) || !valid_repository(repository))
+    return failure(400, "invalid_repository");
   if (!request.contains("issue") || !request["issue"].is_number_integer() ||
       request["issue"].get<int>() <= 0)
     return failure(400, "invalid_issue");
@@ -767,7 +780,9 @@ FactoryResponse FactoryService::create_task(const json& request) {
   }
   if (parsed->state != FactoryState::NeedsResearch && parsed->state != FactoryState::NeedsPlan)
     return failure(409, "ineligible_state");
-  const auto artifact = request.value("artifact", std::string{});
+  std::string artifact;
+  if (!read_optional_string(request, "artifact", &artifact))
+    return failure(400, "invalid_artifact");
 
   std::lock_guard<std::mutex> lk(mutex_);
   try {
@@ -846,9 +861,14 @@ FactoryResponse FactoryService::list_tasks(std::size_t limit, std::size_t offset
 
 FactoryResponse FactoryService::record_artifact(const std::string& id, const json& request) {
   if (!request.is_object()) return failure(400, "invalid_request");
-  const auto kind = parse_artifact_kind(request.value("artifactKind", std::string{}));
+  std::string artifact_kind_value;
+  if (!read_optional_string(request, "artifactKind", &artifact_kind_value))
+    return failure(400, "invalid_artifact_kind");
+  const auto kind = parse_artifact_kind(artifact_kind_value);
   if (!kind) return failure(400, "invalid_artifact_kind");
-  const auto artifact = request.value("artifact", std::string{});
+  std::string artifact;
+  if (!read_optional_string(request, "artifact", &artifact))
+    return failure(400, "invalid_artifact");
   if (!valid_identifier(artifact)) return failure(400, "missing_artifact");
   if (!request.contains("generation") || !request["generation"].is_number_integer())
     return failure(400, "missing_generation");
@@ -934,7 +954,10 @@ FactoryResponse FactoryService::record_verdict(const std::string& id, const json
   if ((request.contains("reviewer") && !request["reviewer"].is_string()) ||
       (request.contains("author") && !request["author"].is_string()))
     return failure(400, "invalid_verdict_identity");
-  const auto kind = parse_verdict_kind(request.value("kind", std::string{}));
+  std::string kind_value;
+  if (!read_optional_string(request, "kind", &kind_value))
+    return failure(400, "invalid_verdict_kind");
+  const auto kind = parse_verdict_kind(kind_value);
   if (!kind) return failure(400, "invalid_verdict_kind");
   ArtifactKind artifact_kind = expected_artifact_kind(*kind);
   if (request.contains("artifactKind")) {
@@ -946,7 +969,8 @@ FactoryResponse FactoryService::record_verdict(const std::string& id, const json
   Verdict verdict;
   verdict.kind = *kind;
   verdict.artifact_kind = artifact_kind;
-  verdict.artifact = request.value("artifact", std::string{});
+  if (!read_optional_string(request, "artifact", &verdict.artifact))
+    return failure(400, "invalid_artifact");
   verdict.reviewer = request.value("reviewer", std::string{});
   verdict.author = request.value("author", std::string{});
   if ((!verdict.reviewer.empty() && !valid_identifier(verdict.reviewer)) ||
@@ -1163,9 +1187,11 @@ FactoryResponse FactoryService::admit(const std::string& id, const json& /*reque
 FactoryResponse FactoryService::submit_work_request(const std::string& id, const json& request) {
   // Work requests are idempotent by client-supplied id; replay returns the stored projection.
   if (!request.is_object()) return failure(400, "invalid_request");
-  const auto request_id = request.value("id", std::string{});
-  if (!valid_identifier(request_id)) return failure(400, "missing_request_identity");
-  const auto type_value = request.value("type", std::string{});
+  std::string request_id, type_value;
+  if (!read_optional_string(request, "id", &request_id) || !valid_identifier(request_id))
+    return failure(400, "missing_request_identity");
+  if (!read_optional_string(request, "type", &type_value))
+    return failure(400, "invalid_request_type");
   const auto type = parse_request_type(type_value);
   if (!type) return failure(400, "invalid_request_type");
   std::string escalation_reason;
@@ -1176,6 +1202,33 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
     if (escalation_reason.empty()) return failure(400, "missing_escalation_reason");
     if (!valid_control_reason(escalation_reason)) return failure(400, "invalid_escalation_reason");
   }
+  std::string repository, parent_task, attempt_generation, requester, requester_role,
+      requester_session, requester_worker, lease_id, requested_stage, requested_role, scope_value,
+      artifact, findings_ref, clarification_id, causation_id, correlation_id;
+  int issue = 0;
+  bool fields_ok = read_optional_string(request, "repository", &repository) &&
+                   read_optional_string(request, "parentTask", &parent_task) &&
+                   read_optional_string(request, "attemptGeneration", &attempt_generation) &&
+                   read_optional_string(request, "requester", &requester) &&
+                   read_optional_string(request, "requesterRole", &requester_role) &&
+                   read_optional_string(request, "requesterSession", &requester_session) &&
+                   read_optional_string(request, "requesterWorker", &requester_worker) &&
+                   read_optional_string(request, "leaseId", &lease_id) &&
+                   read_optional_string(request, "requestedStage", &requested_stage) &&
+                   read_optional_string(request, "requestedRole", &requested_role) &&
+                   read_optional_string(request, "scope", &scope_value) &&
+                   read_optional_string(request, "artifact", &artifact) &&
+                   read_optional_string(request, "findingsRef", &findings_ref) &&
+                   read_optional_string(request, "clarificationId", &clarification_id) &&
+                   read_optional_string(request, "causationId", &causation_id) &&
+                   read_optional_string(request, "correlationId", &correlation_id);
+  if (fields_ok && request.contains("issue")) {
+    if (!request["issue"].is_number_integer())
+      fields_ok = false;
+    else
+      issue = request["issue"].get<int>();
+  }
+  if (!fields_ok) return failure(400, "invalid_request");
 
   std::lock_guard<std::mutex> lk(mutex_);
   auto task = store_.get_factory_task(id);
@@ -1188,7 +1241,6 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
 
   // Clarification requests only confirm a pending question for the current scope revision.
   if (*type == WorkRequestType::Clarification) {
-    const auto clarification_id = request.value("clarificationId", std::string{});
     if (clarification_id.empty()) return failure(400, "missing_clarification");
     if (!task["pendingQuestion"].is_object() ||
         task["pendingQuestion"].value("questionId", "") != clarification_id)
@@ -1212,7 +1264,6 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
   // Parse the finding scope before validation; rework requires a valid owner scope.
   std::optional<std::string> scope;
   if (*type == WorkRequestType::Rework) {
-    const auto scope_value = request.value("scope", std::string{});
     scope =
         parse_finding_scope(scope_value) ? std::optional<std::string>(scope_value) : std::nullopt;
   }
@@ -1225,25 +1276,25 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
 
   WorkRequest work_request;
   work_request.id = request_id;
-  work_request.repository = request.value("repository", std::string{});
-  work_request.issue = request.value("issue", 0);
-  work_request.parent_task = request.value("parentTask", std::string{});
-  work_request.attempt_generation = request.value("attemptGeneration", std::string{});
-  work_request.requester_agent = request.value("requester", std::string{});
-  work_request.requester_role = request.value("requesterRole", std::string{});
-  work_request.requester_session = request.value("requesterSession", std::string{});
-  work_request.requester_worker = request.value("requesterWorker", std::string{});
-  work_request.lease_id = request.value("leaseId", std::string{});
+  work_request.repository = repository;
+  work_request.issue = issue;
+  work_request.parent_task = parent_task;
+  work_request.attempt_generation = attempt_generation;
+  work_request.requester_agent = requester;
+  work_request.requester_role = requester_role;
+  work_request.requester_session = requester_session;
+  work_request.requester_worker = requester_worker;
+  work_request.lease_id = lease_id;
   work_request.type = *type;
-  work_request.requested_stage = request.value("requestedStage", std::string{});
-  work_request.requested_role = request.value("requestedRole", std::string{});
-  work_request.scope = request.value("scope", std::string{});
+  work_request.requested_stage = requested_stage;
+  work_request.requested_role = requested_role;
+  work_request.scope = scope_value;
   work_request.requested_budget = requested_budget;
-  work_request.artifact = request.value("artifact", std::string{});
-  work_request.findings_ref = request.value("findingsRef", std::string{});
-  work_request.clarification_id = request.value("clarificationId", std::string{});
-  work_request.causation_id = request.value("causationId", std::string{});
-  work_request.correlation_id = request.value("correlationId", std::string{});
+  work_request.artifact = artifact;
+  work_request.findings_ref = findings_ref;
+  work_request.clarification_id = clarification_id;
+  work_request.causation_id = causation_id;
+  work_request.correlation_id = correlation_id;
 
   if (is_child_request &&
       (work_request.repository != task.value("repository", std::string{}) ||
@@ -1483,9 +1534,12 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
 
 FactoryResponse FactoryService::ask_clarification(const std::string& id, const json& request) {
   if (!request.is_object()) return failure(400, "invalid_request");
-  const auto scope_revision = request.value("scopeRevision", std::string{});
-  if (!valid_identifier(scope_revision)) return failure(400, "missing_scope_revision");
-  const auto question_text = request.value("question", std::string{});
+  std::string scope_revision, question_text, requested_id;
+  if (!read_optional_string(request, "scopeRevision", &scope_revision) ||
+      !valid_identifier(scope_revision))
+    return failure(400, "missing_scope_revision");
+  if (!read_optional_string(request, "question", &question_text))
+    return failure(400, "invalid_question");
   if (question_text.empty()) return failure(400, "missing_question");
   if (!valid_clarification_question(question_text)) return failure(400, "invalid_question");
   if (request.contains("options")) {
@@ -1495,7 +1549,8 @@ FactoryResponse FactoryService::ask_clarification(const std::string& id, const j
       if (!valid_clarification_option(option)) return failure(400, "invalid_options");
     }
   }
-  const auto requested_id = request.value("questionId", std::string{});
+  if (!read_optional_string(request, "questionId", &requested_id))
+    return failure(400, "invalid_question_id");
   if (!requested_id.empty() && !valid_identifier(requested_id))
     return failure(400, "invalid_question_id");
 
@@ -1543,8 +1598,10 @@ FactoryResponse FactoryService::answer_clarification(const std::string& id,
                                                      const std::string& question_id,
                                                      const json& request) {
   if (!request.is_object()) return failure(400, "invalid_request");
-  const auto scope_revision = request.value("scopeRevision", std::string{});
-  if (!valid_identifier(scope_revision)) return failure(400, "missing_scope_revision");
+  std::string scope_revision;
+  if (!read_optional_string(request, "scopeRevision", &scope_revision) ||
+      !valid_identifier(scope_revision))
+    return failure(400, "missing_scope_revision");
   if (!request.contains("responder") || !request["responder"].is_string())
     return failure(400, "missing_responder");
   const auto responder = request["responder"].get<std::string>();
@@ -1670,11 +1727,13 @@ FactoryResponse FactoryService::claim_task(const std::string& id, const json& re
   if (!request.contains("generation") || !request["generation"].is_number_integer())
     return failure(400, "missing_generation");
   const int generation = request["generation"].get<int>();
-  const auto role = request.value("role", std::string{});
+  std::string role, agent_id, worker_id, session_id;
+  if (!read_optional_string(request, "role", &role)) return failure(400, "missing_role");
   if (role.empty()) return failure(400, "missing_role");
-  const auto agent_id = request.value("agentId", std::string{});
-  const auto worker_id = request.value("workerId", std::string{});
-  const auto session_id = request.value("sessionId", std::string{});
+  if (!read_optional_string(request, "agentId", &agent_id) ||
+      !read_optional_string(request, "workerId", &worker_id) ||
+      !read_optional_string(request, "sessionId", &session_id))
+    return failure(400, "missing_claim_identity");
   if (!valid_identifier(agent_id) || !valid_identifier(worker_id) || !valid_identifier(session_id))
     return failure(400, "missing_claim_identity");
   int lease_seconds = 300;
@@ -1735,8 +1794,9 @@ FactoryResponse FactoryService::heartbeat_task(const std::string& id, const json
   if (!request.contains("generation") || !request["generation"].is_number_integer())
     return failure(400, "missing_generation");
   const int generation = request["generation"].get<int>();
-  const auto lease_id = request.value("leaseId", std::string{});
-  if (lease_id.empty()) return failure(400, "missing_lease_id");
+  std::string lease_id;
+  if (!read_optional_string(request, "leaseId", &lease_id) || lease_id.empty())
+    return failure(400, "missing_lease_id");
 
   std::lock_guard<std::mutex> lk(mutex_);
   auto task = store_.get_factory_task(id);
@@ -1771,8 +1831,9 @@ FactoryResponse FactoryService::release_task(const std::string& id, const json& 
   if (!request.contains("generation") || !request["generation"].is_number_integer())
     return failure(400, "missing_generation");
   const int generation = request["generation"].get<int>();
-  const auto lease_id = request.value("leaseId", std::string{});
-  if (lease_id.empty()) return failure(400, "missing_lease_id");
+  std::string lease_id;
+  if (!read_optional_string(request, "leaseId", &lease_id) || lease_id.empty())
+    return failure(400, "missing_lease_id");
 
   std::lock_guard<std::mutex> lk(mutex_);
   auto task = store_.get_factory_task(id);
@@ -1962,10 +2023,11 @@ FactoryResponse FactoryService::cancel_task(const std::string& id, const json& r
 
 FactoryResponse FactoryService::record_merge_receipt(const std::string& id, const json& request) {
   if (!request.is_object()) return failure(400, "invalid_request");
-  const auto merged_sha = request.value("mergedSha", std::string{});
-  const auto pr_head = request.value("prHead", std::string{});
-  if (!valid_commit_sha(merged_sha)) return failure(400, "invalid_merged_sha");
-  if (!valid_commit_sha(pr_head)) return failure(400, "invalid_pr_head");
+  std::string merged_sha, pr_head;
+  if (!read_optional_string(request, "mergedSha", &merged_sha) || !valid_commit_sha(merged_sha))
+    return failure(400, "invalid_merged_sha");
+  if (!read_optional_string(request, "prHead", &pr_head) || !valid_commit_sha(pr_head))
+    return failure(400, "invalid_pr_head");
   if (!request.contains("generation") || !request["generation"].is_number_integer())
     return failure(400, "missing_generation");
   const int generation = request["generation"].get<int>();

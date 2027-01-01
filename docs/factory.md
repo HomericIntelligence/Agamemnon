@@ -22,7 +22,10 @@ The factory is enabled when Agamemnon has a GitHub client (`GITHUB_TOKEN` and
 | `AGAMEMNON_FACTORY_RECONCILE_SEC` | `15` | Background intake/label/clarification/pull-request/admission/outbox reconciliation interval in seconds; `0` disables it |
 
 Factory routes use the existing API authentication (`Authorization: Bearer` or
-`X-API-Key`).
+`X-API-Key`). Malformed or wrong-typed JSON fields are rejected with `400`
+instead of reaching persistence or throwing; WorkRequest field type errors
+return `400 invalid_request` and other endpoints return their field-specific
+validation error (for example `400 invalid_artifact_kind`).
 
 ## Labels and routing
 
