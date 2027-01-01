@@ -120,11 +120,19 @@ json drive_to_pr_head(Env& env, const json& request = task_request()) {
   admitted = env.service->admit(id, json::object());
   EXPECT_EQ(admitted.status, 200) << admitted.body.dump();
   EXPECT_EQ(admitted.body["generation"], 4);
-  artifact = env.service->record_artifact(
-      id, {{"artifactKind", "pr-head"}, {"artifact", "abc123def456"}, {"generation", 4}});
+  artifact = env.service->record_artifact(id, {{"artifactKind", "pr-head"},
+                                               {"artifact", "abc123def456"},
+                                               {"generation", 4},
+                                               {"prNumber", 42}});
   EXPECT_EQ(artifact.status, 200) << artifact.body.dump();
 
   return {{"id", id}, {"generation", 4}, {"head", "abc123def456"}};
+}
+
+json pull_request_payload(const std::string& action, int number, const std::string& head) {
+  return {{"action", action},
+          {"repository", {{"full_name", "HomericIntelligence/Odysseus"}}},
+          {"pull_request", {{"number", number}, {"head", {{"sha", head}}}}}};
 }
 
 json issue_payload(const std::vector<std::string>& labels,
@@ -2428,6 +2436,18 @@ TEST(FactoryWebhookRoute, AppliesSignedFactoryIntakeAndRejectsInvalidSignature) 
   EXPECT_EQ(json::parse(duplicate->body)["factory"]["ignored"], "already_current");
   EXPECT_EQ(gh->created_issues.size(), 1u);
 
+  const std::string pr_payload = pull_request_payload("synchronize", 42, "def456abc789").dump();
+  const auto pr_response =
+      client.Post("/v1/github/webhook",
+                  {{"X-GitHub-Event", "pull_request"},
+                   {"X-Hub-Signature-256", signed_body_hmac("webhook-secret", pr_payload)}},
+                  pr_payload, "application/json");
+  ASSERT_TRUE(pr_response);
+  ASSERT_EQ(pr_response->status, 200) << pr_response->body;
+  const auto pr_body = json::parse(pr_response->body);
+  EXPECT_EQ(pr_body["factoryStatus"], 200);
+  EXPECT_EQ(pr_body["factory"]["matched"], 0);
+
   server.stop();
   thread.join();
   if (saved_secret)
@@ -2923,6 +2943,144 @@ TEST(FactoryServiceOperatorControls, RetryReopensExhaustedStageAndCancelTerminat
   EXPECT_EQ(env.service->pause_task(cancel_id, json::object()).status, 409);
   EXPECT_EQ(env.service->resume_task(cancel_id, json::object()).status, 409);
   EXPECT_EQ(env.service->retry_task(cancel_id, json::object()).status, 409);
+}
+
+TEST(FactoryServicePullRequestHead, BindsPrNumberAndInvalidatesApprovalOnExternalHeadChange) {
+  FactoryOutboxEnv env;
+  const auto head = drive_to_pr_head(env);
+  const auto id = head["id"].get<std::string>();
+  const auto original = head["head"].get<std::string>();
+  const auto stored = env.service->get_task(id);
+  ASSERT_EQ(stored.status, 200);
+  EXPECT_EQ(stored.body["prNumber"], 42);
+
+  const auto missing = env.service->record_artifact(
+      id, {{"artifactKind", "pr-head"}, {"artifact", original}, {"generation", 4}});
+  EXPECT_EQ(missing.status, 400);
+  EXPECT_EQ(missing.body["error"], "invalid_pr_number");
+
+  const auto mismatched = env.service->record_artifact(
+      id,
+      {{"artifactKind", "pr-head"}, {"artifact", original}, {"generation", 4}, {"prNumber", 99}});
+  EXPECT_EQ(mismatched.status, 409);
+  EXPECT_EQ(mismatched.body["error"], "pr_number_mismatch");
+
+  const auto implementation_go =
+      env.service->record_verdict(id, {{"kind", "implementation-go"},
+                                       {"artifact", original},
+                                       {"reviewer", "reviewer-3"},
+                                       {"author", "implementation-worker"}});
+  ASSERT_EQ(implementation_go.status, 200) << implementation_go.body.dump();
+  ASSERT_EQ(implementation_go.body["state"], "state:implementation-go");
+  ASSERT_TRUE(implementation_go.body["approvals"]["implementation"].get<bool>());
+
+  const auto invalidated = env.service->handle_github_pull_request_event(
+      pull_request_payload("synchronize", 42, "def456abc789"));
+  ASSERT_EQ(invalidated.status, 200) << invalidated.body.dump();
+  EXPECT_EQ(invalidated.body["matched"], 1);
+  EXPECT_EQ(invalidated.body["invalidated"], 1);
+  EXPECT_EQ(invalidated.body["ignored"], 0);
+
+  auto task = env.service->get_task(id).body;
+  EXPECT_EQ(task["state"], "state:plan-go");
+  EXPECT_FALSE(task["approvals"]["implementation"].get<bool>());
+  EXPECT_EQ(task["artifact"], "def456abc789");
+  EXPECT_EQ(task["artifacts"]["headSha"], "def456abc789");
+  EXPECT_EQ(task["prNumber"], 42);
+  EXPECT_TRUE(task["claim"].is_null());
+  EXPECT_TRUE(task["pendingAdmission"].get<bool>());
+  EXPECT_EQ(task["transitions"].back()["reason"], "pr_head_changed");
+  EXPECT_EQ(task["labelProjection"]["state"], "state:plan-go");
+
+  const auto replay = env.service->handle_github_pull_request_event(
+      pull_request_payload("synchronize", 42, "def456abc789"));
+  ASSERT_EQ(replay.status, 200) << replay.body.dump();
+  EXPECT_EQ(replay.body["invalidated"], 0);
+  EXPECT_EQ(replay.body["ignored"], 1);
+
+  const auto admitted = env.service->reconcile_admissions();
+  ASSERT_EQ(admitted.status, 200) << admitted.body.dump();
+  EXPECT_EQ(admitted.body["admitted"], 1);
+  task = env.service->get_task(id).body;
+  EXPECT_EQ(task["claim"]["role"], "implementation");
+  EXPECT_GT(task["generation"].get<int>(), 4);
+
+  const auto stale = env.service->record_verdict(id, {{"kind", "implementation-go"},
+                                                      {"artifact", original},
+                                                      {"reviewer", "reviewer-3"},
+                                                      {"author", "implementation-worker"}});
+  EXPECT_EQ(stale.status, 409);
+  EXPECT_EQ(stale.body["error"], "stale_artifact");
+}
+
+TEST(FactoryServicePullRequestHead, ReconcilesExternalHeadChangesAndFailsClosed) {
+  FactoryOutboxEnv env;
+  const auto head = drive_to_pr_head(env);
+  const auto id = head["id"].get<std::string>();
+  const auto implementation_go =
+      env.service->record_verdict(id, {{"kind", "implementation-go"},
+                                       {"artifact", head["head"].get<std::string>()},
+                                       {"reviewer", "reviewer-3"},
+                                       {"author", "implementation-worker"}});
+  ASSERT_EQ(implementation_go.status, 200) << implementation_go.body.dump();
+
+  env.gh->factory_pull_request_heads["HomericIntelligence/Odysseus#42"] =
+      FactoryPullRequestHead{42, "fedcba987654", "open"};
+  const auto reconciled = env.service->reconcile_pull_requests();
+  ASSERT_EQ(reconciled.status, 200) << reconciled.body.dump();
+  EXPECT_EQ(reconciled.body["checked"], 1);
+  EXPECT_EQ(reconciled.body["invalidated"], 1);
+  EXPECT_EQ(reconciled.body["current"], 0);
+  auto task = env.service->get_task(id).body;
+  EXPECT_EQ(task["artifact"], "fedcba987654");
+  EXPECT_FALSE(task["approvals"]["implementation"].get<bool>());
+  EXPECT_EQ(task["state"], "state:plan-go");
+
+  const auto current = env.service->reconcile_pull_requests();
+  ASSERT_EQ(current.status, 200) << current.body.dump();
+  EXPECT_EQ(current.body["checked"], 1);
+  EXPECT_EQ(current.body["invalidated"], 0);
+  EXPECT_EQ(current.body["current"], 1);
+
+  env.gh->fail_factory_pull_request_read = true;
+  const auto failed = env.service->reconcile_pull_requests();
+  EXPECT_EQ(failed.status, 503);
+  EXPECT_EQ(failed.body["error"], "factory_pull_request_unavailable");
+}
+
+TEST(FactoryServicePullRequestHead, InvalidatesPausedTaskAndDefersAdmissionUntilResume) {
+  FactoryOutboxEnv env;
+  const auto head = drive_to_pr_head(env);
+  const auto id = head["id"].get<std::string>();
+  const auto implementation_go =
+      env.service->record_verdict(id, {{"kind", "implementation-go"},
+                                       {"artifact", head["head"].get<std::string>()},
+                                       {"reviewer", "reviewer-3"},
+                                       {"author", "implementation-worker"}});
+  ASSERT_EQ(implementation_go.status, 200) << implementation_go.body.dump();
+  const auto paused = env.service->pause_task(id, {{"reason", "operator maintenance"}});
+  ASSERT_EQ(paused.status, 200) << paused.body.dump();
+
+  const auto invalidated = env.service->handle_github_pull_request_event(
+      pull_request_payload("synchronize", 42, "def456abc789"));
+  ASSERT_EQ(invalidated.status, 200) << invalidated.body.dump();
+  EXPECT_EQ(invalidated.body["invalidated"], 1);
+  auto task = env.service->get_task(id).body;
+  EXPECT_EQ(task["state"], "state:plan-go");
+  EXPECT_TRUE(task.value("operatorPaused", false));
+  EXPECT_FALSE(task.value("pendingAdmission", false));
+  EXPECT_FALSE(task["approvals"]["implementation"].get<bool>());
+  EXPECT_EQ(task["labelProjection"]["state"], "state:plan-go");
+
+  const auto resumed = env.service->resume_task(id, json::object());
+  ASSERT_EQ(resumed.status, 200) << resumed.body.dump();
+  EXPECT_TRUE(resumed.body.value("pendingAdmission", false));
+  EXPECT_EQ(resumed.body["state"], "state:plan-go");
+  const auto admitted = env.service->reconcile_admissions();
+  ASSERT_EQ(admitted.status, 200) << admitted.body.dump();
+  EXPECT_EQ(admitted.body["admitted"], 1);
+  task = env.service->get_task(id).body;
+  EXPECT_EQ(task["claim"]["role"], "implementation");
 }
 
 }  // namespace agamemnon::test

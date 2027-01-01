@@ -116,6 +116,15 @@ class IGitHubClient {
     (void)repository;
     throw std::runtime_error("factory issue enumeration is unsupported");
   }
+  /// Reads the current head SHA of one pull request so reconciliation can
+  /// invalidate approvals when a push or rebase changes the head outside the
+  /// worker artifact path.
+  virtual FactoryPullRequestHead factory_pull_request_head(const std::string& repository,
+                                                           int pull_request) {
+    (void)repository;
+    (void)pull_request;
+    throw std::runtime_error("factory pull request readback is unsupported");
+  }
   /// Ensures exactly one issue comment containing marker exists and returns
   /// its id. Implementations search existing comments before creating.
   virtual std::string ensure_factory_issue_comment(const std::string& repository, int issue,
@@ -276,6 +285,18 @@ class MockGitHubClient : public IGitHubClient {
     return found->second;
   }
 
+  FactoryPullRequestHead factory_pull_request_head(const std::string& repository,
+                                                   int pull_request) override {
+    calls.push_back({"factory_pull_request_head", repository, std::to_string(pull_request), {}});
+    if (fail_factory_pull_request_read)
+      throw std::runtime_error("simulated GitHub pull request readback failure");
+    const auto key = repository + "#" + std::to_string(pull_request);
+    const auto found = factory_pull_request_heads.find(key);
+    if (found == factory_pull_request_heads.end())
+      throw std::runtime_error("simulated missing GitHub pull request readback");
+    return found->second;
+  }
+
   std::string ensure_factory_issue_comment(const std::string& repository, int issue,
                                            const std::string& marker,
                                            const std::string& body) override {
@@ -302,6 +323,8 @@ class MockGitHubClient : public IGitHubClient {
   bool fail_factory_issue_readback = false;
   std::unordered_map<std::string, std::vector<FactoryIntakeIssue>> factory_intake_issues;
   bool fail_factory_issue_list = false;
+  std::unordered_map<std::string, FactoryPullRequestHead> factory_pull_request_heads;
+  bool fail_factory_pull_request_read = false;
   std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>> issue_comments;
   bool fail_factory_issue_comment = false;
 
@@ -356,6 +379,8 @@ class CurlGitHubClient : public IGitHubClient {
                                                 const std::string& head_sha) override;
   FactoryIssueReadback factory_issue_readback(const std::string& repository, int issue) override;
   std::vector<FactoryIntakeIssue> list_factory_issues(const std::string& repository) override;
+  FactoryPullRequestHead factory_pull_request_head(const std::string& repository,
+                                                   int pull_request) override;
   std::string ensure_factory_issue_comment(const std::string& repository, int issue,
                                            const std::string& marker,
                                            const std::string& body) override;

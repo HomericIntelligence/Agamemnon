@@ -40,4 +40,17 @@ struct FactoryIssueEvent {
 /// factory eligibility.
 std::optional<FactoryIssueEvent> normalize_factory_issue_event(const nlohmann::json& payload);
 
+/// Normalized pull_request event consumed to detect a changed PR head.
+struct FactoryPullRequestEvent {
+  std::string action;
+  std::string repository;
+  int pull_request = 0;
+  std::string head_sha;
+};
+
+/// Extract the factory-relevant view of a pull_request webhook payload.
+/// Returns nullopt when the payload lacks identity or head fields.
+std::optional<FactoryPullRequestEvent> normalize_factory_pull_request_event(
+    const nlohmann::json& payload);
+
 }  // namespace agamemnon

@@ -556,6 +556,34 @@ std::vector<FactoryIntakeIssue> CurlGitHubClient::list_factory_issues(
   return results;
 }
 
+FactoryPullRequestHead CurlGitHubClient::factory_pull_request_head(const std::string& repository,
+                                                                   int pull_request) {
+  validate_github_repository_slug(repository);
+  if (pull_request <= 0)
+    throw std::invalid_argument("invalid GitHub pull request readback request");
+  const std::string url =
+      "https://api.github.com/repos/" + repository + "/pulls/" + std::to_string(pull_request);
+  const Response response = do_get(url);
+  if (response.status != 200)
+    throw std::runtime_error("GitHub factory_pull_request_head HTTP " +
+                             std::to_string(response.status));
+  json parsed;
+  try {
+    parsed = json::parse(response.body);
+  } catch (...) {
+    throw std::runtime_error("GitHub factory_pull_request_head: malformed JSON response");
+  }
+  if (!parsed.is_object() || !parsed.contains("head") || !parsed["head"].is_object() ||
+      !parsed["head"].contains("sha") || !parsed["head"]["sha"].is_string())
+    throw std::runtime_error("GitHub factory_pull_request_head: incomplete response");
+  FactoryPullRequestHead readback;
+  readback.number = pull_request;
+  readback.head_sha = parsed["head"]["sha"].get<std::string>();
+  if (parsed.contains("state") && parsed["state"].is_string())
+    readback.state = parsed["state"].get<std::string>();
+  return readback;
+}
+
 std::string CurlGitHubClient::ensure_factory_issue_comment(const std::string& repository, int issue,
                                                            const std::string& marker,
                                                            const std::string& body) {

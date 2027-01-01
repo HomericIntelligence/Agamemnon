@@ -296,6 +296,14 @@ struct FactoryIntakeIssue {
   std::vector<std::string> assignees;
 };
 
+// Current head read back from an open pull request to detect external pushes,
+// rebases, or base changes that invalidate a recorded implementation approval.
+struct FactoryPullRequestHead {
+  int number = 0;
+  std::string head_sha;
+  std::string state;
+};
+
 struct FactoryIssueEligibilityDecision {
   bool eligible = false;
   std::vector<std::string> reasons;
