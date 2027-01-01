@@ -408,8 +408,9 @@ std::vector<std::string> CurlGitHubClient::apply_issue_labels(const std::string&
                                                               int issue,
                                                               const std::string& state_label,
                                                               bool clarification) {
-  if (repository.empty() || issue <= 0 || !state_label.starts_with("state:"))
+  if (issue <= 0 || !state_label.starts_with("state:"))
     throw std::invalid_argument("invalid label projection request");
+  validate_github_repository_slug(repository);
   const std::string base =
       "https://api.github.com/repos/" + repository + "/issues/" + std::to_string(issue) + "/labels";
   auto read_labels = [&]() {
