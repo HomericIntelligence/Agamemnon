@@ -462,6 +462,39 @@ TEST(FactoryIssueList, FailsClosedOnTransportMalformedResponseAndRepository) {
   EXPECT_THROW(malformed.list_factory_issues("example/control"), std::runtime_error);
 }
 
+TEST(FactoryIssueLabels, ReplacesOrthogonalLabelsAndRejectsInvalidInput) {
+  class LabelClient : public CurlGitHubClient {
+   public:
+    LabelClient() : CurlGitHubClient("example/control", "test-token") {}
+    mutable std::vector<std::string> labels = {"bug", "state:old", "attention:clarification"};
+    mutable nlohmann::json put_payload;
+
+   protected:
+    Response do_get(const std::string&) const override {
+      nlohmann::json array = nlohmann::json::array();
+      for (const auto& label : labels) array.push_back({{"name", label}});
+      return {200, array.dump(), ""};
+    }
+    Response do_put(const std::string&, const std::string& payload) const override {
+      put_payload = nlohmann::json::parse(payload);
+      labels.clear();
+      for (const auto& label : put_payload["labels"]) labels.push_back(label.get<std::string>());
+      return {200, "[]", ""};
+    }
+  } client;
+  const auto readback = client.apply_issue_labels("example/control", 42, "state:needs-plan", true);
+  EXPECT_EQ(client.put_payload["labels"],
+            nlohmann::json::array({"bug", "state:needs-plan", "attention:clarification"}));
+  EXPECT_EQ(readback,
+            (std::vector<std::string>{"bug", "state:needs-plan", "attention:clarification"}));
+  EXPECT_THROW(client.apply_issue_labels("bad repo", 42, "state:needs-plan", false),
+               std::invalid_argument);
+  EXPECT_THROW(client.apply_issue_labels("example/control", 0, "state:needs-plan", false),
+               std::invalid_argument);
+  EXPECT_THROW(client.apply_issue_labels("example/control", 42, "bug", false),
+               std::invalid_argument);
+}
+
 TEST(FactoryIssueComment, ReusesExistingMarkerCommentWithoutPosting) {
   class ExistingClient : public CurlGitHubClient {
    public:
