@@ -1437,6 +1437,100 @@ TEST(FactoryServiceRework, RejectsStaleWorkRequestLease) {
   EXPECT_EQ(accepted.body["state"], "state:implementation-no-go");
 }
 
+TEST(FactoryServiceClarificationPublication, PublishesQuestionCommentIdempotently) {
+  FactoryEnv env;
+  seed_issue_readback(*env.gh, 27, "state:needs-research");
+  const auto task = admitted_with_artifact(env, "research-digest", "sha256:research-1");
+  const auto id = task["id"].get<std::string>();
+  const auto request = json{{"questionId", "Q-1"},
+                            {"scopeRevision", "rev-1"},
+                            {"question", "Which repository?"},
+                            {"options", {"Odysseus", "Agamemnon"}}};
+
+  const auto asked = env.service->ask_clarification(id, request);
+  ASSERT_EQ(asked.status, 201) << asked.body.dump();
+  ASSERT_TRUE(asked.body["pendingQuestion"]["publication"].is_object());
+  EXPECT_EQ(asked.body["pendingQuestion"]["publication"]["status"], "published");
+  EXPECT_EQ(asked.body["pendingQuestion"]["publication"]["attempts"], 1);
+  const auto comment_id = asked.body["pendingQuestion"]["publication"].value("commentId", "");
+  EXPECT_FALSE(comment_id.empty());
+
+  const std::string key = "HomericIntelligence/Odysseus#27";
+  ASSERT_EQ(env.gh->issue_comments[key].size(), 1u);
+  EXPECT_EQ(env.gh->issue_comments[key][0].first, comment_id);
+  const auto& body = env.gh->issue_comments[key][0].second;
+  EXPECT_NE(body.find("<!-- agamemnon-factory-question:"), std::string::npos);
+  EXPECT_NE(body.find("Which repository?"), std::string::npos);
+  EXPECT_NE(body.find("- Odysseus"), std::string::npos);
+  EXPECT_NE(body.find("- Agamemnon"), std::string::npos);
+  EXPECT_NE(body.find("Question ID: `Q-1`"), std::string::npos);
+  EXPECT_NE(body.find("Scope revision: `rev-1`"), std::string::npos);
+  EXPECT_NE(body.find("Stage: `state:needs-research`"), std::string::npos);
+  EXPECT_NE(body.find("Task: `" + id + "`"), std::string::npos);
+
+  const auto replay = env.service->ask_clarification(id, request);
+  ASSERT_EQ(replay.status, 200) << replay.body.dump();
+  EXPECT_EQ(replay.body["pendingQuestion"]["publication"]["attempts"], 1);
+  EXPECT_EQ(env.gh->issue_comments[key].size(), 1u);
+
+  const auto answered = env.service->answer_clarification(
+      id, "Q-1", {{"scopeRevision", "rev-1"}, {"responder", "operator-1"}});
+  ASSERT_EQ(answered.status, 200) << answered.body.dump();
+  ASSERT_EQ(answered.body["questions"].size(), 1u);
+  EXPECT_EQ(answered.body["questions"][0]["publication"]["status"], "published");
+  EXPECT_EQ(answered.body["questions"][0]["publication"]["commentId"], comment_id);
+}
+
+TEST(FactoryServiceClarificationPublication, RetriesFailedPublicationThroughReconcile) {
+  FactoryEnv env;
+  seed_issue_readback(*env.gh, 27, "state:needs-research");
+  env.gh->fail_factory_issue_comment = true;
+  const auto task = admitted_with_artifact(env, "research-digest", "sha256:research-1");
+  const auto id = task["id"].get<std::string>();
+  const auto asked = env.service->ask_clarification(
+      id, {{"questionId", "Q-1"}, {"scopeRevision", "rev-1"}, {"question", "Which scope?"}});
+  ASSERT_EQ(asked.status, 201) << asked.body.dump();
+  EXPECT_TRUE(asked.body["paused"].get<bool>());
+  EXPECT_EQ(asked.body["labelProjection"]["status"], "applied");
+  EXPECT_EQ(asked.body["pendingQuestion"]["publication"]["status"], "pending");
+  EXPECT_EQ(asked.body["pendingQuestion"]["publication"]["attempts"], 1);
+  EXPECT_EQ(asked.body["pendingQuestion"]["publication"]["lastError"], "publish_failed");
+  const std::string key = "HomericIntelligence/Odysseus#27";
+  EXPECT_TRUE(env.gh->issue_comments.find(key) == env.gh->issue_comments.end());
+
+  env.gh->fail_factory_issue_comment = false;
+  const auto reconciled = env.service->reconcile_clarifications();
+  ASSERT_EQ(reconciled.status, 200) << reconciled.body.dump();
+  EXPECT_EQ(reconciled.body["checked"], 1);
+  EXPECT_EQ(reconciled.body["published"], 1);
+  EXPECT_EQ(reconciled.body["pending"], 0);
+  ASSERT_EQ(env.gh->issue_comments[key].size(), 1u);
+
+  const auto persisted = env.service->get_task(id);
+  ASSERT_EQ(persisted.status, 200);
+  EXPECT_EQ(persisted.body["pendingQuestion"]["publication"]["status"], "published");
+  EXPECT_EQ(persisted.body["pendingQuestion"]["publication"]["attempts"], 2);
+  EXPECT_FALSE(persisted.body["pendingQuestion"]["publication"].value("commentId", "").empty());
+
+  const auto repeated = env.service->reconcile_clarifications();
+  ASSERT_EQ(repeated.status, 200) << repeated.body.dump();
+  EXPECT_EQ(repeated.body["published"], 1);
+  EXPECT_EQ(repeated.body["pending"], 0);
+  EXPECT_EQ(env.gh->issue_comments[key].size(), 1u);
+  const auto after_repeat = env.service->get_task(id);
+  ASSERT_EQ(after_repeat.status, 200);
+  EXPECT_EQ(after_repeat.body["pendingQuestion"]["publication"]["attempts"], 2);
+
+  auto legacy = env.store->get_factory_task(id);
+  legacy["pendingQuestion"].erase("publication");
+  env.store->update_factory_task(id, legacy);
+  const auto legacy_reconcile = env.service->reconcile_clarifications();
+  ASSERT_EQ(legacy_reconcile.status, 200) << legacy_reconcile.body.dump();
+  EXPECT_EQ(legacy_reconcile.body["published"], 1);
+  EXPECT_EQ(legacy_reconcile.body["pending"], 0);
+  EXPECT_EQ(env.gh->issue_comments[key].size(), 1u);
+}
+
 TEST(FactoryServiceClarification, PausesClaimAndResumesOnlyScopedAnswer) {
   FactoryEnv env;
   seed_issue_readback(*env.gh, 27, "state:needs-research");
@@ -2177,10 +2271,16 @@ TEST_F(FactoryRoutesTest, ExercisesTaskLifecycleAndRejectsUnauthorizedAndMalform
   EXPECT_EQ(json::parse(readmitted->body)["generation"], 3);
   EXPECT_EQ(json::parse(readmitted->body)["claim"]["role"], "research");
 
+  const auto clarifications = Post("/v1/factory/reconcile-clarifications", json::object());
+  ASSERT_TRUE(clarifications);
+  ASSERT_EQ(clarifications->status, 200) << clarifications->body;
+  EXPECT_EQ(json::parse(clarifications->body)["checked"], 0);
+
   const auto combined = Post("/v1/factory/reconcile", json::object());
   ASSERT_TRUE(combined);
   ASSERT_EQ(combined->status, 200) << combined->body;
   EXPECT_EQ(json::parse(combined->body)["labels"]["applied"], 1);
+  EXPECT_EQ(json::parse(combined->body)["clarifications"]["checked"], 0);
   EXPECT_EQ(json::parse(combined->body)["admissions"]["checked"], 1);
   EXPECT_EQ(json::parse(combined->body)["admissions"]["admitted"], 0);
   EXPECT_EQ(json::parse(combined->body)["outbox"]["checked"], 1);

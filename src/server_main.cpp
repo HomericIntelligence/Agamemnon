@@ -400,6 +400,7 @@ int main() {
         try {
           const auto intake = factory->reconcile_intake();
           const auto labels = factory->reconcile_labels();
+          const auto clarifications = factory->reconcile_clarifications();
           const auto admissions = factory->reconcile_admissions();
           const auto outbox = factory->reconcile_outbox();
           if (intake.status == 200 && intake.body.value("admitted", 0) > 0)
@@ -408,6 +409,9 @@ int main() {
           if (labels.status == 200 && labels.body.value("applied", 0) > 0)
             std::cout << "[agamemnon] factory label reconcile applied "
                       << labels.body.value("applied", 0) << "\n";
+          if (clarifications.status == 200 && clarifications.body.value("published", 0) > 0)
+            std::cout << "[agamemnon] factory clarification reconcile published "
+                      << clarifications.body.value("published", 0) << "\n";
           if (admissions.status == 200 && admissions.body.value("admitted", 0) > 0)
             std::cout << "[agamemnon] factory admission reconcile admitted "
                       << admissions.body.value("admitted", 0) << "\n";

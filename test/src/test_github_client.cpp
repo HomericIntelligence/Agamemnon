@@ -438,6 +438,71 @@ TEST(FactoryIssueList, FailsClosedOnTransportMalformedResponseAndRepository) {
   EXPECT_THROW(malformed.list_factory_issues("example/control"), std::runtime_error);
 }
 
+TEST(FactoryIssueComment, ReusesExistingMarkerCommentWithoutPosting) {
+  class ExistingClient : public CurlGitHubClient {
+   public:
+    ExistingClient() : CurlGitHubClient("example/control", "test-token") {}
+    Response get_response{200, R"([{"id":55,"body":"note\n<!-- marker-q1 -->\nquestion"}])", ""};
+
+   protected:
+    Response do_get(const std::string&) const override { return get_response; }
+    Response do_post(const std::string&, const std::string&) const override {
+      return {500, "{}", ""};
+    }
+  } client;
+  EXPECT_EQ(client.ensure_factory_issue_comment("example/control", 42, "<!-- marker-q1 -->",
+                                                "<!-- marker-q1 -->\n\nquestion"),
+            "55");
+}
+
+TEST(FactoryIssueComment, CreatesCommentWhenMarkerIsMissing) {
+  class CreateClient : public CurlGitHubClient {
+   public:
+    CreateClient() : CurlGitHubClient("example/control", "test-token") {}
+    mutable std::string posted_payload;
+
+   protected:
+    Response do_get(const std::string&) const override { return {200, "[]", ""}; }
+    Response do_post(const std::string&, const std::string& payload) const override {
+      posted_payload = payload;
+      return {201, R"({"id":77,"body":"created"})", ""};
+    }
+  } client;
+  EXPECT_EQ(client.ensure_factory_issue_comment("example/control", 42, "<!-- marker-q1 -->",
+                                                "<!-- marker-q1 -->\n\nquestion"),
+            "77");
+  const auto payload = nlohmann::json::parse(client.posted_payload);
+  EXPECT_EQ(payload["body"], "<!-- marker-q1 -->\n\nquestion");
+}
+
+TEST(FactoryIssueComment, FailsClosedOnTransportMalformedAndInvalidInput) {
+  class FailureClient : public CurlGitHubClient {
+   public:
+    FailureClient() : CurlGitHubClient("example/control", "test-token") {}
+    Response get_response{500, "{}", ""};
+
+   protected:
+    Response do_get(const std::string&) const override { return get_response; }
+  } failure;
+  EXPECT_THROW(failure.ensure_factory_issue_comment("example/control", 7, "marker", "body"),
+               std::runtime_error);
+  EXPECT_THROW(failure.ensure_factory_issue_comment("bad repo", 7, "marker", "body"),
+               std::invalid_argument);
+  EXPECT_THROW(failure.ensure_factory_issue_comment("example/control", 0, "marker", "body"),
+               std::invalid_argument);
+
+  class MalformedClient : public CurlGitHubClient {
+   public:
+    MalformedClient() : CurlGitHubClient("example/control", "test-token") {}
+    Response get_response{200, R"([{"id":1}])", ""};
+
+   protected:
+    Response do_get(const std::string&) const override { return get_response; }
+  } malformed;
+  EXPECT_THROW(malformed.ensure_factory_issue_comment("example/control", 7, "marker", "body"),
+               std::runtime_error);
+}
+
 TEST(FactoryIssueReadback, FailsClosedOnTransportAndMalformedResponse) {
   class FailureClient : public CurlGitHubClient {
    public:

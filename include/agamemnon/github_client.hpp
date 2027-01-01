@@ -9,6 +9,7 @@
 #include <stdexcept>
 #include <string>
 #include <unordered_map>
+#include <utility>
 #include <vector>
 
 #include "nlohmann/json.hpp"
@@ -114,6 +115,17 @@ class IGitHubClient {
   virtual std::vector<FactoryIntakeIssue> list_factory_issues(const std::string& repository) {
     (void)repository;
     throw std::runtime_error("factory issue enumeration is unsupported");
+  }
+  /// Ensures exactly one issue comment containing marker exists and returns
+  /// its id. Implementations search existing comments before creating.
+  virtual std::string ensure_factory_issue_comment(const std::string& repository, int issue,
+                                                   const std::string& marker,
+                                                   const std::string& body) {
+    (void)repository;
+    (void)issue;
+    (void)marker;
+    (void)body;
+    throw std::runtime_error("factory issue comment publication is unsupported");
   }
   /// Reads current-head merge gates from GitHub. Transport, GraphQL, rules,
   /// protection, or event uncertainty must throw so callers fail closed.
@@ -264,6 +276,20 @@ class MockGitHubClient : public IGitHubClient {
     return found->second;
   }
 
+  std::string ensure_factory_issue_comment(const std::string& repository, int issue,
+                                           const std::string& marker,
+                                           const std::string& body) override {
+    calls.push_back({"ensure_factory_issue_comment", repository, std::to_string(issue), marker});
+    if (fail_factory_issue_comment)
+      throw std::runtime_error("simulated GitHub issue comment failure");
+    auto& comments = issue_comments[repository + "#" + std::to_string(issue)];
+    for (const auto& [id, existing] : comments)
+      if (existing.find(marker) != std::string::npos) return id;
+    const std::string id = "comment-" + std::to_string(++next_comment_number_);
+    comments.emplace_back(id, body);
+    return id;
+  }
+
   /// Seeded labels keyed by "owner/name#issue".
   std::unordered_map<std::string, std::vector<std::string>> issue_labels;
   /// When set, apply_issue_labels reports these labels instead of what it wrote
@@ -276,6 +302,8 @@ class MockGitHubClient : public IGitHubClient {
   bool fail_factory_issue_readback = false;
   std::unordered_map<std::string, std::vector<FactoryIntakeIssue>> factory_intake_issues;
   bool fail_factory_issue_list = false;
+  std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>> issue_comments;
+  bool fail_factory_issue_comment = false;
 
   /// Seed data: map label -> list of full issue JSON objects (with "body" field).
   std::unordered_map<std::string, std::vector<json>> seed_issues;
@@ -292,6 +320,7 @@ class MockGitHubClient : public IGitHubClient {
 
  private:
   int next_issue_number_{0};
+  int next_comment_number_{0};
   int import_fence_revision_{0};
 };
 
@@ -327,6 +356,9 @@ class CurlGitHubClient : public IGitHubClient {
                                                 const std::string& head_sha) override;
   FactoryIssueReadback factory_issue_readback(const std::string& repository, int issue) override;
   std::vector<FactoryIntakeIssue> list_factory_issues(const std::string& repository) override;
+  std::string ensure_factory_issue_comment(const std::string& repository, int issue,
+                                           const std::string& marker,
+                                           const std::string& body) override;
   json graphql(const std::string& query, const json& variables) override;
   json import_work_issue(const std::string& owner, const std::string& name, int number,
                          ImportContext& context) override;
