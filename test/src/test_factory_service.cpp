@@ -2594,6 +2594,13 @@ TEST_F(FactoryRoutesTest, ExercisesTaskLifecycleAndRejectsUnauthorizedAndMalform
   EXPECT_EQ(malformed->status, 400);
   EXPECT_EQ(json::parse(malformed->body)["error"], "invalid_json");
 
+  const auto wrong_types =
+      Post("/v1/factory/tasks",
+           {{"repository", 7}, {"issue", "not-an-int"}, {"labels", json::array({7})}});
+  ASSERT_TRUE(wrong_types);
+  EXPECT_EQ(wrong_types->status, 400);
+  EXPECT_EQ(json::parse(wrong_types->body)["error"], "invalid_repository");
+
   const auto created = Post("/v1/factory/tasks", task_request());
   ASSERT_TRUE(created);
   ASSERT_EQ(created->status, 201) << created->body;
@@ -3346,6 +3353,128 @@ TEST(FactoryServiceOperatorControls, RetryReopensExhaustedStageAndCancelTerminat
   EXPECT_EQ(env.service->pause_task(cancel_id, json::object()).status, 409);
   EXPECT_EQ(env.service->resume_task(cancel_id, json::object()).status, 409);
   EXPECT_EQ(env.service->retry_task(cancel_id, json::object()).status, 409);
+}
+
+TEST(FactoryServiceMalformedJson, RejectsWrongFieldTypesWithoutThrowing) {
+  FactoryOutboxEnv env;
+  const auto bad_repository = env.service->create_task(
+      {{"repository", 7}, {"issue", 27}, {"labels", json::array({"state:needs-research"})}});
+  EXPECT_EQ(bad_repository.status, 400);
+  EXPECT_EQ(bad_repository.body["error"], "invalid_repository");
+  const auto bad_artifact =
+      env.service->create_task({{"repository", "HomericIntelligence/Odysseus"},
+                                {"issue", 27},
+                                {"labels", json::array({"state:needs-research"})},
+                                {"artifact", 5}});
+  EXPECT_EQ(bad_artifact.status, 400);
+  EXPECT_EQ(bad_artifact.body["error"], "invalid_artifact");
+
+  const auto id = create_id(env);
+  const auto admitted = env.service->admit(id, json::object());
+  ASSERT_EQ(admitted.status, 200) << admitted.body.dump();
+  const int generation = admitted.body.value("generation", 0);
+
+  const auto bad_kind = env.service->record_artifact(
+      id, {{"artifactKind", 7}, {"artifact", "sha256:r"}, {"generation", generation}});
+  EXPECT_EQ(bad_kind.status, 400);
+  EXPECT_EQ(bad_kind.body["error"], "invalid_artifact_kind");
+  const auto bad_artifact_value = env.service->record_artifact(
+      id, {{"artifactKind", "research-digest"}, {"artifact", 7}, {"generation", generation}});
+  EXPECT_EQ(bad_artifact_value.status, 400);
+  EXPECT_EQ(bad_artifact_value.body["error"], "invalid_artifact");
+
+  const auto bad_verdict_kind = env.service->record_verdict(
+      id, {{"kind", 7}, {"artifact", "sha256:r"}, {"reviewer", "r"}, {"author", "a"}});
+  EXPECT_EQ(bad_verdict_kind.status, 400);
+  EXPECT_EQ(bad_verdict_kind.body["error"], "invalid_verdict_kind");
+  const auto bad_verdict_artifact = env.service->record_verdict(
+      id, {{"kind", "research-go"}, {"artifact", 7}, {"reviewer", "r"}, {"author", "a"}});
+  EXPECT_EQ(bad_verdict_artifact.status, 400);
+  EXPECT_EQ(bad_verdict_artifact.body["error"], "invalid_artifact");
+
+  const auto bad_clarification = env.service->ask_clarification(
+      id, {{"questionId", 7}, {"scopeRevision", 7}, {"question", 7}});
+  EXPECT_EQ(bad_clarification.status, 400);
+  EXPECT_EQ(bad_clarification.body["error"], "missing_scope_revision");
+  const auto bad_clarification_question =
+      env.service->ask_clarification(id, {{"scopeRevision", "rev-1"}, {"question", 7}});
+  EXPECT_EQ(bad_clarification_question.status, 400);
+  EXPECT_EQ(bad_clarification_question.body["error"], "invalid_question");
+  const auto bad_clarification_id = env.service->ask_clarification(
+      id, {{"scopeRevision", "rev-1"}, {"question", "Which?"}, {"questionId", 7}});
+  EXPECT_EQ(bad_clarification_id.status, 400);
+  EXPECT_EQ(bad_clarification_id.body["error"], "invalid_question_id");
+
+  const auto bad_answer = env.service->answer_clarification(
+      id, "Q-1", {{"scopeRevision", 7}, {"responder", "operator-1"}});
+  EXPECT_EQ(bad_answer.status, 400);
+  EXPECT_EQ(bad_answer.body["error"], "missing_scope_revision");
+
+  const auto bad_role = env.service->claim_task(id, {{"generation", generation},
+                                                     {"role", 7},
+                                                     {"agentId", "a"},
+                                                     {"workerId", "w"},
+                                                     {"sessionId", "s"}});
+  EXPECT_EQ(bad_role.status, 400);
+  EXPECT_EQ(bad_role.body["error"], "missing_role");
+  const auto bad_identity = env.service->claim_task(id, {{"generation", generation},
+                                                         {"role", "research"},
+                                                         {"agentId", "a"},
+                                                         {"workerId", 7},
+                                                         {"sessionId", "s"}});
+  EXPECT_EQ(bad_identity.status, 400);
+  EXPECT_EQ(bad_identity.body["error"], "missing_claim_identity");
+  const auto bad_heartbeat =
+      env.service->heartbeat_task(id, {{"generation", generation}, {"leaseId", 7}});
+  EXPECT_EQ(bad_heartbeat.status, 400);
+  EXPECT_EQ(bad_heartbeat.body["error"], "missing_lease_id");
+  const auto bad_release =
+      env.service->release_task(id, {{"generation", generation}, {"leaseId", 7}});
+  EXPECT_EQ(bad_release.status, 400);
+  EXPECT_EQ(bad_release.body["error"], "missing_lease_id");
+
+  const auto claimed = env.service->claim_task(id, {{"generation", generation},
+                                                    {"role", "research"},
+                                                    {"agentId", "agent-1"},
+                                                    {"workerId", "worker-1"},
+                                                    {"sessionId", "session-1"},
+                                                    {"leaseSeconds", 60}});
+  ASSERT_EQ(claimed.status, 200) << claimed.body.dump();
+  const auto lease_id = claimed.body["claim"].value("leaseId", "");
+  const auto bad_lease_type = env.service->record_artifact(id, {{"artifactKind", "research-digest"},
+                                                                {"artifact", "sha256:r"},
+                                                                {"generation", generation},
+                                                                {"leaseId", 7}});
+  EXPECT_EQ(bad_lease_type.status, 409);
+  EXPECT_EQ(bad_lease_type.body["error"], "claim_lease_mismatch");
+  const auto bad_worker_type =
+      env.service->record_artifact(id, {{"artifactKind", "research-digest"},
+                                        {"artifact", "sha256:r"},
+                                        {"generation", generation},
+                                        {"leaseId", lease_id},
+                                        {"workerId", 7}});
+  EXPECT_EQ(bad_worker_type.status, 409);
+  EXPECT_EQ(bad_worker_type.body["error"], "claim_owner_mismatch");
+
+  const auto bad_request_id = env.service->submit_work_request(id, {{"id", 7}, {"type", "rework"}});
+  EXPECT_EQ(bad_request_id.status, 400);
+  EXPECT_EQ(bad_request_id.body["error"], "missing_request_identity");
+  const auto bad_request_type = env.service->submit_work_request(id, {{"id", "wr-1"}, {"type", 7}});
+  EXPECT_EQ(bad_request_type.status, 400);
+  EXPECT_EQ(bad_request_type.body["error"], "invalid_request_type");
+  const auto bad_request_fields =
+      env.service->submit_work_request(id, {{"id", "wr-2"}, {"type", "rework"}, {"repository", 7}});
+  EXPECT_EQ(bad_request_fields.status, 400);
+  EXPECT_EQ(bad_request_fields.body["error"], "invalid_request");
+  const auto bad_request_issue =
+      env.service->submit_work_request(id, {{"id", "wr-3"}, {"type", "rework"}, {"issue", "27"}});
+  EXPECT_EQ(bad_request_issue.status, 400);
+  EXPECT_EQ(bad_request_issue.body["error"], "invalid_request");
+
+  const auto bad_merge = env.service->record_merge_receipt(
+      id, {{"mergedSha", 7}, {"prHead", 7}, {"generation", generation}, {"prNumber", 42}});
+  EXPECT_EQ(bad_merge.status, 400);
+  EXPECT_EQ(bad_merge.body["error"], "invalid_merged_sha");
 }
 
 TEST(FactoryServicePullRequestHead, BindsPrNumberAndInvalidatesApprovalOnExternalHeadChange) {
