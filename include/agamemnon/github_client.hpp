@@ -109,6 +109,12 @@ class IGitHubClient {
     (void)issue;
     throw std::runtime_error("GitHub issue readback is unsupported");
   }
+  /// Enumerates open issues for one repository so polling can recover lost or
+  /// out-of-order intake webhooks. Pull requests are excluded.
+  virtual std::vector<FactoryIntakeIssue> list_factory_issues(const std::string& repository) {
+    (void)repository;
+    throw std::runtime_error("factory issue enumeration is unsupported");
+  }
   /// Reads current-head merge gates from GitHub. Transport, GraphQL, rules,
   /// protection, or event uncertainty must throw so callers fail closed.
   virtual MergeGateReadback factory_merge_gate_readback(const std::string& repository,
@@ -249,6 +255,15 @@ class MockGitHubClient : public IGitHubClient {
     return found->second;
   }
 
+  std::vector<FactoryIntakeIssue> list_factory_issues(const std::string& repository) override {
+    calls.push_back({"list_factory_issues", repository, {}, {}});
+    if (fail_factory_issue_list)
+      throw std::runtime_error("simulated GitHub issue enumeration failure");
+    const auto found = factory_intake_issues.find(repository);
+    if (found == factory_intake_issues.end()) return {};
+    return found->second;
+  }
+
   /// Seeded labels keyed by "owner/name#issue".
   std::unordered_map<std::string, std::vector<std::string>> issue_labels;
   /// When set, apply_issue_labels reports these labels instead of what it wrote
@@ -259,6 +274,8 @@ class MockGitHubClient : public IGitHubClient {
   bool fail_merge_gate_readback = false;
   std::unordered_map<std::string, FactoryIssueReadback> factory_issue_readbacks;
   bool fail_factory_issue_readback = false;
+  std::unordered_map<std::string, std::vector<FactoryIntakeIssue>> factory_intake_issues;
+  bool fail_factory_issue_list = false;
 
   /// Seed data: map label -> list of full issue JSON objects (with "body" field).
   std::unordered_map<std::string, std::vector<json>> seed_issues;
@@ -309,6 +326,7 @@ class CurlGitHubClient : public IGitHubClient {
   MergeGateReadback factory_merge_gate_readback(const std::string& repository, int pull_request,
                                                 const std::string& head_sha) override;
   FactoryIssueReadback factory_issue_readback(const std::string& repository, int issue) override;
+  std::vector<FactoryIntakeIssue> list_factory_issues(const std::string& repository) override;
   json graphql(const std::string& query, const json& variables) override;
   json import_work_issue(const std::string& owner, const std::string& name, int number,
                          ImportContext& context) override;

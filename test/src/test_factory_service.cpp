@@ -1900,6 +1900,65 @@ TEST(FactoryServiceIntakeEvent, RequiresAllowlistedRepositoryAndFactoryAssignmen
   EXPECT_EQ(no_config.body["ignored"], "repository_not_allowed");
 }
 
+TEST(FactoryServiceIntakeReconciliation, RecoversMissedWebhooksIdempotently) {
+  FactoryEnv env;
+  env.gh->issue_labels["HomericIntelligence/Odysseus#41"] = {"state:needs-research", "bug"};
+  FactoryIntakeIssue eligible;
+  eligible.issue = 41;
+  eligible.state = "open";
+  eligible.labels = {"state:needs-research", "bug"};
+  eligible.assignees = {"factory-bot"};
+  FactoryIntakeIssue unassigned;
+  unassigned.issue = 42;
+  unassigned.state = "open";
+  unassigned.labels = {"state:needs-research"};
+  unassigned.assignees = {"someone-else"};
+  FactoryIntakeIssue ineligible;
+  ineligible.issue = 43;
+  ineligible.state = "open";
+  ineligible.labels = {"state:plan-go"};
+  ineligible.assignees = {"factory-bot"};
+  FactoryIntakeIssue duplicate_state;
+  duplicate_state.issue = 44;
+  duplicate_state.state = "open";
+  duplicate_state.labels = {"state:needs-research", "state:needs-plan"};
+  duplicate_state.assignees = {"factory-bot"};
+  env.gh->factory_intake_issues["HomericIntelligence/Odysseus"] = {eligible, unassigned, ineligible,
+                                                                   duplicate_state};
+
+  const auto reconciled = env.service->reconcile_intake();
+  ASSERT_EQ(reconciled.status, 200) << reconciled.body.dump();
+  EXPECT_EQ(reconciled.body["repositories"], 2);
+  EXPECT_EQ(reconciled.body["checked"], 4);
+  EXPECT_EQ(reconciled.body["admitted"], 1);
+  EXPECT_EQ(reconciled.body["ignored"], 3);
+
+  const auto listed = env.service->list_tasks(50, 0);
+  ASSERT_EQ(listed.status, 200) << listed.body.dump();
+  ASSERT_EQ(listed.body["tasks"].size(), 1u);
+  const auto& task = listed.body["tasks"][0];
+  EXPECT_EQ(task["repository"], "HomericIntelligence/Odysseus");
+  EXPECT_EQ(task["issue"], 41);
+  EXPECT_EQ(task["state"], "state:needs-research");
+  EXPECT_EQ(task["generation"], 2);
+  EXPECT_EQ(task["claim"]["role"], "research");
+
+  const auto replay = env.service->reconcile_intake();
+  ASSERT_EQ(replay.status, 200) << replay.body.dump();
+  EXPECT_EQ(replay.body["checked"], 4);
+  EXPECT_EQ(replay.body["admitted"], 0);
+  EXPECT_EQ(replay.body["ignored"], 4);
+  const auto after_replay = env.service->list_tasks(50, 0);
+  ASSERT_EQ(after_replay.status, 200);
+  EXPECT_EQ(after_replay.body["tasks"].size(), 1u);
+  EXPECT_EQ(after_replay.body["tasks"][0]["generation"], 2);
+
+  env.gh->fail_factory_issue_list = true;
+  const auto unavailable = env.service->reconcile_intake();
+  EXPECT_EQ(unavailable.status, 503);
+  EXPECT_EQ(unavailable.body["error"], "factory_intake_unavailable");
+}
+
 TEST(FactoryServiceIntakeEvent, AdmitsEligibleWorkOnceAndRejectsInvalidLabels) {
   FactoryEnv env;
   env.gh->issue_labels["HomericIntelligence/Odysseus#27"] = {"state:needs-research"};

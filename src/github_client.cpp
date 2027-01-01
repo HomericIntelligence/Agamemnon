@@ -52,6 +52,20 @@ bool is_transient_status(long status) noexcept {
   return status == 429 || (status >= 500 && status < 600);
 }
 
+void validate_github_repository_slug(const std::string& repository) {
+  const auto slash = repository.find('/');
+  auto valid_part = [](std::string_view part) {
+    return !part.empty() && part.size() <= 100 && part != "." && part != ".." &&
+           std::all_of(part.begin(), part.end(), [](unsigned char c) {
+             return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                    c == '-' || c == '_' || c == '.';
+           });
+  };
+  if (slash == std::string::npos || repository.find('/', slash + 1) != std::string::npos ||
+      !valid_part(repository.substr(0, slash)) || !valid_part(repository.substr(slash + 1)))
+    throw std::invalid_argument("invalid GitHub repository");
+}
+
 }  // namespace
 
 // ── CurlGitHubClient ─────────────────────────────────────────────────────────
@@ -448,17 +462,7 @@ FactoryIssueReadback CurlGitHubClient::factory_issue_readback(const std::string&
                                                               int issue) {
   if (repository.empty() || issue <= 0)
     throw std::invalid_argument("invalid GitHub issue readback request");
-  const auto slash = repository.find('/');
-  auto valid_part = [](std::string_view part) {
-    return !part.empty() && part.size() <= 100 && part != "." && part != ".." &&
-           std::all_of(part.begin(), part.end(), [](unsigned char c) {
-             return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-                    c == '-' || c == '_' || c == '.';
-           });
-  };
-  if (slash == std::string::npos || repository.find('/', slash + 1) != std::string::npos ||
-      !valid_part(repository.substr(0, slash)) || !valid_part(repository.substr(slash + 1)))
-    throw std::invalid_argument("invalid GitHub issue readback repository");
+  validate_github_repository_slug(repository);
 
   const std::string url =
       "https://api.github.com/repos/" + repository + "/issues/" + std::to_string(issue);
@@ -489,6 +493,67 @@ FactoryIssueReadback CurlGitHubClient::factory_issue_readback(const std::string&
     readback.labels.push_back(label["name"].get<std::string>());
   }
   return readback;
+}
+
+std::vector<FactoryIntakeIssue> CurlGitHubClient::list_factory_issues(
+    const std::string& repository) {
+  validate_github_repository_slug(repository);
+  std::vector<FactoryIntakeIssue> results;
+  int page = 1;
+  while (true) {
+    const std::string url = "https://api.github.com/repos/" + repository +
+                            "/issues?state=open&per_page=100&page=" + std::to_string(page);
+    const Response response = do_get(url);
+    if (response.status != 200)
+      throw std::runtime_error("GitHub list_factory_issues HTTP " +
+                               std::to_string(response.status));
+    json parsed;
+    try {
+      parsed = json::parse(response.body);
+    } catch (...) {
+      throw std::runtime_error("GitHub list_factory_issues: malformed JSON response");
+    }
+    if (!parsed.is_array()) throw std::runtime_error("GitHub list_factory_issues: expected array");
+    if (parsed.empty()) break;
+    for (const auto& item : parsed) {
+      if (!item.is_object()) throw std::runtime_error("GitHub list_factory_issues: malformed item");
+      if (item.contains("pull_request")) continue;
+      if (!item.contains("number") || !item["number"].is_number_integer() ||
+          item["number"].get<int>() <= 0)
+        throw std::runtime_error("GitHub list_factory_issues: malformed issue number");
+      FactoryIntakeIssue issue;
+      issue.issue = item["number"].get<int>();
+      issue.state = "open";
+      if (item.contains("state")) {
+        if (!item["state"].is_string())
+          throw std::runtime_error("GitHub list_factory_issues: malformed issue state");
+        issue.state = item["state"].get<std::string>();
+      }
+      if (item.contains("labels")) {
+        if (!item["labels"].is_array())
+          throw std::runtime_error("GitHub list_factory_issues: malformed labels");
+        for (const auto& label : item["labels"]) {
+          if (!label.is_object() || !label.contains("name") || !label["name"].is_string())
+            throw std::runtime_error("GitHub list_factory_issues: malformed label");
+          issue.labels.push_back(label["name"].get<std::string>());
+        }
+      }
+      if (item.contains("assignees")) {
+        if (!item["assignees"].is_array())
+          throw std::runtime_error("GitHub list_factory_issues: malformed assignees");
+        for (const auto& assignee : item["assignees"]) {
+          if (!assignee.is_object() || !assignee.contains("login") ||
+              !assignee["login"].is_string())
+            throw std::runtime_error("GitHub list_factory_issues: malformed assignee");
+          issue.assignees.push_back(assignee["login"].get<std::string>());
+        }
+      }
+      results.push_back(std::move(issue));
+    }
+    if (parsed.size() < 100) break;
+    ++page;
+  }
+  return results;
 }
 
 MergeGateReadback CurlGitHubClient::factory_merge_gate_readback(const std::string& repository,

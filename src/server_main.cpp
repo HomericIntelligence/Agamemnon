@@ -398,9 +398,13 @@ int main() {
     factory_reconciler = std::jthread([factory, factory_reconcile_sec](std::stop_token stop) {
       while (!stop.stop_requested()) {
         try {
+          const auto intake = factory->reconcile_intake();
           const auto labels = factory->reconcile_labels();
           const auto admissions = factory->reconcile_admissions();
           const auto outbox = factory->reconcile_outbox();
+          if (intake.status == 200 && intake.body.value("admitted", 0) > 0)
+            std::cout << "[agamemnon] factory intake reconcile admitted "
+                      << intake.body.value("admitted", 0) << "\n";
           if (labels.status == 200 && labels.body.value("applied", 0) > 0)
             std::cout << "[agamemnon] factory label reconcile applied "
                       << labels.body.value("applied", 0) << "\n";

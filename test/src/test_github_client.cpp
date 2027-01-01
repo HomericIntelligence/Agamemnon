@@ -392,6 +392,52 @@ TEST(FactoryIssueReadback, ParsesIssueStateAssigneesAndLabels) {
             (std::vector<std::string>{"state:needs-research", "attention:clarification"}));
 }
 
+TEST(FactoryIssueList, ParsesOpenIssuesAndSkipsPullRequests) {
+  class ListClient : public CurlGitHubClient {
+   public:
+    ListClient() : CurlGitHubClient("example/control", "test-token") {}
+    Response get_response{
+        200,
+        R"([{"number":41,"state":"open","assignees":[{"login":"factory-bot"}],"labels":[{"name":"state:needs-research"}]},{"number":42,"state":"open","pull_request":{},"labels":[]},{"number":43,"state":"open","assignees":[],"labels":[]}])",
+        ""};
+
+   protected:
+    Response do_get(const std::string&) const override { return get_response; }
+  } client;
+  const auto issues = client.list_factory_issues("example/control");
+  ASSERT_EQ(issues.size(), 2u);
+  EXPECT_EQ(issues[0].issue, 41);
+  EXPECT_EQ(issues[0].state, "open");
+  EXPECT_EQ(issues[0].assignees, (std::vector<std::string>{"factory-bot"}));
+  EXPECT_EQ(issues[0].labels, (std::vector<std::string>{"state:needs-research"}));
+  EXPECT_EQ(issues[1].issue, 43);
+  EXPECT_TRUE(issues[1].assignees.empty());
+  EXPECT_TRUE(issues[1].labels.empty());
+}
+
+TEST(FactoryIssueList, FailsClosedOnTransportMalformedResponseAndRepository) {
+  class FailureClient : public CurlGitHubClient {
+   public:
+    FailureClient() : CurlGitHubClient("example/control", "test-token") {}
+    Response get_response{500, "{}", ""};
+
+   protected:
+    Response do_get(const std::string&) const override { return get_response; }
+  } failure;
+  EXPECT_THROW(failure.list_factory_issues("example/control"), std::runtime_error);
+  EXPECT_THROW(failure.list_factory_issues("bad repo"), std::invalid_argument);
+
+  class MalformedClient : public CurlGitHubClient {
+   public:
+    MalformedClient() : CurlGitHubClient("example/control", "test-token") {}
+    Response get_response{200, R"([{"number":1,"labels":[{"name":5}]}])", ""};
+
+   protected:
+    Response do_get(const std::string&) const override { return get_response; }
+  } malformed;
+  EXPECT_THROW(malformed.list_factory_issues("example/control"), std::runtime_error);
+}
+
 TEST(FactoryIssueReadback, FailsClosedOnTransportAndMalformedResponse) {
   class FailureClient : public CurlGitHubClient {
    public:

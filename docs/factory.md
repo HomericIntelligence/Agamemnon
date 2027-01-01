@@ -19,7 +19,7 @@ The factory is enabled when Agamemnon has a GitHub client (`GITHUB_TOKEN` and
 | `AGAMEMNON_FACTORY_REPOS` | empty | Comma-separated allowlist of canonical `owner/repository` values; empty rejects all intake |
 | `AGAMEMNON_FACTORY_MERGE_IDENTITY` | empty | Auto-merge actor the merge gate expects; empty denies auto-merge ownership |
 | `AGAMEMNON_FACTORY_REMEDIATION_BUDGET` | `3` | Content-remediation rounds per stage before routing to `state:needs-human` |
-| `AGAMEMNON_FACTORY_RECONCILE_SEC` | `15` | Background label/admission/outbox reconciliation interval in seconds; `0` disables it |
+| `AGAMEMNON_FACTORY_RECONCILE_SEC` | `15` | Background intake/label/admission/outbox reconciliation interval in seconds; `0` disables it |
 
 Factory routes use the existing API authentication (`Authorization: Bearer` or
 `X-API-Key`).
@@ -46,6 +46,12 @@ canonical labels are:
 
 `attention:clarification` is orthogonal to the state label. Duplicate state
 labels, unknown `state:*` labels, or a missing state label reject webhook intake.
+
+Intake polling scans open issues in allowlisted repositories and runs the same
+idempotent eligibility and admission handler as webhooks, so lost, duplicate,
+or out-of-order webhook events cannot strand eligible work. Scanning is bounded
+to open issues, skips pull requests, ignores ineligible or malformed issues,
+and reports `503 factory_intake_unavailable` on GitHub enumeration failure.
 
 Work routes to roles as follows: research states to the research pool, plan
 states to the plan pool, `state:plan-go` to implementation, and
@@ -75,10 +81,11 @@ rework invalidates affected downstream approvals.
 | `POST /v1/factory/tasks/{id}/clarifications` | Pause dependent work on one scoped question |
 | `POST /v1/factory/tasks/{id}/clarifications/{questionId}/answer` | Answer a pending question |
 | `POST /v1/factory/tasks/{id}/merge-receipt` | Record verified merged delivery |
+| `POST /v1/factory/reconcile-intake` | Poll open issues for missed or out-of-order intake events |
 | `POST /v1/factory/reconcile-labels` | Retry label projection and readback |
 | `POST /v1/factory/reconcile-admissions` | Admit label-confirmed pending tasks |
 | `POST /v1/factory/reconcile-outbox` | Dispatch pending admission outbox entries |
-| `POST /v1/factory/reconcile` | Run labels, admissions, and outbox reconciliation in order |
+| `POST /v1/factory/reconcile` | Run intake, labels, admissions, and outbox reconciliation in order |
 | `POST /v1/github/webhook` | Accept signed GitHub issues events for intake |
 
 ## Operator controls
