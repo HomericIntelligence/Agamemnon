@@ -904,7 +904,7 @@ void register_routes(httplib::Server& server, Store& store, NatsPublisher& nats,
       reply_json(res, 200, {{"pong", true}});
       return;
     }
-    if (event != "issues") {
+    if (event != "issues" && event != "pull_request") {
       reply_json(res, 200, {{"ignored", event}});
       return;
     }
@@ -912,13 +912,19 @@ void register_routes(httplib::Server& server, Store& store, NatsPublisher& nats,
     if (!parse_body(req, res, payload, lp->max_body_bytes)) return;
     json response = json::object();
     if (factory) {
-      const auto factory_result = factory->handle_github_issue_event(payload);
+      const auto factory_result = event == "issues"
+                                      ? factory->handle_github_issue_event(payload)
+                                      : factory->handle_github_pull_request_event(payload);
       if (factory_result.status >= 500) {
         reply_json(res, factory_result.status, factory_result.body);
         return;
       }
       response["factory"] = factory_result.body;
       response["factoryStatus"] = factory_result.status;
+    }
+    if (event == "pull_request") {
+      reply_json(res, 200, response);
+      return;
     }
     auto normalized = normalize_issues_event(payload);
     if (normalized) {

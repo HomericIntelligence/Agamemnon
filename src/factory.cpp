@@ -670,6 +670,17 @@ FactoryResponse FactoryService::record_artifact(const std::string& id, const jso
   const auto expected = expected_kind_for_role(task["claim"].value("role", ""), &allowed);
   if (!allowed || *kind != expected) return failure(409, "artifact_kind_mismatch");
 
+  int pr_number = 0;
+  if (*kind == ArtifactKind::PullRequestHead) {
+    if (!request.contains("prNumber") || !request["prNumber"].is_number_integer() ||
+        request["prNumber"].get<int>() <= 0)
+      return failure(400, "invalid_pr_number");
+    pr_number = request["prNumber"].get<int>();
+    if (task.contains("prNumber") && task["prNumber"].is_number_integer() &&
+        task["prNumber"].get<int>() != pr_number)
+      return failure(409, "pr_number_mismatch");
+  }
+
   const auto& claim = task["claim"];
   const auto author_worker = claim.value("workerId", std::string{});
   const auto author_session = claim.value("sessionId", std::string{});
@@ -678,6 +689,7 @@ FactoryResponse FactoryService::record_artifact(const std::string& id, const jso
   const auto now = now_iso8601();
   const std::string field = artifact_field(*kind);
   const bool changed = task.value("artifact", std::string{}) != artifact;
+  if (*kind == ArtifactKind::PullRequestHead) task["prNumber"] = pr_number;
   task["artifacts"][field] = artifact;
   task["artifact"] = artifact;
   task["artifactHistory"].push_back({{"artifactKind", artifact_kind_name(*kind)},
@@ -1738,6 +1750,9 @@ FactoryResponse FactoryService::record_merge_receipt(const std::string& id, cons
   if (task.value("artifact", std::string{}) != pr_head ||
       task["artifacts"].value("headSha", std::string{}) != pr_head)
     return failure(409, "stale_pr_head");
+  if (task.contains("prNumber") && task["prNumber"].is_number_integer() &&
+      task["prNumber"].get<int>() != pr_number)
+    return failure(409, "pr_number_mismatch");
   const bool human_approved = request.value("humanApproved", false);
   if (task.contains("mergePolicy") && task["mergePolicy"].is_object() &&
       task["mergePolicy"].value("autonomous", true) == false && !human_approved)
@@ -1764,6 +1779,7 @@ FactoryResponse FactoryService::record_merge_receipt(const std::string& id, cons
   if (issue_readback.state != "closed") return failure(409, "merge_issue_not_closed");
 
   const auto now = now_iso8601();
+  task["prNumber"] = pr_number;
   task["mergePolicy"] = {{"autonomous", policy.autonomous},
                          {"reasons", policy.reasons},
                          {"modelEscalated", model_escalated}};
@@ -1794,6 +1810,161 @@ FactoryResponse FactoryService::record_merge_receipt(const std::string& id, cons
       {{"from", task["state"]}, {"to", task["state"]}, {"reason", "merge_receipt"}, {"at", now}});
   task["updatedAt"] = now;
   return persist_update(store_, id, task);
+}
+
+FactoryResponse FactoryService::apply_pr_head_change_locked_(const std::string& id, json& task,
+                                                             const std::string& new_head,
+                                                             const std::string& source) {
+  if (!valid_commit_sha(new_head)) return failure(400, "invalid_pr_head");
+  if (task.value("completed", false) || task.value("canceled", false))
+    return {200, {{"changed", false}, {"ignored", "inactive_task"}}};
+  if (!task.contains("artifacts") || !task["artifacts"].is_object())
+    return {200, {{"changed", false}, {"ignored", "missing_head_binding"}}};
+  const auto bound = task["artifacts"].value("headSha", std::string{});
+  if (bound.empty()) return {200, {{"changed", false}, {"ignored", "missing_head_binding"}}};
+  if (bound == new_head) return {200, {{"changed", false}, {"ignored", "head_current"}}};
+  if (task.value("artifact", std::string{}) != bound)
+    return {200, {{"changed", false}, {"ignored", "head_not_current_artifact"}}};
+
+  const auto now = now_iso8601();
+  const auto previous_state = task.value("state", std::string{});
+  task["artifacts"]["headSha"] = new_head;
+  task["artifact"] = new_head;
+  if (!task.contains("artifactHistory") || !task["artifactHistory"].is_array())
+    task["artifactHistory"] = json::array();
+  task["artifactHistory"].push_back({{"artifactKind", "pr-head"},
+                                     {"artifact", new_head},
+                                     {"generation", task.value("generation", 0)},
+                                     {"reason", "pr_head_changed"},
+                                     {"source", source},
+                                     {"at", now}});
+  task["approvals"]["implementation"] = false;
+
+  const bool clarification_paused = task.value("paused", false);
+  const bool operator_paused = task.value("operatorPaused", false);
+  const bool paused = clarification_paused || operator_paused;
+  std::string target_state = previous_state;
+  bool state_changed = false;
+  if (previous_state == "state:implementation-go") {
+    target_state = "state:plan-go";
+    state_changed = true;
+    if (clarification_paused && task["pendingQuestion"].is_object())
+      task["pendingQuestion"]["savedState"] = target_state;
+  }
+  task["state"] = target_state;
+  if (!paused &&
+      (previous_state == "state:implementation-go" || previous_state == "state:plan-go" ||
+       previous_state == "state:implementation-no-go")) {
+    task["claim"] = nullptr;
+    task["pendingAdmission"] = true;
+    supersede_pending_outbox(task, "pr_head_changed", now);
+  } else if (paused) {
+    task["claim"] = nullptr;
+  }
+  if (!task.contains("transitions") || !task["transitions"].is_array())
+    task["transitions"] = json::array();
+  task["transitions"].push_back({{"from", previous_state},
+                                 {"to", target_state},
+                                 {"reason", "pr_head_changed"},
+                                 {"source", source},
+                                 {"at", now}});
+  task["updatedAt"] = now;
+  auto response = persist_update(store_, id, task);
+  if (response.status != 200) return response;
+  if (state_changed) response = finalize_label_projection_(id, task, std::move(response));
+  response.body["changed"] = true;
+  response.body["prHead"] = new_head;
+  return response;
+}
+
+FactoryResponse FactoryService::handle_github_pull_request_event(const json& payload) {
+  const auto event = normalize_factory_pull_request_event(payload);
+  if (!event) return {200, {{"ignored", "unsupported_event"}}};
+  if (config_.allowed_repositories.empty() ||
+      std::find(config_.allowed_repositories.begin(), config_.allowed_repositories.end(),
+                event->repository) == config_.allowed_repositories.end())
+    return {200, {{"ignored", "repository_not_allowed"}}};
+
+  std::lock_guard<std::mutex> lk(mutex_);
+  try {
+    auto listed = store_.list_factory_tasks();
+    int matched = 0;
+    int invalidated = 0;
+    int ignored = 0;
+    for (auto& task : listed["tasks"]) {
+      if (!task.is_object() || task.value("repository", std::string{}) != event->repository)
+        continue;
+      if (!task.contains("prNumber") || !task["prNumber"].is_number_integer() ||
+          task["prNumber"].get<int>() != event->pull_request)
+        continue;
+      ++matched;
+      const auto id = task.value("id", std::string{});
+      if (id.empty()) {
+        ++ignored;
+        continue;
+      }
+      const auto result = apply_pr_head_change_locked_(id, task, event->head_sha, "webhook");
+      if (result.status != 200) return result;
+      if (result.body.value("changed", false))
+        ++invalidated;
+      else
+        ++ignored;
+    }
+    return {200,
+            {{"repository", event->repository},
+             {"prNumber", event->pull_request},
+             {"headSha", event->head_sha},
+             {"matched", matched},
+             {"invalidated", invalidated},
+             {"ignored", ignored}}};
+  } catch (const std::exception&) {
+    return failure(503, "factory_unavailable");
+  }
+}
+
+FactoryResponse FactoryService::reconcile_pull_requests() {
+  std::lock_guard<std::mutex> lk(mutex_);
+  int checked = 0;
+  int invalidated = 0;
+  int current = 0;
+  try {
+    auto listed = store_.list_factory_tasks();
+    for (auto& task : listed["tasks"]) {
+      if (!task.is_object() || task.value("completed", false) || task.value("canceled", false))
+        continue;
+      if (!task.contains("prNumber") || !task["prNumber"].is_number_integer()) continue;
+      const int pr_number = task["prNumber"].get<int>();
+      if (pr_number <= 0) continue;
+      if (!task.contains("artifacts") || !task["artifacts"].is_object()) continue;
+      const auto bound = task["artifacts"].value("headSha", std::string{});
+      if (bound.empty() || task.value("artifact", std::string{}) != bound) continue;
+      ++checked;
+      FactoryPullRequestHead readback;
+      try {
+        readback = store_.github_client()->factory_pull_request_head(
+            task.value("repository", std::string{}), pr_number);
+      } catch (const std::exception&) {
+        return failure(503, "factory_pull_request_unavailable");
+      }
+      if (readback.number != pr_number || !valid_commit_sha(readback.head_sha))
+        return failure(503, "factory_pull_request_unavailable");
+      if (readback.head_sha == bound) {
+        ++current;
+        continue;
+      }
+      const auto id = task.value("id", std::string{});
+      if (id.empty()) return failure(503, "factory_persistence_uncertain");
+      const auto result = apply_pr_head_change_locked_(id, task, readback.head_sha, "reconcile");
+      if (result.status != 200) return result;
+      if (result.body.value("changed", false))
+        ++invalidated;
+      else
+        ++current;
+    }
+  } catch (const std::exception&) {
+    return failure(503, "factory_unavailable");
+  }
+  return {200, {{"checked", checked}, {"invalidated", invalidated}, {"current", current}}};
 }
 
 FactoryResponse FactoryService::handle_github_issue_event(const json& payload) {
@@ -2114,6 +2285,16 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
                 reply(response, result.status, result.body);
               });
 
+  server.Post("/v1/factory/reconcile-pull-requests",
+              [service, reply](const httplib::Request&, httplib::Response& response) {
+                if (!service) {
+                  reply(response, 503, {{"error", "factory_unavailable"}});
+                  return;
+                }
+                const auto result = service->reconcile_pull_requests();
+                reply(response, result.status, result.body);
+              });
+
   server.Post("/v1/factory/reconcile-admissions",
               [service, reply](const httplib::Request&, httplib::Response& response) {
                 if (!service) {
@@ -2134,7 +2315,7 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
                 reply(response, result.status, result.body);
               });
 
-  // Combined reconcile runs the five idempotent repair passes in order.
+  // Combined reconcile runs the six idempotent repair passes in order.
   server.Post("/v1/factory/reconcile",
               [service, reply](const httplib::Request&, httplib::Response& response) {
                 if (!service) {
@@ -2156,6 +2337,11 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
                   reply(response, clarifications.status, clarifications.body);
                   return;
                 }
+                const auto pull_requests = service->reconcile_pull_requests();
+                if (pull_requests.status != 200) {
+                  reply(response, pull_requests.status, pull_requests.body);
+                  return;
+                }
                 const auto admissions = service->reconcile_admissions();
                 if (admissions.status != 200) {
                   reply(response, admissions.status, admissions.body);
@@ -2170,6 +2356,7 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
                       {{"intake", intake.body},
                        {"labels", labels.body},
                        {"clarifications", clarifications.body},
+                       {"pullRequests", pull_requests.body},
                        {"admissions", admissions.body},
                        {"outbox", outbox.body}});
               });

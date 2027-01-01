@@ -503,6 +503,48 @@ TEST(FactoryIssueComment, FailsClosedOnTransportMalformedAndInvalidInput) {
                std::runtime_error);
 }
 
+TEST(FactoryPullRequestHead, ParsesCurrentHeadAndFailsClosed) {
+  class HeadClient : public CurlGitHubClient {
+   public:
+    HeadClient() : CurlGitHubClient("example/control", "test-token") {}
+    mutable std::string requested_url;
+    Response get_response{200, R"({"state":"open","head":{"sha":"abcdef1234567890"}})", ""};
+
+   protected:
+    Response do_get(const std::string& url) const override {
+      requested_url = url;
+      return get_response;
+    }
+  } client;
+  const auto readback = client.factory_pull_request_head("example/control", 42);
+  EXPECT_EQ(readback.number, 42);
+  EXPECT_EQ(readback.head_sha, "abcdef1234567890");
+  EXPECT_EQ(readback.state, "open");
+  EXPECT_NE(client.requested_url.find("/repos/example/control/pulls/42"), std::string::npos);
+
+  class FailureClient : public CurlGitHubClient {
+   public:
+    FailureClient() : CurlGitHubClient("example/control", "test-token") {}
+    Response get_response{500, "{}", ""};
+
+   protected:
+    Response do_get(const std::string&) const override { return get_response; }
+  } failure;
+  EXPECT_THROW(failure.factory_pull_request_head("example/control", 42), std::runtime_error);
+  EXPECT_THROW(failure.factory_pull_request_head("bad repo", 42), std::invalid_argument);
+  EXPECT_THROW(failure.factory_pull_request_head("example/control", 0), std::invalid_argument);
+
+  class MalformedClient : public CurlGitHubClient {
+   public:
+    MalformedClient() : CurlGitHubClient("example/control", "test-token") {}
+    Response get_response{200, R"({"state":"open","head":{}})", ""};
+
+   protected:
+    Response do_get(const std::string&) const override { return get_response; }
+  } malformed;
+  EXPECT_THROW(malformed.factory_pull_request_head("example/control", 42), std::runtime_error);
+}
+
 TEST(FactoryIssueReadback, FailsClosedOnTransportAndMalformedResponse) {
   class FailureClient : public CurlGitHubClient {
    public:

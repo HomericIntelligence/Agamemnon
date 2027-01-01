@@ -401,6 +401,7 @@ int main() {
           const auto intake = factory->reconcile_intake();
           const auto labels = factory->reconcile_labels();
           const auto clarifications = factory->reconcile_clarifications();
+          const auto pull_requests = factory->reconcile_pull_requests();
           const auto admissions = factory->reconcile_admissions();
           const auto outbox = factory->reconcile_outbox();
           if (intake.status == 200 && intake.body.value("admitted", 0) > 0)
@@ -412,6 +413,9 @@ int main() {
           if (clarifications.status == 200 && clarifications.body.value("published", 0) > 0)
             std::cout << "[agamemnon] factory clarification reconcile published "
                       << clarifications.body.value("published", 0) << "\n";
+          if (pull_requests.status == 200 && pull_requests.body.value("invalidated", 0) > 0)
+            std::cout << "[agamemnon] factory pull request reconcile invalidated "
+                      << pull_requests.body.value("invalidated", 0) << "\n";
           if (admissions.status == 200 && admissions.body.value("admitted", 0) > 0)
             std::cout << "[agamemnon] factory admission reconcile admitted "
                       << admissions.body.value("admitted", 0) << "\n";

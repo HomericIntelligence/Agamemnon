@@ -19,7 +19,7 @@ The factory is enabled when Agamemnon has a GitHub client (`GITHUB_TOKEN` and
 | `AGAMEMNON_FACTORY_REPOS` | empty | Comma-separated allowlist of canonical `owner/repository` values; empty rejects all intake |
 | `AGAMEMNON_FACTORY_MERGE_IDENTITY` | empty | Auto-merge actor the merge gate expects; empty denies auto-merge ownership |
 | `AGAMEMNON_FACTORY_REMEDIATION_BUDGET` | `3` | Content-remediation rounds per stage before routing to `state:needs-human` |
-| `AGAMEMNON_FACTORY_RECONCILE_SEC` | `15` | Background intake/label/clarification/admission/outbox reconciliation interval in seconds; `0` disables it |
+| `AGAMEMNON_FACTORY_RECONCILE_SEC` | `15` | Background intake/label/clarification/pull-request/admission/outbox reconciliation interval in seconds; `0` disables it |
 
 Factory routes use the existing API authentication (`Authorization: Bearer` or
 `X-API-Key`).
@@ -53,6 +53,17 @@ or out-of-order webhook events cannot strand eligible work. Scanning is bounded
 to open issues, skips pull requests, ignores ineligible or malformed issues,
 and reports `503 factory_intake_unavailable` on GitHub enumeration failure.
 
+Pull request head changes are detected two ways. Signed `pull_request`
+webhooks (`opened`, `reopened`, `synchronize`, `edited`, or `closed`) trigger
+the same idempotent head-change handler, and
+`/v1/factory/reconcile-pull-requests` polls current PR heads for tasks bound to
+a `prNumber`. A new head updates the task's `headSha` and stage artifact,
+invalidates implementation approval, releases any claim bound to the old head,
+and reopens admission for fresh implementation review; a task previously in
+`state:implementation-go` returns to `state:plan-go` with transition reason
+`pr_head_changed`. Repeated events are no-ops, completed tasks are ignored, and
+readback failure returns `503 factory_pull_request_unavailable`.
+
 Work routes to roles as follows: research states to the research pool, plan
 states to the plan pool, `state:plan-go` to implementation, and
 `state:implementation-go` to drive-green. Rework routes by finding scope:
@@ -84,10 +95,11 @@ rework invalidates affected downstream approvals.
 | `POST /v1/factory/reconcile-intake` | Poll open issues for missed or out-of-order intake events |
 | `POST /v1/factory/reconcile-labels` | Retry label projection and readback |
 | `POST /v1/factory/reconcile-clarifications` | Retry publishing pending clarification questions to their issue |
+| `POST /v1/factory/reconcile-pull-requests` | Poll PR heads and invalidate approvals for changed heads |
 | `POST /v1/factory/reconcile-admissions` | Admit label-confirmed pending tasks |
 | `POST /v1/factory/reconcile-outbox` | Dispatch pending admission outbox entries |
-| `POST /v1/factory/reconcile` | Run intake, labels, clarifications, admissions, and outbox reconciliation in order |
-| `POST /v1/github/webhook` | Accept signed GitHub issues events for intake |
+| `POST /v1/factory/reconcile` | Run intake, labels, clarifications, pull-request, admissions, and outbox reconciliation in order |
+| `POST /v1/github/webhook` | Accept signed GitHub issues and pull_request events |
 
 ## Operator controls
 
@@ -133,8 +145,13 @@ dispatch, and records the requester, role, reason, artifact, and generation.
 
 ## Verdicts and merge receipts
 
-A verdict binds to the current research digest, plan digest, or exact PR head.
-`verdictId` is durable: an identical retry replays the recorded outcome, a
+Recording a `pr-head` artifact requires a positive `prNumber`; the task
+persists that binding and rejects a different PR number with
+`409 pr_number_mismatch`. A verdict binds to the current research digest, plan
+digest, or exact PR head. An external push, rebase, or base change updates the
+bound head and invalidates implementation approval so a stale head cannot be
+approved or merged. `verdictId` is durable: an identical retry replays the
+recorded outcome, a
 changed payload with the same id returns `409 verdict_conflict`, and a second
 verdict for the same stage/attempt/artifact returns `409 duplicate_verdict`.
 Verdict records persist `verdictId`, `kind`, `stage`, `generation`, `attempt`,
@@ -153,7 +170,9 @@ A merge receipt requires valid `mergedSha` and `prHead` commit SHAs,
 the current generation and lease. The task must be in `state:implementation-go`
 with implementation approval, the artifact and `headSha` must equal `prHead`,
 and deterministic low-risk policy must allow the change; model escalation or
-high-risk paths require `humanApproved`. Before recording, Agamemnon reads back
+high-risk paths require `humanApproved`. The receipt `prNumber` must match any
+PR already bound to the task; mismatch returns `409 pr_number_mismatch`.
+Before recording, Agamemnon reads back
 the current PR head, required checks, review threads, approvals, signatures,
 merge queue use, and auto-merge ownership; readback failure or denial fails
 closed. It also reads back the source issue and requires it to be closed before

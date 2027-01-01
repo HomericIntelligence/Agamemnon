@@ -183,4 +183,38 @@ std::optional<FactoryIssueEvent> normalize_factory_issue_event(const nlohmann::j
   return event;
 }
 
+std::optional<FactoryPullRequestEvent> normalize_factory_pull_request_event(
+    const nlohmann::json& payload) {
+  using json = nlohmann::json;
+  if (!payload.is_object() || !payload.contains("action") || !payload["action"].is_string())
+    return std::nullopt;
+  const std::string action = payload["action"].get<std::string>();
+  static const std::array<std::string_view, 5> kActions = {"opened", "reopened", "synchronize",
+                                                           "edited", "closed"};
+  if (std::find(kActions.begin(), kActions.end(), action) == kActions.end()) return std::nullopt;
+  if (!payload.contains("repository") || !payload["repository"].is_object() ||
+      !payload["repository"].contains("full_name") ||
+      !payload["repository"]["full_name"].is_string() || !payload.contains("pull_request") ||
+      !payload["pull_request"].is_object())
+    return std::nullopt;
+  const auto& pull_request = payload["pull_request"];
+  if (!pull_request.contains("number") || !pull_request["number"].is_number_integer() ||
+      pull_request["number"].get<int>() <= 0 || !pull_request.contains("head") ||
+      !pull_request["head"].is_object() || !pull_request["head"].contains("sha") ||
+      !pull_request["head"]["sha"].is_string())
+    return std::nullopt;
+  const std::string head_sha = pull_request["head"]["sha"].get<std::string>();
+  if (head_sha.size() < 7 || head_sha.size() > 64 ||
+      !std::all_of(head_sha.begin(), head_sha.end(), [](unsigned char c) {
+        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+      }))
+    return std::nullopt;
+  FactoryPullRequestEvent event;
+  event.action = action;
+  event.repository = payload["repository"]["full_name"].get<std::string>();
+  event.pull_request = pull_request["number"].get<int>();
+  event.head_sha = head_sha;
+  return event;
+}
+
 }  // namespace agamemnon
