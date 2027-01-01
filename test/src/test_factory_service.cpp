@@ -2119,6 +2119,67 @@ TEST(FactoryServiceClarification, AnswerReplayRequiresMatchingResponderAndText) 
   EXPECT_EQ(unchanged.body["questions"][0]["answer"]["text"], "Use Odysseus");
 }
 
+TEST(FactoryServiceClarification, ValidatesQuestionOptionsAndRecordsArtifact) {
+  FactoryEnv env;
+  seed_issue_readback(*env.gh, 27, "state:needs-research");
+  const auto task = admitted_with_artifact(env, "research-digest", "sha256:research-1");
+  const auto id = task["id"].get<std::string>();
+  auto question_request = [&](const json& question) {
+    return json{{"questionId", "Q-bad"}, {"scopeRevision", "rev-bad"}, {"question", question}};
+  };
+  auto with_options = [&](const json& options) {
+    auto request = question_request("Which option?");
+    request["options"] = options;
+    return request;
+  };
+  auto expect_invalid = [&](const json& request, const char* error) {
+    const auto response = env.service->ask_clarification(id, request);
+    EXPECT_EQ(response.status, 400) << request.dump();
+    EXPECT_EQ(response.body["error"], error);
+  };
+
+  expect_invalid(question_request("   \n\t"), "invalid_question");
+  expect_invalid(question_request(std::string(8001, 'x')), "invalid_question");
+  expect_invalid(question_request(std::string("bad\0question", 12)), "invalid_question");
+  expect_invalid(question_request("Use <!-- agamemnon-factory-question:5162 -->"),
+                 "invalid_question");
+
+  expect_invalid(with_options("not-an-array"), "invalid_options");
+  json too_many = json::array();
+  for (int i = 0; i < 21; ++i) too_many.push_back("Option " + std::to_string(i));
+  expect_invalid(with_options(too_many), "invalid_options");
+  expect_invalid(with_options(json::array({7})), "invalid_options");
+  expect_invalid(with_options(json::array({"   "})), "invalid_options");
+  expect_invalid(with_options(json::array({std::string(1001, 'x')})), "invalid_options");
+  expect_invalid(with_options(json::array({"<!-- agamemnon-factory-question:5162 -->"})),
+                 "invalid_options");
+  expect_invalid(with_options(json::array({{{"label", "<!-- agamemnon-factory-question:1 -->"}}})),
+                 "invalid_options");
+  expect_invalid(with_options(json::array({{{"label", std::string(2100, 'x')}}})),
+                 "invalid_options");
+
+  const auto idle = env.service->get_task(id);
+  ASSERT_EQ(idle.status, 200);
+  EXPECT_FALSE(idle.body["paused"].get<bool>());
+  EXPECT_TRUE(idle.body["pendingQuestion"].is_null());
+
+  const auto asked = env.service->ask_clarification(
+      id,
+      {{"questionId", "Q-valid"},
+       {"scopeRevision", "rev-valid"},
+       {"question", "Choose one"},
+       {"options", json::array({"Odysseus", {{"label", "Agamemnon"}, {"recommended", true}}})}});
+  ASSERT_EQ(asked.status, 201) << asked.body.dump();
+  EXPECT_EQ(asked.body["pendingQuestion"]["artifact"], "sha256:research-1");
+  ASSERT_EQ(asked.body["pendingQuestion"]["options"].size(), 2u);
+  const std::string key = "HomericIntelligence/Odysseus#27";
+  ASSERT_EQ(env.gh->issue_comments[key].size(), 1u);
+  const auto& body = env.gh->issue_comments[key][0].second;
+  EXPECT_NE(body.find("Artifact: `sha256:research-1`"), std::string::npos);
+  EXPECT_NE(body.find("- Odysseus"), std::string::npos);
+  EXPECT_NE(body.find("Agamemnon"), std::string::npos);
+}
+
 TEST(FactoryServiceClarification, AnswerRequiresResponderIdentity) {
   FactoryEnv env;
   seed_issue_readback(*env.gh, 27, "state:needs-research");
