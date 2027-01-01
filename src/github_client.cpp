@@ -633,6 +633,64 @@ std::string CurlGitHubClient::ensure_factory_issue_comment(const std::string& re
   return std::to_string(parsed["id"].get<long long>());
 }
 
+int CurlGitHubClient::ensure_factory_child_issue(const std::string& repository,
+                                                 const std::string& marker,
+                                                 const std::string& title, const std::string& body,
+                                                 const std::string& state_label,
+                                                 const std::string& assignee) {
+  validate_github_repository_slug(repository);
+  if (marker.empty() || title.empty() || body.empty() || state_label != "state:needs-plan" ||
+      assignee.empty())
+    throw std::invalid_argument("invalid GitHub child issue request");
+  const std::string issues_url = "https://api.github.com/repos/" + repository + "/issues";
+  int page = 1;
+  while (true) {
+    const Response response =
+        do_get(issues_url + "?state=all&labels=agamemnon-factory-child&per_page=100&page=" +
+               std::to_string(page));
+    if (response.status != 200)
+      throw std::runtime_error("GitHub ensure_factory_child_issue HTTP " +
+                               std::to_string(response.status));
+    json parsed;
+    try {
+      parsed = json::parse(response.body);
+    } catch (...) {
+      throw std::runtime_error("GitHub ensure_factory_child_issue: malformed JSON response");
+    }
+    if (!parsed.is_array())
+      throw std::runtime_error("GitHub ensure_factory_child_issue: expected array");
+    if (parsed.empty()) break;
+    for (const auto& item : parsed) {
+      if (!item.is_object() || !item.contains("number") || !item["number"].is_number_integer() ||
+          item["number"].get<int>() <= 0 || !item.contains("body") || !item["body"].is_string())
+        throw std::runtime_error("GitHub ensure_factory_child_issue: malformed issue");
+      if (item.contains("pull_request")) continue;
+      if (item["body"].get<std::string>().find(marker) != std::string::npos)
+        return item["number"].get<int>();
+    }
+    if (parsed.size() < 100) break;
+    ++page;
+  }
+  const json payload = {{"title", title},
+                        {"body", body},
+                        {"labels", json::array({state_label, "agamemnon-factory-child"})},
+                        {"assignees", json::array({assignee})}};
+  const Response created = do_post(issues_url, payload.dump());
+  if (created.status != 201)
+    throw std::runtime_error("GitHub ensure_factory_child_issue HTTP " +
+                             std::to_string(created.status));
+  json parsed;
+  try {
+    parsed = json::parse(created.body);
+  } catch (...) {
+    throw std::runtime_error("GitHub ensure_factory_child_issue: malformed response");
+  }
+  if (!parsed.is_object() || !parsed.contains("number") || !parsed["number"].is_number_integer() ||
+      parsed["number"].get<int>() <= 0)
+    throw std::runtime_error("GitHub ensure_factory_child_issue: malformed response");
+  return parsed["number"].get<int>();
+}
+
 MergeGateReadback CurlGitHubClient::factory_merge_gate_readback(const std::string& repository,
                                                                 int pull_request,
                                                                 const std::string& head_sha) {

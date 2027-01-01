@@ -136,6 +136,21 @@ class IGitHubClient {
     (void)body;
     throw std::runtime_error("factory issue comment publication is unsupported");
   }
+  /// Ensures exactly one child issue containing marker exists and returns its
+  /// issue number. Implementations search existing child issues before
+  /// creating a new issue assigned to the factory identity.
+  virtual int ensure_factory_child_issue(const std::string& repository, const std::string& marker,
+                                         const std::string& title, const std::string& body,
+                                         const std::string& state_label,
+                                         const std::string& assignee) {
+    (void)repository;
+    (void)marker;
+    (void)title;
+    (void)body;
+    (void)state_label;
+    (void)assignee;
+    throw std::runtime_error("factory child issue publication is unsupported");
+  }
   /// Reads current-head merge gates from GitHub. Transport, GraphQL, rules,
   /// protection, or event uncertainty must throw so callers fail closed.
   virtual MergeGateReadback factory_merge_gate_readback(const std::string& repository,
@@ -311,6 +326,25 @@ class MockGitHubClient : public IGitHubClient {
     return id;
   }
 
+  int ensure_factory_child_issue(const std::string& repository, const std::string& marker,
+                                 const std::string& title, const std::string& body,
+                                 const std::string& state_label,
+                                 const std::string& assignee) override {
+    calls.push_back({"ensure_factory_child_issue", repository, marker, title});
+    ++factory_child_issue_calls;
+    if (fail_factory_child_issue || (fail_factory_child_issue_at_call > 0 &&
+                                     factory_child_issue_calls == fail_factory_child_issue_at_call))
+      throw std::runtime_error("simulated GitHub child issue failure");
+    for (const auto& [existing_marker, issue] : created_child_issues) {
+      if (existing_marker == marker) return issue.at("number").get<int>();
+    }
+    const int number = ++next_issue_number_;
+    created_child_issues[marker] = {{"number", number},     {"repository", repository},
+                                    {"title", title},       {"body", body},
+                                    {"label", state_label}, {"assignee", assignee}};
+    return number;
+  }
+
   /// Seeded labels keyed by "owner/name#issue".
   std::unordered_map<std::string, std::vector<std::string>> issue_labels;
   /// When set, apply_issue_labels reports these labels instead of what it wrote
@@ -327,6 +361,10 @@ class MockGitHubClient : public IGitHubClient {
   bool fail_factory_pull_request_read = false;
   std::unordered_map<std::string, std::vector<std::pair<std::string, std::string>>> issue_comments;
   bool fail_factory_issue_comment = false;
+  std::unordered_map<std::string, json> created_child_issues;
+  bool fail_factory_child_issue = false;
+  int fail_factory_child_issue_at_call = 0;
+  int factory_child_issue_calls = 0;
 
   /// Seed data: map label -> list of full issue JSON objects (with "body" field).
   std::unordered_map<std::string, std::vector<json>> seed_issues;
@@ -384,6 +422,10 @@ class CurlGitHubClient : public IGitHubClient {
   std::string ensure_factory_issue_comment(const std::string& repository, int issue,
                                            const std::string& marker,
                                            const std::string& body) override;
+  int ensure_factory_child_issue(const std::string& repository, const std::string& marker,
+                                 const std::string& title, const std::string& body,
+                                 const std::string& state_label,
+                                 const std::string& assignee) override;
   json graphql(const std::string& query, const json& variables) override;
   json import_work_issue(const std::string& owner, const std::string& name, int number,
                          ImportContext& context) override;

@@ -97,7 +97,7 @@ rework invalidates affected downstream approvals.
 | `POST /v1/factory/reconcile-clarifications` | Retry publishing pending clarification questions to their issue |
 | `POST /v1/factory/reconcile-pull-requests` | Poll PR heads and invalidate approvals for changed heads |
 | `POST /v1/factory/reconcile-admissions` | Admit label-confirmed pending tasks |
-| `POST /v1/factory/reconcile-outbox` | Dispatch pending admission outbox entries |
+| `POST /v1/factory/reconcile-outbox` | Dispatch pending admission and child issue outbox entries |
 | `POST /v1/factory/reconcile` | Run intake, labels, clarifications, pull-request, admissions, and outbox reconciliation in order |
 | `POST /v1/github/webhook` | Accept signed GitHub issues and pull_request events |
 
@@ -142,6 +142,27 @@ request, transition, and outbox record before dispatch.
 An `escalation` request requires a bounded non-empty `reason` and routes the
 task to `state:needs-human`, releases the claim, cancels pending admission
 dispatch, and records the requester, role, reason, artifact, and generation.
+
+`split` and `child` requests require `requestedStage` `state:needs-plan` and
+`requestedRole` `plan`, plus a bounded `children` array of one to twenty child
+specs. Each child spec has a non-empty single-line `title` (at most 256
+characters), optional `body` (at most 8000 characters), and optional validated
+`baseBranch`. Marker comments are reserved for Agamemnon and are rejected in
+child text. Each child issue is created in the parent task's allowlisted
+repository, assigned to the configured factory assignee, and labeled
+`state:needs-plan` with the `agamemnon-factory-child` provenance label. The
+parent task state and claim remain unchanged so its current slice can finish
+normally; child issues enter factory intake like any other issue. Creation is
+durable and idempotent through a per-child marker in the issue body: GitHub
+failures leave the outbox entry `pending` with `lastError`, retried by
+`/v1/factory/reconcile-outbox` and on replay of the same request `id` without
+duplicating issues. `split` records a `split_requested` transition and `child`
+records `child_requested`. Malformed or missing children return
+`400 missing_children` or `400 invalid_child_spec`; another child stage returns
+`400 invalid_child_stage`; repository, issue, or parent task mismatches return
+`409 request_identity_mismatch`; an unconfigured assignee returns
+`503 factory_child_unavailable`; and a non-allowlisted repository returns
+`409 repository_not_allowed`.
 
 ## Verdicts and merge receipts
 
