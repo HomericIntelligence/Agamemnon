@@ -288,6 +288,7 @@ TEST(FactoryMergeGateReadback, ReadsCurrentHeadChecksRulesSignaturesQueueAndAuto
   } client;
   const std::string head(40, 'a');
   const std::string merged(40, 'b');
+  const std::string base(40, 'c');
   nlohmann::json contexts = {
       {"pageInfo", {{"hasNextPage", false}}},
       {"nodes",
@@ -307,6 +308,7 @@ TEST(FactoryMergeGateReadback, ReadsCurrentHeadChecksRulesSignaturesQueueAndAuto
       {"state", "MERGED"},
       {"headRefOid", head},
       {"baseRefName", "main"},
+      {"baseRefOid", base},
       {"mergeCommit", {{"oid", merged}}},
       {"author", {{"login", "pr-author"}}},
   };
@@ -319,6 +321,7 @@ TEST(FactoryMergeGateReadback, ReadsCurrentHeadChecksRulesSignaturesQueueAndAuto
   pr["commits"] = {{"nodes", nlohmann::json::array({{{"commit", commit}}})}};
   client.post_response.body =
       nlohmann::json({{"data", {{"repository", {{"pullRequest", pr}}}}}}).dump();
+  const std::string valid_post_body = client.post_response.body;
   client.rules_response.body =
       nlohmann::json::array(
           {{{"type", "required_signatures"}, {"parameters", nullptr}},
@@ -347,6 +350,8 @@ TEST(FactoryMergeGateReadback, ReadsCurrentHeadChecksRulesSignaturesQueueAndAuto
   const auto readback = client.factory_merge_gate_readback("example/control", 7, head);
   EXPECT_TRUE(readback.merged);
   EXPECT_EQ(readback.head_sha, head);
+  EXPECT_EQ(readback.base_ref, "main");
+  EXPECT_EQ(readback.base_sha, base);
   EXPECT_EQ(readback.merge_commit_sha, merged);
   EXPECT_EQ(readback.required_checks, (std::vector<std::string>{"lint", "legacy"}));
   EXPECT_TRUE(readback.checks_complete);
@@ -377,6 +382,12 @@ TEST(FactoryMergeGateReadback, ReadsCurrentHeadChecksRulesSignaturesQueueAndAuto
   EXPECT_THROW(client.factory_merge_gate_readback("example/control", 7, head), std::runtime_error);
   client.gitmodules_response = {404, "{}", ""};
   EXPECT_NO_THROW(client.factory_merge_gate_readback("example/control", 7, head));
+
+  auto missing_base_sha = nlohmann::json::parse(valid_post_body);
+  missing_base_sha["data"]["repository"]["pullRequest"].erase("baseRefOid");
+  client.post_response.body = missing_base_sha.dump();
+  EXPECT_THROW(client.factory_merge_gate_readback("example/control", 7, head), std::runtime_error);
+  client.post_response.body = valid_post_body;
 }
 
 TEST(FactoryMergeGateReadback, FailsClosedOnTransportAndHeadMismatch) {

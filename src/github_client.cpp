@@ -729,6 +729,7 @@ query($owner: String!, $name: String!, $number: Int!) {
       state
       headRefOid
       baseRefName
+      baseRefOid
       mergeCommit { oid }
       author { login }
       reviewThreads(first: 100) {
@@ -796,11 +797,12 @@ query($owner: String!, $name: String!, $number: Int!) {
   result.head_sha = str(pr, "headRefOid");
   result.state = str(pr, "state");
   result.base_ref = str(pr, "baseRefName");
+  result.base_sha = str(pr, "baseRefOid");
   result.merged = boolean(pr, "merged");
   if (pr.contains("mergeCommit") && pr["mergeCommit"].is_object())
     result.merge_commit_sha = str(pr["mergeCommit"], "oid");
-  if (result.head_sha.empty() || result.base_ref.empty())
-    throw std::runtime_error("GitHub merge gate readback missing head or base ref");
+  if (result.head_sha.empty() || result.base_ref.empty() || result.base_sha.empty())
+    throw std::runtime_error("GitHub merge gate readback missing head, base ref, or base SHA");
   if (!head_sha.empty() && result.head_sha != head_sha)
     throw std::runtime_error("GitHub merge gate readback head mismatch");
 
