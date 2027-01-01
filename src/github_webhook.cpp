@@ -217,4 +217,140 @@ std::optional<FactoryPullRequestEvent> normalize_factory_pull_request_event(
   return event;
 }
 
+std::optional<FactoryIssueCommentEvent> normalize_factory_issue_comment_event(
+    const nlohmann::json& payload) {
+  using json = nlohmann::json;
+  if (!payload.is_object() || !payload.contains("action") || !payload["action"].is_string())
+    return std::nullopt;
+  const auto action = payload["action"].get<std::string>();
+  if (action != "created") return std::nullopt;
+  if (!payload.contains("repository") || !payload["repository"].is_object() ||
+      !payload["repository"].contains("full_name") ||
+      !payload["repository"]["full_name"].is_string() || !payload.contains("issue") ||
+      !payload["issue"].is_object() || !payload["issue"].contains("number") ||
+      !payload["issue"]["number"].is_number_integer() || !payload.contains("comment") ||
+      !payload["comment"].is_object())
+    return std::nullopt;
+  const auto& comment = payload["comment"];
+  if (!comment.contains("body") || !comment["body"].is_string() ||
+      !comment.contains("author_association") || !comment["author_association"].is_string() ||
+      !comment.contains("user") || !comment["user"].is_object() ||
+      !comment["user"].contains("login") || !comment["user"]["login"].is_string())
+    return std::nullopt;
+  const int issue = payload["issue"]["number"].get<int>();
+  const auto repository = payload["repository"]["full_name"].get<std::string>();
+  const auto login = comment["user"]["login"].get<std::string>();
+  const auto association = comment["author_association"].get<std::string>();
+  if (issue <= 0 || repository.empty() || login.empty() || association.empty()) return std::nullopt;
+  FactoryIssueCommentEvent event;
+  event.action = action;
+  event.repository = repository;
+  event.issue = issue;
+  event.body = comment["body"].get<std::string>();
+  event.author_login = login;
+  event.author_association = association;
+  return event;
+}
+
+namespace {
+
+constexpr std::string_view kClarificationAnswerHeading = "### Factory clarification answer";
+
+std::string trim_comment_text(std::string_view value) {
+  std::size_t begin = 0;
+  std::size_t end = value.size();
+  while (begin < end && std::isspace(static_cast<unsigned char>(value[begin]))) ++begin;
+  while (end > begin && std::isspace(static_cast<unsigned char>(value[end - 1]))) --end;
+  return std::string(value.substr(begin, end - begin));
+}
+
+std::string strip_backticks(std::string value) {
+  value = trim_comment_text(value);
+  if (value.size() >= 2 && value.front() == '`' && value.back() == '`')
+    return trim_comment_text(std::string_view(value).substr(1, value.size() - 2));
+  return value;
+}
+
+bool parse_bool_text(std::string value, bool* result) {
+  value = strip_backticks(std::move(value));
+  for (auto& c : value) c = static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+  if (value == "true") {
+    *result = true;
+    return true;
+  }
+  if (value == "false") {
+    *result = false;
+    return true;
+  }
+  return false;
+}
+
+}  // namespace
+
+std::optional<FactoryClarificationAnswerComment> parse_factory_clarification_answer_comment(
+    std::string_view body) {
+  std::vector<std::string> lines;
+  std::size_t start = 0;
+  while (start <= body.size()) {
+    const auto next = body.find('\n', start);
+    auto line = std::string(
+        body.substr(start, next == std::string_view::npos ? std::string::npos : next - start));
+    if (!line.empty() && line.back() == '\r') line.pop_back();
+    lines.push_back(std::move(line));
+    if (next == std::string_view::npos) break;
+    start = next + 1;
+  }
+
+  int heading_index = -1;
+  for (int i = 0; i < static_cast<int>(lines.size()); ++i) {
+    if (trim_comment_text(lines[static_cast<std::size_t>(i)]) != kClarificationAnswerHeading)
+      continue;
+    if (heading_index >= 0) return std::nullopt;
+    heading_index = i;
+  }
+  if (heading_index < 0) return std::nullopt;
+
+  FactoryClarificationAnswerComment answer;
+  bool has_question = false;
+  bool has_scope = false;
+  bool has_changes = false;
+  std::vector<std::string> answer_lines;
+  for (std::size_t i = static_cast<std::size_t>(heading_index + 1); i < lines.size(); ++i) {
+    const auto trimmed = trim_comment_text(lines[i]);
+    if (trimmed.starts_with("Question ID:")) {
+      if (has_question) return std::nullopt;
+      answer.question_id = strip_backticks(trimmed.substr(std::string_view("Question ID:").size()));
+      if (answer.question_id.empty()) return std::nullopt;
+      has_question = true;
+      continue;
+    }
+    if (trimmed.starts_with("Scope revision:")) {
+      if (has_scope) return std::nullopt;
+      answer.scope_revision =
+          strip_backticks(trimmed.substr(std::string_view("Scope revision:").size()));
+      if (answer.scope_revision.empty()) return std::nullopt;
+      has_scope = true;
+      continue;
+    }
+    if (trimmed.starts_with("Changes requirements:")) {
+      if (has_changes) return std::nullopt;
+      if (!parse_bool_text(trimmed.substr(std::string_view("Changes requirements:").size()),
+                           &answer.changes_requirements))
+        return std::nullopt;
+      has_changes = true;
+      continue;
+    }
+    answer_lines.push_back(lines[i]);
+  }
+  if (!has_question || !has_scope) return std::nullopt;
+  std::string text;
+  for (const auto& line : answer_lines) {
+    if (!text.empty()) text.push_back('\n');
+    text += line;
+  }
+  answer.answer = trim_comment_text(text);
+  if (answer.answer.empty()) return std::nullopt;
+  return answer;
+}
+
 }  // namespace agamemnon

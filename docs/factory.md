@@ -99,7 +99,7 @@ rework invalidates affected downstream approvals.
 | `POST /v1/factory/reconcile-admissions` | Admit label-confirmed pending tasks |
 | `POST /v1/factory/reconcile-outbox` | Dispatch pending admission and child issue outbox entries |
 | `POST /v1/factory/reconcile` | Run intake, labels, clarifications, pull-request, admissions, and outbox reconciliation in order |
-| `POST /v1/github/webhook` | Accept signed GitHub issues and pull_request events |
+| `POST /v1/github/webhook` | Accept signed GitHub issues, pull_request, and issue_comment events |
 
 ## Operator controls
 
@@ -239,3 +239,18 @@ clarification-only answer resumes the saved stage. An answer with
 approvals, marks earlier question records superseded, and retains the task as
 paused when ineligible. Late answers to superseded questions return
 `409 question_not_pending`.
+
+Clarification answers may also arrive as signed GitHub `issue_comment` webhook
+events. Only a newly created comment authored by a repository `OWNER`,
+`MEMBER`, or `COLLABORATOR` is considered; comments authored by the configured
+factory identity or carrying the factory question marker are ignored. The
+published question comment includes the exact reply template. A reply is
+recognized only when it contains the `### Factory clarification answer` heading
+with `Question ID:` and `Scope revision:` metadata matching the pending
+question, optional `Changes requirements:` (`true` or `false`, default
+`false`), and non-empty answer text. The comment author login becomes the
+validated `responder`, and the answer is applied through the same idempotent
+answer admission, issue-eligibility readback, replay, and supersession checks
+as the authenticated API route. Unrelated, malformed, unauthorized, or
+ineligible answer comments are ignored without resuming paused work; webhook
+delivery failures return `503` so GitHub retries.

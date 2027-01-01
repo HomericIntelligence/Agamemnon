@@ -151,6 +151,17 @@ json issue_payload(const std::vector<std::string>& labels,
             {"updated_at", "2026-12-29T00:00:00Z"}}}};
 }
 
+json issue_comment_payload(const std::string& body, const std::string& login = "operator-1",
+                           const std::string& association = "MEMBER",
+                           const std::string& action = "created", int issue = 27,
+                           const std::string& repository = "HomericIntelligence/Odysseus") {
+  return {{"action", action},
+          {"repository", {{"full_name", repository}}},
+          {"issue", {{"number", issue}}},
+          {"comment",
+           {{"body", body}, {"author_association", association}, {"user", {{"login", login}}}}}};
+}
+
 std::string signed_body_hmac(std::string_view secret, std::string_view body) {
   unsigned int length = 0;
   unsigned char digest[EVP_MAX_MD_SIZE];
@@ -2141,6 +2152,178 @@ TEST(FactoryServiceClarification, AnswerRequiresResponderIdentity) {
   EXPECT_EQ(answered.body["questions"][0]["answer"]["responder"], "operator-1");
 }
 
+TEST(FactoryServiceClarification, GitHubAnswerCommentResumesAndReplaysIdempotently) {
+  FactoryEnv env;
+  seed_issue_readback(*env.gh, 27, "state:needs-research");
+  const auto task = admitted_with_artifact(env, "research-digest", "sha256:research-1");
+  const auto id = task["id"].get<std::string>();
+  const auto asked = env.service->ask_clarification(
+      id, {{"questionId", "Q-1"}, {"scopeRevision", "rev-1"}, {"question", "Which repository?"}});
+  ASSERT_EQ(asked.status, 201) << asked.body.dump();
+  const std::string issue_key = "HomericIntelligence/Odysseus#27";
+  ASSERT_EQ(env.gh->issue_comments[issue_key].size(), 1u);
+  EXPECT_NE(env.gh->issue_comments[issue_key][0].second.find("### Factory clarification answer"),
+            std::string::npos);
+
+  const std::string body =
+      "### Factory clarification answer\n"
+      "Question ID: `Q-1`\n"
+      "Scope revision: `rev-1`\n"
+      "Changes requirements: `false`\n\n"
+      "Use Odysseus\n";
+  const auto payload = issue_comment_payload(body, "operator-1", "MEMBER");
+  const auto answered = env.service->handle_github_issue_comment_event(payload);
+  ASSERT_EQ(answered.status, 200) << answered.body.dump();
+  EXPECT_TRUE(answered.body["answered"].get<bool>());
+  EXPECT_EQ(answered.body["taskId"], id);
+  EXPECT_EQ(answered.body["questionId"], "Q-1");
+
+  const auto current = env.service->get_task(id);
+  ASSERT_EQ(current.status, 200) << current.body.dump();
+  EXPECT_FALSE(current.body["paused"].get<bool>());
+  EXPECT_TRUE(current.body["pendingQuestion"].is_null());
+  EXPECT_TRUE(current.body["pendingAdmission"].get<bool>());
+  ASSERT_EQ(current.body["questions"].size(), 1u);
+  const auto& answer = current.body["questions"][0]["answer"];
+  EXPECT_EQ(answer["responder"], "operator-1");
+  EXPECT_EQ(answer["text"], "Use Odysseus");
+  EXPECT_FALSE(answer["changesRequirements"].get<bool>());
+  EXPECT_EQ(current.body["questions"][0]["outcome"], "resumed");
+
+  const auto replay = env.service->handle_github_issue_comment_event(payload);
+  ASSERT_EQ(replay.status, 200) << replay.body.dump();
+  EXPECT_TRUE(replay.body["answered"].get<bool>());
+  const auto after_replay = env.service->get_task(id);
+  ASSERT_EQ(after_replay.status, 200);
+  EXPECT_EQ(after_replay.body["questions"].size(), 1u);
+  EXPECT_EQ(after_replay.body["questions"][0]["answer"]["text"], "Use Odysseus");
+
+  const std::string changed_body =
+      "### Factory clarification answer\n"
+      "Question ID: `Q-1`\n"
+      "Scope revision: `rev-1`\n\n"
+      "Use Agamemnon\n";
+  const auto changed =
+      env.service->handle_github_issue_comment_event(issue_comment_payload(changed_body));
+  ASSERT_EQ(changed.status, 200) << changed.body.dump();
+  EXPECT_EQ(changed.body["ignored"], "answer_rejected");
+  EXPECT_EQ(changed.body["error"], "question_not_pending");
+}
+
+TEST(FactoryServiceClarification, GitHubAnswerCommentRejectsUnauthorizedAndMalformedReplies) {
+  FactoryEnv env;
+  seed_issue_readback(*env.gh, 27, "state:needs-research");
+  const auto task = admitted_with_artifact(env, "research-digest", "sha256:research-1");
+  const auto id = task["id"].get<std::string>();
+  ASSERT_EQ(env.service
+                ->ask_clarification(id, {{"questionId", "Q-1"},
+                                         {"scopeRevision", "rev-1"},
+                                         {"question", "Which repository?"}})
+                .status,
+            201);
+
+  const std::string valid =
+      "### Factory clarification answer\n"
+      "Question ID: `Q-1`\n"
+      "Scope revision: `rev-1`\n\n"
+      "Use Odysseus\n";
+  auto expect_ignored = [&](const json& payload, const char* reason) {
+    const auto response = env.service->handle_github_issue_comment_event(payload);
+    EXPECT_EQ(response.status, 200) << payload.dump();
+    EXPECT_EQ(response.body["ignored"], reason) << payload.dump();
+    const auto current = env.service->get_task(id);
+    ASSERT_EQ(current.status, 200);
+    EXPECT_TRUE(current.body["paused"].get<bool>());
+  };
+
+  expect_ignored(issue_comment_payload(valid, "operator-1", "NONE"), "responder_not_authorized");
+  expect_ignored(issue_comment_payload(valid, "operator-1", "CONTRIBUTOR"),
+                 "responder_not_authorized");
+  expect_ignored(issue_comment_payload(valid, "factory-bot", "OWNER"), "responder_not_authorized");
+  expect_ignored(issue_comment_payload("<!-- agamemnon-factory-question:512d -->\n\n" + valid,
+                                       "operator-1", "OWNER"),
+                 "factory_question_comment");
+  expect_ignored(issue_comment_payload("Looks good to me", "operator-1", "MEMBER"),
+                 "unsupported_event");
+  expect_ignored(
+      issue_comment_payload("### Factory clarification answer\nQuestion ID: Q-1\nUse Odysseus\n",
+                            "operator-1", "MEMBER"),
+      "malformed_answer");
+  expect_ignored(
+      issue_comment_payload(valid, "operator-1", "MEMBER", "created", 27, "homeric/other"),
+      "repository_not_allowed");
+  expect_ignored(issue_comment_payload(valid, "operator-1", "MEMBER", "created", 99),
+                 "task_not_found");
+  expect_ignored(issue_comment_payload(valid, "operator-1", "MEMBER", "edited"),
+                 "unsupported_event");
+
+  const std::string wrong_scope =
+      "### Factory clarification answer\n"
+      "Question ID: `Q-1`\n"
+      "Scope revision: `rev-2`\n\n"
+      "Use Odysseus\n";
+  const auto scope = env.service->handle_github_issue_comment_event(
+      issue_comment_payload(wrong_scope, "operator-1", "MEMBER"));
+  ASSERT_EQ(scope.status, 200) << scope.body.dump();
+  EXPECT_EQ(scope.body["ignored"], "answer_rejected");
+  EXPECT_EQ(scope.body["error"], "scope_mismatch");
+  EXPECT_TRUE(env.service->get_task(id).body["paused"].get<bool>());
+
+  seed_issue_readback(*env.gh, 27, "state:needs-plan");
+  const auto ineligible = env.service->handle_github_issue_comment_event(
+      issue_comment_payload(valid, "operator-1", "MEMBER"));
+  ASSERT_EQ(ineligible.status, 200) << ineligible.body.dump();
+  EXPECT_EQ(ineligible.body["ignored"], "answer_rejected");
+  EXPECT_EQ(ineligible.body["error"], "clarification_issue_ineligible");
+  const auto still_paused = env.service->get_task(id);
+  ASSERT_EQ(still_paused.status, 200);
+  EXPECT_TRUE(still_paused.body["paused"].get<bool>());
+  EXPECT_TRUE(still_paused.body["pendingQuestion"].is_object());
+
+  seed_issue_readback(*env.gh, 27, "state:needs-research");
+  const auto applied = env.service->handle_github_issue_comment_event(
+      issue_comment_payload(valid, "operator-1", "COLLABORATOR"));
+  ASSERT_EQ(applied.status, 200) << applied.body.dump();
+  EXPECT_TRUE(applied.body["answered"].get<bool>());
+  EXPECT_FALSE(env.service->get_task(id).body["paused"].get<bool>());
+}
+
+TEST(FactoryServiceClarification, GitHubAnswerRequirementsChangeReroutesToResearch) {
+  FactoryEnv env;
+  const auto head = drive_to_pr_head(env);
+  const auto id = head["id"].get<std::string>();
+  seed_issue_readback(*env.gh, 27, "state:plan-go");
+  ASSERT_EQ(env.service
+                ->ask_clarification(id, {{"questionId", "Q-req"},
+                                         {"scopeRevision", "rev-req"},
+                                         {"question", "Change the requirements?"}})
+                .status,
+            201);
+
+  const std::string body =
+      "### Factory clarification answer\n"
+      "Question ID: `Q-req`\n"
+      "Scope revision: `rev-req`\n"
+      "Changes requirements: `true`\n\n"
+      "Requirements changed\n";
+  const auto response = env.service->handle_github_issue_comment_event(
+      issue_comment_payload(body, "operator-1", "OWNER"));
+  ASSERT_EQ(response.status, 200) << response.body.dump();
+  EXPECT_TRUE(response.body["answered"].get<bool>());
+  EXPECT_EQ(response.body["state"], "state:needs-research");
+
+  const auto current = env.service->get_task(id);
+  ASSERT_EQ(current.status, 200) << current.body.dump();
+  EXPECT_FALSE(current.body["paused"].get<bool>());
+  EXPECT_EQ(current.body["state"], "state:needs-research");
+  EXPECT_FALSE(current.body["approvals"]["research"].get<bool>());
+  EXPECT_FALSE(current.body["approvals"]["plan"].get<bool>());
+  EXPECT_FALSE(current.body["approvals"]["implementation"].get<bool>());
+  ASSERT_EQ(current.body["questions"].size(), 1u);
+  EXPECT_TRUE(current.body["questions"][0]["answer"]["changesRequirements"].get<bool>());
+  EXPECT_EQ(current.body["questions"][0]["outcome"], "rerouted_to_research");
+}
+
 TEST(FactoryServicePersistence, PausedClarificationSurvivesRestartAndStoreFailureIsReported) {
   FactoryEnv env;
   seed_issue_readback(*env.gh, 27, "state:needs-research");
@@ -2773,6 +2956,19 @@ TEST(FactoryWebhookRoute, AppliesSignedFactoryIntakeAndRejectsInvalidSignature) 
   const auto pr_body = json::parse(pr_response->body);
   EXPECT_EQ(pr_body["factoryStatus"], 200);
   EXPECT_EQ(pr_body["factory"]["matched"], 0);
+
+  const std::string comment_payload =
+      issue_comment_payload("unrelated comment", "operator-1", "MEMBER").dump();
+  const auto comment_response =
+      client.Post("/v1/github/webhook",
+                  {{"X-GitHub-Event", "issue_comment"},
+                   {"X-Hub-Signature-256", signed_body_hmac("webhook-secret", comment_payload)}},
+                  comment_payload, "application/json");
+  ASSERT_TRUE(comment_response);
+  ASSERT_EQ(comment_response->status, 200) << comment_response->body;
+  const auto comment_body = json::parse(comment_response->body);
+  EXPECT_EQ(comment_body["factoryStatus"], 200);
+  EXPECT_EQ(comment_body["factory"]["ignored"], "unsupported_event");
 
   server.stop();
   thread.join();
