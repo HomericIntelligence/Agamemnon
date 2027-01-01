@@ -576,13 +576,20 @@ FactoryPullRequestHead CurlGitHubClient::factory_pull_request_head(const std::st
     throw std::runtime_error("GitHub factory_pull_request_head: malformed JSON response");
   }
   if (!parsed.is_object() || !parsed.contains("head") || !parsed["head"].is_object() ||
-      !parsed["head"].contains("sha") || !parsed["head"]["sha"].is_string())
+      !parsed["head"].contains("sha") || !parsed["head"]["sha"].is_string() ||
+      !parsed.contains("base") || !parsed["base"].is_object() || !parsed["base"].contains("ref") ||
+      !parsed["base"]["ref"].is_string() || !parsed["base"].contains("sha") ||
+      !parsed["base"]["sha"].is_string())
     throw std::runtime_error("GitHub factory_pull_request_head: incomplete response");
   FactoryPullRequestHead readback;
   readback.number = pull_request;
   readback.head_sha = parsed["head"]["sha"].get<std::string>();
+  readback.base_ref = parsed["base"]["ref"].get<std::string>();
+  readback.base_sha = parsed["base"]["sha"].get<std::string>();
   if (parsed.contains("state") && parsed["state"].is_string())
     readback.state = parsed["state"].get<std::string>();
+  if (readback.head_sha.empty() || readback.base_ref.empty() || readback.base_sha.empty())
+    throw std::runtime_error("GitHub factory_pull_request_head: incomplete response");
   return readback;
 }
 

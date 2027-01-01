@@ -135,6 +135,12 @@ bool valid_identifier(const std::string& value) {
          value.find_first_of("\r\n\t ") == std::string::npos;
 }
 
+bool valid_pr_base_ref(const std::string& value) {
+  if (value.empty() || value.size() > 256) return false;
+  return std::all_of(value.begin(), value.end(),
+                     [](unsigned char c) { return !std::isspace(c) && !std::iscntrl(c); });
+}
+
 bool valid_control_reason(const std::string& value) {
   return value.size() <= 320 && value.find_first_of("\r\n") == std::string::npos;
 }
@@ -788,6 +794,8 @@ FactoryResponse FactoryService::create_task(const json& request) {
         {"artifactHistory", json::array()},
         {"artifactAuthors", json::object()},
         {"approvals", {{"research", false}, {"plan", false}, {"implementation", false}}},
+        {"prBaseRef", ""},
+        {"prBaseSha", ""},
         {"paused", false},
         {"operatorPaused", false},
         {"operatorPause", nullptr},
@@ -878,6 +886,23 @@ FactoryResponse FactoryService::record_artifact(const std::string& id, const jso
     if (task.contains("prNumber") && task["prNumber"].is_number_integer() &&
         task["prNumber"].get<int>() != pr_number)
       return failure(409, "pr_number_mismatch");
+  }
+
+  if (*kind == ArtifactKind::PullRequestHead && (task.value("prBaseRef", std::string{}).empty() ||
+                                                 task.value("prBaseSha", std::string{}).empty())) {
+    try {
+      if (const auto client = store_.github_client()) {
+        const auto readback =
+            client->factory_pull_request_head(task.value("repository", std::string{}), pr_number);
+        if (readback.number == pr_number && readback.head_sha == artifact &&
+            valid_pr_base_ref(readback.base_ref) && valid_commit_sha(readback.base_sha)) {
+          task["prBaseRef"] = readback.base_ref;
+          task["prBaseSha"] = readback.base_sha;
+        }
+      }
+    } catch (const std::exception&) {
+      // PR events and reconcile bind the base when artifact-time readback is unavailable.
+    }
   }
 
   const auto& claim = task["claim"];
@@ -2091,32 +2116,58 @@ FactoryResponse FactoryService::record_merge_receipt(const std::string& id, cons
   return persist_update(store_, id, task);
 }
 
-FactoryResponse FactoryService::apply_pr_head_change_locked_(const std::string& id, json& task,
-                                                             const std::string& new_head,
-                                                             const std::string& source) {
+FactoryResponse FactoryService::apply_pr_change_locked_(const std::string& id, json& task,
+                                                        const std::string& new_head,
+                                                        const std::string& new_base_ref,
+                                                        const std::string& new_base_sha,
+                                                        const std::string& source) {
   if (!valid_commit_sha(new_head)) return failure(400, "invalid_pr_head");
+  if (!valid_pr_base_ref(new_base_ref)) return failure(400, "invalid_pr_base_ref");
+  if (!valid_commit_sha(new_base_sha)) return failure(400, "invalid_pr_base_sha");
   if (task.value("completed", false) || task.value("canceled", false))
     return {200, {{"changed", false}, {"ignored", "inactive_task"}}};
   if (!task.contains("artifacts") || !task["artifacts"].is_object())
     return {200, {{"changed", false}, {"ignored", "missing_head_binding"}}};
   const auto bound = task["artifacts"].value("headSha", std::string{});
   if (bound.empty()) return {200, {{"changed", false}, {"ignored", "missing_head_binding"}}};
-  if (bound == new_head) return {200, {{"changed", false}, {"ignored", "head_current"}}};
+  const auto bound_base_ref = task.value("prBaseRef", std::string{});
+  const auto bound_base_sha = task.value("prBaseSha", std::string{});
+  const bool head_changed = bound != new_head;
+  const bool base_changed = (!bound_base_ref.empty() && bound_base_ref != new_base_ref) ||
+                            (!bound_base_sha.empty() && bound_base_sha != new_base_sha);
+  const bool base_binding_incomplete = bound_base_ref.empty() || bound_base_sha.empty();
+  if (!head_changed && !base_changed && !base_binding_incomplete)
+    return {200, {{"changed", false}, {"ignored", "head_current"}}};
+  if (!head_changed && !base_changed && base_binding_incomplete) {
+    task["prBaseRef"] = new_base_ref;
+    task["prBaseSha"] = new_base_sha;
+    task["updatedAt"] = now_iso8601();
+    auto response = persist_update(store_, id, task);
+    if (response.status != 200) return response;
+    response.status = 200;
+    response.body = {{"changed", false}, {"ignored", "base_bound"}};
+    return response;
+  }
   if (task.value("artifact", std::string{}) != bound)
     return {200, {{"changed", false}, {"ignored", "head_not_current_artifact"}}};
 
   const auto now = now_iso8601();
   const auto previous_state = task.value("state", std::string{});
-  task["artifacts"]["headSha"] = new_head;
-  task["artifact"] = new_head;
-  if (!task.contains("artifactHistory") || !task["artifactHistory"].is_array())
-    task["artifactHistory"] = json::array();
-  task["artifactHistory"].push_back({{"artifactKind", "pr-head"},
-                                     {"artifact", new_head},
-                                     {"generation", task.value("generation", 0)},
-                                     {"reason", "pr_head_changed"},
-                                     {"source", source},
-                                     {"at", now}});
+  const std::string reason = head_changed ? "pr_head_changed" : "pr_base_changed";
+  if (head_changed) {
+    task["artifacts"]["headSha"] = new_head;
+    task["artifact"] = new_head;
+    if (!task.contains("artifactHistory") || !task["artifactHistory"].is_array())
+      task["artifactHistory"] = json::array();
+    task["artifactHistory"].push_back({{"artifactKind", "pr-head"},
+                                       {"artifact", new_head},
+                                       {"generation", task.value("generation", 0)},
+                                       {"reason", reason},
+                                       {"source", source},
+                                       {"at", now}});
+  }
+  task["prBaseRef"] = new_base_ref;
+  task["prBaseSha"] = new_base_sha;
   task["approvals"]["implementation"] = false;
 
   const bool clarification_paused = task.value("paused", false);
@@ -2136,23 +2187,31 @@ FactoryResponse FactoryService::apply_pr_head_change_locked_(const std::string& 
        previous_state == "state:implementation-no-go")) {
     task["claim"] = nullptr;
     task["pendingAdmission"] = true;
-    supersede_pending_outbox(task, "pr_head_changed", now);
+    supersede_pending_outbox(task, reason, now);
   } else if (paused) {
     task["claim"] = nullptr;
   }
   if (!task.contains("transitions") || !task["transitions"].is_array())
     task["transitions"] = json::array();
-  task["transitions"].push_back({{"from", previous_state},
-                                 {"to", target_state},
-                                 {"reason", "pr_head_changed"},
-                                 {"source", source},
-                                 {"at", now}});
+  json transition = {{"from", previous_state},
+                     {"to", target_state},
+                     {"reason", reason},
+                     {"source", source},
+                     {"at", now}};
+  if (base_changed) {
+    transition["baseRef"] = new_base_ref;
+    transition["baseSha"] = new_base_sha;
+  }
+  task["transitions"].push_back(std::move(transition));
   task["updatedAt"] = now;
   auto response = persist_update(store_, id, task);
   if (response.status != 200) return response;
   if (state_changed) response = finalize_label_projection_(id, task, std::move(response));
   response.body["changed"] = true;
   response.body["prHead"] = new_head;
+  response.body["prBaseRef"] = new_base_ref;
+  response.body["prBaseSha"] = new_base_sha;
+  if (base_changed) response.body["baseChanged"] = true;
   return response;
 }
 
@@ -2182,7 +2241,8 @@ FactoryResponse FactoryService::handle_github_pull_request_event(const json& pay
         ++ignored;
         continue;
       }
-      const auto result = apply_pr_head_change_locked_(id, task, event->head_sha, "webhook");
+      const auto result = apply_pr_change_locked_(id, task, event->head_sha, event->base_ref,
+                                                  event->base_sha, "webhook");
       if (result.status != 200) return result;
       if (result.body.value("changed", false))
         ++invalidated;
@@ -2193,6 +2253,8 @@ FactoryResponse FactoryService::handle_github_pull_request_event(const json& pay
             {{"repository", event->repository},
              {"prNumber", event->pull_request},
              {"headSha", event->head_sha},
+             {"baseRef", event->base_ref},
+             {"baseSha", event->base_sha},
              {"matched", matched},
              {"invalidated", invalidated},
              {"ignored", ignored}}};
@@ -2225,15 +2287,20 @@ FactoryResponse FactoryService::reconcile_pull_requests() {
       } catch (const std::exception&) {
         return failure(503, "factory_pull_request_unavailable");
       }
-      if (readback.number != pr_number || !valid_commit_sha(readback.head_sha))
+      if (readback.number != pr_number || !valid_commit_sha(readback.head_sha) ||
+          !valid_pr_base_ref(readback.base_ref) || !valid_commit_sha(readback.base_sha))
         return failure(503, "factory_pull_request_unavailable");
-      if (readback.head_sha == bound) {
+      const auto bound_base_ref = task.value("prBaseRef", std::string{});
+      const auto bound_base_sha = task.value("prBaseSha", std::string{});
+      if (readback.head_sha == bound && readback.base_ref == bound_base_ref &&
+          readback.base_sha == bound_base_sha) {
         ++current;
         continue;
       }
       const auto id = task.value("id", std::string{});
       if (id.empty()) return failure(503, "factory_persistence_uncertain");
-      const auto result = apply_pr_head_change_locked_(id, task, readback.head_sha, "reconcile");
+      const auto result = apply_pr_change_locked_(id, task, readback.head_sha, readback.base_ref,
+                                                  readback.base_sha, "reconcile");
       if (result.status != 200) return result;
       if (result.body.value("changed", false))
         ++invalidated;
