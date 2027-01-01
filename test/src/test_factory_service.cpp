@@ -196,6 +196,29 @@ json escalation_request(const std::string& id, const std::string& request_id,
           {"correlationId", id}};
 }
 
+json child_request(const std::string& id, const std::string& request_id,
+                   const std::string& generation, const std::string& artifact, const json& children,
+                   const std::string& type = "child",
+                   const std::string& requester_role = "research") {
+  return {{"id", request_id},
+          {"type", type},
+          {"repository", "HomericIntelligence/Odysseus"},
+          {"issue", 27},
+          {"parentTask", id},
+          {"attemptGeneration", generation},
+          {"requester", "research-worker"},
+          {"requesterRole", requester_role},
+          {"requesterSession", "research-session"},
+          {"requesterWorker", "research-worker"},
+          {"requestedStage", "state:needs-plan"},
+          {"requestedRole", "plan"},
+          {"requestedBudget", 1},
+          {"artifact", artifact},
+          {"children", children},
+          {"causationId", "dispatch-" + generation},
+          {"correlationId", id}};
+}
+
 json rework_request(const std::string& id, const std::string& request_id, const std::string& scope,
                     const std::string& generation, const std::string& head,
                     const std::string& requester_role = "implementation") {
@@ -1255,6 +1278,240 @@ TEST(FactoryServiceEscalation, WorkRequestRoutesTaskToNeedsHumanAndReleasesClaim
   const auto replay = env.service->submit_work_request(id, request);
   ASSERT_EQ(replay.status, 200) << replay.body.dump();
   EXPECT_EQ(replay.body["escalations"].size(), 1u);
+}
+
+TEST(FactoryServiceChildIssues, ChildWorkRequestCreatesAssignedNeedsPlanIssue) {
+  FactoryEnv env;
+  const auto task = admitted_with_artifact(env, "research-digest", "sha256:research-1");
+  const auto id = task["id"].get<std::string>();
+  const auto generation = std::to_string(task.value("generation", 2));
+  const json children = json::array({{{"title", "Follow-up child task"},
+                                      {"body", "Detailed child instructions"},
+                                      {"baseBranch", "feature/child"}}});
+  const auto request = child_request(id, "wr-child-1", generation, "sha256:research-1", children);
+
+  const auto created = env.service->submit_work_request(id, request);
+  ASSERT_EQ(created.status, 201) << created.body.dump();
+  EXPECT_EQ(created.body["state"], "state:needs-research");
+  EXPECT_FALSE(created.body["claim"].is_null());
+  ASSERT_EQ(created.body["outbox"].size(), 2u);
+  const auto& outbox = created.body["outbox"].back();
+  EXPECT_EQ(outbox["kind"], "child");
+  EXPECT_EQ(outbox["requestId"], "wr-child-1");
+  EXPECT_EQ(outbox["status"], "dispatched");
+  EXPECT_EQ(outbox["attempts"], 1);
+  ASSERT_EQ(outbox["issues"].size(), 1u);
+  EXPECT_EQ(outbox["children"][0]["title"], "Follow-up child task");
+  EXPECT_EQ(created.body["transitions"].back()["reason"], "child_requested");
+  EXPECT_EQ(created.body["workRequestRecords"]["wr-child-1"]["children"][0]["baseBranch"],
+            "feature/child");
+
+  ASSERT_EQ(env.gh->created_child_issues.size(), 1u);
+  const auto& issue = env.gh->created_child_issues.begin()->second;
+  EXPECT_EQ(issue["number"], outbox["issues"][0]);
+  EXPECT_EQ(issue["repository"], "HomericIntelligence/Odysseus");
+  EXPECT_EQ(issue["title"], "Follow-up child task");
+  EXPECT_EQ(issue["label"], "state:needs-plan");
+  EXPECT_EQ(issue["assignee"], "factory-bot");
+  const auto body = issue["body"].get<std::string>();
+  EXPECT_NE(body.find("<!-- agamemnon-factory-child:"), std::string::npos);
+  EXPECT_NE(body.find("Parent: #27"), std::string::npos);
+  EXPECT_NE(body.find("Factory task: `" + id + "`"), std::string::npos);
+  EXPECT_NE(body.find("Base branch: `feature/child`"), std::string::npos);
+  EXPECT_NE(body.find("Detailed child instructions"), std::string::npos);
+
+  const auto replay = env.service->submit_work_request(id, request);
+  ASSERT_EQ(replay.status, 200) << replay.body.dump();
+  EXPECT_EQ(env.gh->created_child_issues.size(), 1u);
+  EXPECT_EQ(env.gh->factory_child_issue_calls, 1);
+
+  const json other_children = json::array({{{"title", "A different child task"}}});
+  const auto other = env.service->submit_work_request(
+      id, child_request(id, "wr-child-2", generation, "sha256:research-1", other_children));
+  ASSERT_EQ(other.status, 201) << other.body.dump();
+  EXPECT_EQ(env.gh->created_child_issues.size(), 2u);
+  ASSERT_EQ(other.body["outbox"].size(), 3u);
+  EXPECT_EQ(other.body["outbox"][2]["status"], "dispatched");
+
+  const auto equivalent = env.service->submit_work_request(
+      id, child_request(id, "wr-child-3", generation, "sha256:research-1", children));
+  EXPECT_EQ(equivalent.status, 409);
+  EXPECT_EQ(equivalent.body["error"], "equivalent_request_active");
+}
+
+TEST(FactoryServiceChildIssues, SplitCreatesChildrenAtNeedsPlanAndLeavesParentClaim) {
+  FactoryEnv env;
+  const auto task = admitted_with_artifact(env, "research-digest", "sha256:research-1");
+  const auto id = task["id"].get<std::string>();
+  const auto generation = std::to_string(task.value("generation", 2));
+  const json children = json::array({{{"title", "Slice one"}, {"body", "First remaining slice"}},
+                                     {{"title", "Slice two"}, {"body", "Second remaining slice"}}});
+  const auto request =
+      child_request(id, "wr-split-1", generation, "sha256:research-1", children, "split");
+
+  const auto created = env.service->submit_work_request(id, request);
+  ASSERT_EQ(created.status, 201) << created.body.dump();
+  EXPECT_EQ(created.body["state"], "state:needs-research");
+  EXPECT_FALSE(created.body["claim"].is_null());
+  ASSERT_EQ(created.body["outbox"].size(), 2u);
+  const auto& outbox = created.body["outbox"].back();
+  EXPECT_EQ(outbox["kind"], "split");
+  EXPECT_EQ(outbox["status"], "dispatched");
+  ASSERT_EQ(outbox["issues"].size(), 2u);
+  EXPECT_EQ(created.body["transitions"].back()["reason"], "split_requested");
+
+  ASSERT_EQ(env.gh->created_child_issues.size(), 2u);
+  for (const auto& [marker, issue] : env.gh->created_child_issues) {
+    EXPECT_NE(marker.find("<!-- agamemnon-factory-child:"), std::string::npos);
+    EXPECT_EQ(issue["label"], "state:needs-plan");
+    EXPECT_EQ(issue["assignee"], "factory-bot");
+    EXPECT_NE(issue["body"].get<std::string>().find("Parent: #27"), std::string::npos);
+  }
+}
+
+TEST(FactoryServiceChildIssues, ValidatesPayloadIdentityStageConfigurationAndAllowlist) {
+  FactoryEnv env;
+  const auto task = admitted_with_artifact(env, "research-digest", "sha256:research-1");
+  const auto id = task["id"].get<std::string>();
+  const auto generation = std::to_string(task.value("generation", 2));
+  const json good_children = json::array({{{"title", "Valid child"}}});
+  const auto base = child_request(id, "wr-child", generation, "sha256:research-1", good_children);
+
+  auto request = base;
+  request.erase("children");
+  auto response = env.service->submit_work_request(id, request);
+  EXPECT_EQ(response.status, 400);
+  EXPECT_EQ(response.body["error"], "missing_children");
+
+  request = base;
+  request["children"] = json::array();
+  response = env.service->submit_work_request(id, request);
+  EXPECT_EQ(response.status, 400);
+  EXPECT_EQ(response.body["error"], "invalid_child_spec");
+
+  request = base;
+  request["children"] = json::array();
+  for (int i = 0; i < 21; ++i)
+    request["children"].push_back({{"title", "Child " + std::to_string(i)}});
+  response = env.service->submit_work_request(id, request);
+  EXPECT_EQ(response.status, 400);
+  EXPECT_EQ(response.body["error"], "invalid_child_spec");
+
+  for (const auto& bad_child : json::array(
+           {{{"title", ""}},
+            {{"title", "bad\ntitle"}},
+            {{"title", "Valid title"}, {"body", "<!-- agamemnon-factory-child:deadbeef -->"}},
+            {{"title", "Valid title"}, {"baseBranch", "../escape"}},
+            {{"title", "Valid title"}, {"baseBranch", "bad branch"}}})) {
+    request = base;
+    request["children"] = json::array({bad_child});
+    response = env.service->submit_work_request(id, request);
+    EXPECT_EQ(response.status, 400) << bad_child.dump();
+    EXPECT_EQ(response.body["error"], "invalid_child_spec");
+  }
+
+  request = base;
+  request["requestedStage"] = "state:needs-research";
+  request["requestedRole"] = "research";
+  response = env.service->submit_work_request(id, request);
+  EXPECT_EQ(response.status, 400);
+  EXPECT_EQ(response.body["error"], "invalid_child_stage");
+
+  request = base;
+  request["repository"] = "homeric/repo";
+  response = env.service->submit_work_request(id, request);
+  EXPECT_EQ(response.status, 409);
+  EXPECT_EQ(response.body["error"], "request_identity_mismatch");
+
+  request = base;
+  request["issue"] = 28;
+  response = env.service->submit_work_request(id, request);
+  EXPECT_EQ(response.status, 409);
+  EXPECT_EQ(response.body["error"], "request_identity_mismatch");
+
+  request = base;
+  request["parentTask"] = "factory-other";
+  response = env.service->submit_work_request(id, request);
+  EXPECT_EQ(response.status, 409);
+  EXPECT_EQ(response.body["error"], "request_identity_mismatch");
+
+  FactoryConfig no_assignee{"", {"HomericIntelligence/Odysseus"}};
+  FactoryService unassigned(*env.store, env.auth, no_assignee);
+  response = unassigned.submit_work_request(id, base);
+  EXPECT_EQ(response.status, 503);
+  EXPECT_EQ(response.body["error"], "factory_child_unavailable");
+
+  const auto unlisted = env.service->create_task(
+      {{"repository", "unlisted/repo"}, {"issue", 99}, {"labels", {"state:needs-plan"}}});
+  ASSERT_EQ(unlisted.status, 201) << unlisted.body.dump();
+  const auto unlisted_id = unlisted.body["id"].get<std::string>();
+  const auto admitted = env.service->admit(unlisted_id, json::object());
+  ASSERT_EQ(admitted.status, 200) << admitted.body.dump();
+  const int unlisted_generation = admitted.body.value("generation", 0);
+  const auto recorded =
+      env.service->record_artifact(unlisted_id, {{"artifactKind", "plan-digest"},
+                                                 {"artifact", "sha256:other"},
+                                                 {"generation", unlisted_generation}});
+  ASSERT_EQ(recorded.status, 200) << recorded.body.dump();
+  auto unlisted_request = base;
+  unlisted_request["repository"] = "unlisted/repo";
+  unlisted_request["issue"] = 99;
+  unlisted_request["parentTask"] = unlisted_id;
+  unlisted_request["attemptGeneration"] = std::to_string(unlisted_generation);
+  unlisted_request["artifact"] = "sha256:other";
+  unlisted_request["requesterRole"] = "plan";
+  response = env.service->submit_work_request(unlisted_id, unlisted_request);
+  EXPECT_EQ(response.status, 409);
+  EXPECT_EQ(response.body["error"], "repository_not_allowed");
+}
+
+TEST(FactoryServiceChildIssues, FailedChildCreationStaysPendingAndRetriesIdempotently) {
+  FactoryOutboxEnv env;
+  const auto task = admitted_with_artifact(env, "research-digest", "sha256:research-1");
+  const auto id = task["id"].get<std::string>();
+  const auto generation = std::to_string(task.value("generation", 2));
+  const json children = json::array({{{"title", "First slice"}}, {{"title", "Second slice"}}});
+  const auto request =
+      child_request(id, "wr-split-retry", generation, "sha256:research-1", children, "split");
+
+  env.gh->fail_factory_child_issue_at_call = 2;
+  const auto created = env.service->submit_work_request(id, request);
+  ASSERT_EQ(created.status, 201) << created.body.dump();
+  ASSERT_EQ(created.body["outbox"].size(), 2u);
+  EXPECT_EQ(created.body["outbox"].back()["status"], "pending");
+  EXPECT_EQ(created.body["outbox"].back()["attempts"], 1);
+  EXPECT_EQ(created.body["outbox"].back()["lastError"], "child_issue_create_failed");
+  ASSERT_EQ(env.gh->created_child_issues.size(), 1u);
+  const int first_number = env.gh->created_child_issues.begin()->second["number"].get<int>();
+
+  env.gh->fail_factory_child_issue_at_call = 0;
+  const auto reconciled = env.service->reconcile_outbox();
+  ASSERT_EQ(reconciled.status, 200) << reconciled.body.dump();
+  EXPECT_EQ(reconciled.body["dispatched"], 1);
+  EXPECT_EQ(reconciled.body["pending"], 0);
+  ASSERT_EQ(env.gh->created_child_issues.size(), 2u);
+  const auto current = env.service->get_task(id);
+  ASSERT_EQ(current.status, 200);
+  const auto& outbox = current.body["outbox"].back();
+  EXPECT_EQ(outbox["status"], "dispatched");
+  EXPECT_EQ(outbox["attempts"], 2);
+  EXPECT_FALSE(outbox.contains("lastError"));
+  ASSERT_EQ(outbox["issues"].size(), 2u);
+  EXPECT_EQ(outbox["issues"][0], first_number);
+  EXPECT_EQ(env.gh->factory_child_issue_calls, 4);
+
+  env.gh->fail_factory_child_issue = true;
+  const json replay_children = json::array({{{"title", "Replay child"}}});
+  const auto replay_request =
+      child_request(id, "wr-child-replay", generation, "sha256:research-1", replay_children);
+  const auto pending = env.service->submit_work_request(id, replay_request);
+  ASSERT_EQ(pending.status, 201) << pending.body.dump();
+  EXPECT_EQ(pending.body["outbox"].back()["status"], "pending");
+  env.gh->fail_factory_child_issue = false;
+  const auto retried = env.service->submit_work_request(id, replay_request);
+  ASSERT_EQ(retried.status, 200) << retried.body.dump();
+  EXPECT_EQ(retried.body["outbox"].back()["status"], "dispatched");
+  EXPECT_EQ(env.gh->created_child_issues.size(), 3u);
 }
 
 TEST(FactoryServiceRework, RejectsMissingIdentityFindingsScopeClaimAndArtifactDrift) {

@@ -9,6 +9,7 @@
 #include "agamemnon/version.hpp"
 
 #include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <cstdint>
 #include <ctime>
@@ -137,6 +138,88 @@ bool valid_control_reason(const std::string& value) {
   return value.size() <= 320 && value.find_first_of("\r\n") == std::string::npos;
 }
 
+constexpr std::size_t kMaxChildIssues = 20;
+constexpr std::string_view kChildIssueMarkerPrefix = "<!-- agamemnon-factory-child:";
+
+std::string hex_encode(const std::string& value);
+
+struct ChildIssueSpec {
+  std::string title;
+  std::string body;
+  std::string base_branch;
+};
+
+bool valid_child_title(const std::string& value) {
+  if (value.empty() || value.size() > 256) return false;
+  if (value.find_first_of("\r\n") != std::string::npos || value.find('\0') != std::string::npos)
+    return false;
+  if (value.find(kChildIssueMarkerPrefix) != std::string::npos) return false;
+  return std::any_of(value.begin(), value.end(), [](unsigned char c) { return !std::isspace(c); });
+}
+
+bool valid_child_body(const std::string& value) {
+  if (value.size() > 8000 || value.find('\0') != std::string::npos) return false;
+  return value.find(kChildIssueMarkerPrefix) == std::string::npos;
+}
+
+bool valid_base_branch(const std::string& value) {
+  if (value.empty() || value.size() > 200) return false;
+  if (value.front() == '-' || value.front() == '/' || value.back() == '/' || value.back() == '.')
+    return false;
+  if (value.find("..") != std::string::npos || value.find("//") != std::string::npos ||
+      value.find("@{") != std::string::npos)
+    return false;
+  if (value.size() >= 5 && value.compare(value.size() - 5, 5, ".lock") == 0) return false;
+  return std::all_of(value.begin(), value.end(), [](unsigned char c) {
+    return std::isalnum(c) || c == '/' || c == '-' || c == '_' || c == '.';
+  });
+}
+
+std::optional<std::vector<ChildIssueSpec>> parse_child_issue_specs(const json& request,
+                                                                   std::string* error) {
+  *error = "invalid_child_spec";
+  if (!request.contains("children") || !request["children"].is_array()) {
+    *error = "missing_children";
+    return std::nullopt;
+  }
+  const auto& children = request["children"];
+  if (children.empty() || children.size() > kMaxChildIssues) return std::nullopt;
+  std::vector<ChildIssueSpec> specs;
+  specs.reserve(children.size());
+  for (const auto& child : children) {
+    if (!child.is_object() || !child.contains("title") || !child["title"].is_string())
+      return std::nullopt;
+    ChildIssueSpec spec;
+    spec.title = child["title"].get<std::string>();
+    if (!valid_child_title(spec.title)) return std::nullopt;
+    if (child.contains("body")) {
+      if (!child["body"].is_string()) return std::nullopt;
+      spec.body = child["body"].get<std::string>();
+    }
+    if (!valid_child_body(spec.body)) return std::nullopt;
+    if (child.contains("baseBranch")) {
+      if (!child["baseBranch"].is_string()) return std::nullopt;
+      spec.base_branch = child["baseBranch"].get<std::string>();
+      if (!valid_base_branch(spec.base_branch)) return std::nullopt;
+    }
+    specs.push_back(std::move(spec));
+  }
+  return specs;
+}
+
+json child_specs_json(const std::vector<ChildIssueSpec>& specs) {
+  json out = json::array();
+  for (const auto& spec : specs) {
+    out.push_back({{"title", spec.title}, {"body", spec.body}, {"baseBranch", spec.base_branch}});
+  }
+  return out;
+}
+
+std::string child_issue_marker(const std::string& request_id, std::size_t index) {
+  return std::string(kChildIssueMarkerPrefix) + hex_encode(request_id) + ":" +
+         std::to_string(index) + " -->";
+}
+
 std::string hex_encode(const std::string& value) {
   static constexpr char kHex[] = "0123456789abcdef";
   std::string out;
@@ -150,6 +233,18 @@ std::string hex_encode(const std::string& value) {
 
 std::string clarification_comment_marker(const std::string& question_id) {
   return "<!-- agamemnon-factory-question:" + hex_encode(question_id) + " -->";
+}
+
+std::string child_issue_body(const json& task, const std::string& task_id,
+                             const std::string& request_id, const std::string& kind,
+                             std::size_t index, const ChildIssueSpec& spec) {
+  std::string body = child_issue_marker(request_id, index);
+  body += "\n\nParent: #" + std::to_string(task.value("issue", 0)) + "\n\n";
+  body += "Factory task: `" + task_id + "`\n";
+  body += "Factory request: `" + request_id + "` (" + kind + ")\n";
+  if (!spec.base_branch.empty()) body += "Base branch: `" + spec.base_branch + "`\n";
+  if (!spec.body.empty()) body += "\n" + spec.body;
+  return body;
 }
 
 std::string clarification_comment_body(const json& pending, const std::string& task_id) {
@@ -270,11 +365,11 @@ const char* claim_lease_error(const json& task, const json& request, int64_t now
   return nullptr;
 }
 
-int pending_admission_count(const json& task) {
+int pending_outbox_count(const json& task) {
   if (!task.contains("outbox") || !task["outbox"].is_array()) return 0;
   int count = 0;
   for (const auto& entry : task["outbox"])
-    if (is_admission_outbox(entry)) ++count;
+    if (entry.is_object() && entry.value("status", "") == "pending") ++count;
   return count;
 }
 
@@ -461,12 +556,71 @@ FactoryResponse FactoryService::publish_clarification_question_(const std::strin
 
 FactoryResponse FactoryService::dispatch_outbox_(const std::string& id, json& task,
                                                  FactoryResponse response) {
-  if (!publisher_ || !task.contains("outbox") || !task["outbox"].is_array()) return response;
-  if (!label_projection_applied(task)) return response;
+  if (!task.contains("outbox") || !task["outbox"].is_array()) return response;
   const auto now = now_iso8601();
   bool changed = false;
+  bool admission_dispatched = false;
+  auto github = store_.github_client();
   for (auto& entry : task["outbox"]) {
+    if (!entry.is_object()) continue;
+    const auto kind = entry.value("kind", std::string("admission"));
+    if (kind == "child" || kind == "split") {
+      if (entry.value("status", "") != "pending") continue;
+      if (task.value("canceled", false)) {
+        entry["status"] = "superseded";
+        entry["supersededAt"] = now;
+        entry["supersededReason"] = "task_canceled";
+        changed = true;
+        continue;
+      }
+      if (task.value("operatorPaused", false)) continue;
+      const auto request_id = entry.value("requestId", std::string{});
+      if (entry.value("id", std::string{}).empty() || request_id.empty() ||
+          !entry.contains("children") || !entry["children"].is_array() ||
+          entry["children"].empty() || entry["children"].size() > kMaxChildIssues) {
+        entry["status"] = "superseded";
+        entry["supersededAt"] = now;
+        entry["supersededReason"] = "invalid_child_outbox";
+        changed = true;
+        continue;
+      }
+      entry["attempts"] = entry.value("attempts", 0) + 1;
+      entry["lastAttemptAt"] = now;
+      if (!github || config_.factory_assignee.empty()) {
+        entry["lastError"] = "factory_child_unavailable";
+      } else {
+        try {
+          json issues = json::array();
+          for (std::size_t index = 0; index < entry["children"].size(); ++index) {
+            const auto& child = entry["children"][index];
+            if (!child.is_object()) throw std::runtime_error("invalid child outbox spec");
+            ChildIssueSpec spec{child.value("title", std::string{}),
+                                child.value("body", std::string{}),
+                                child.value("baseBranch", std::string{})};
+            if (!valid_child_title(spec.title) || !valid_child_body(spec.body) ||
+                (!spec.base_branch.empty() && !valid_base_branch(spec.base_branch)))
+              throw std::runtime_error("invalid child outbox spec");
+            const auto marker = child_issue_marker(request_id, index);
+            const auto body =
+                child_issue_body(task, task.value("id", id), request_id, kind, index, spec);
+            const int issue_number = github->ensure_factory_child_issue(
+                task.value("repository", std::string{}), marker, spec.title, body,
+                factory_state_label(FactoryState::NeedsPlan), config_.factory_assignee);
+            issues.push_back(issue_number);
+          }
+          entry["issues"] = std::move(issues);
+          entry["status"] = "dispatched";
+          entry["dispatchedAt"] = now;
+          entry.erase("lastError");
+        } catch (const std::exception&) {
+          entry["lastError"] = "child_issue_create_failed";
+        }
+      }
+      changed = true;
+      continue;
+    }
     if (!is_admission_outbox(entry)) continue;
+    if (!publisher_ || !label_projection_applied(task) || admission_dispatched) continue;
     if (entry.value("id", std::string{}).empty()) {
       entry["status"] = "superseded";
       entry["supersededAt"] = now;
@@ -516,11 +670,11 @@ FactoryResponse FactoryService::dispatch_outbox_(const std::string& id, json& ta
       entry["dispatchedAt"] = now;
       entry["subject"] = subject;
       entry.erase("lastError");
+      admission_dispatched = true;
     } else {
       entry["lastError"] = "publish_failed";
     }
     changed = true;
-    if (published) break;
   }
   if (!changed) return response;
   task["updatedAt"] = now;
@@ -532,6 +686,7 @@ FactoryResponse FactoryService::dispatch_outbox_(const std::string& id, json& ta
                           : json();
   auto updated = persist_update(store_, id, task);
   if (updated.status != 200) return updated;
+  updated.status = response.status;
   if (!admitted.is_null()) updated.body["admission"] = admitted;
   if (!labels.is_null()) updated.body["labelProjection"] = labels;
   return updated;
@@ -981,8 +1136,11 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
   std::lock_guard<std::mutex> lk(mutex_);
   auto task = store_.get_factory_task(id);
   if (task.is_null()) return failure(404, "task_not_found");
-  if (task["requests"].is_object() && task["requests"].contains(request_id))
-    return {200, task["requests"][request_id]};
+  if (task["requests"].is_object() && task["requests"].contains(request_id)) {
+    auto replay = dispatch_outbox_(id, task, {200, projection(task)});
+    if (replay.status != 200) return replay;
+    return {200, replay.body};
+  }
 
   // Clarification requests only confirm a pending question for the current scope revision.
   if (*type == WorkRequestType::Clarification) {
@@ -996,6 +1154,15 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
     auto response = persist_update(store_, id, task);
     if (response.status != 200) return response;
     return {201, stored_result};
+  }
+
+  const bool is_child_request = *type == WorkRequestType::Split || *type == WorkRequestType::Child;
+  json child_specs = json::array();
+  if (is_child_request) {
+    std::string child_error;
+    const auto parsed_children = parse_child_issue_specs(request, &child_error);
+    if (!parsed_children) return failure(400, child_error);
+    child_specs = child_specs_json(*parsed_children);
   }
 
   // Parse the finding scope before validation; rework requires a valid owner scope.
@@ -1034,6 +1201,11 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
   work_request.causation_id = request.value("causationId", std::string{});
   work_request.correlation_id = request.value("correlationId", std::string{});
 
+  if (is_child_request &&
+      (work_request.repository != task.value("repository", std::string{}) ||
+       work_request.issue != task.value("issue", 0) || work_request.parent_task != id))
+    return failure(409, "request_identity_mismatch");
+
   ClaimContext claim;
   claim.generation = std::to_string(task.value("generation", 0));
   claim.artifact = task.value("artifact", "");
@@ -1064,7 +1236,8 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
         record.value("findingsRef", "") == work_request.findings_ref &&
         record.value("clarificationId", "") == work_request.clarification_id &&
         record.value("requestedStage", "") == work_request.requested_stage &&
-        record.value("requestedRole", "") == work_request.requested_role)
+        record.value("requestedRole", "") == work_request.requested_role &&
+        (!is_child_request || record.value("children", json::array()) == child_specs))
       return failure(409, "equivalent_request_active");
   }
 
@@ -1108,6 +1281,18 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
       return failure(409, "artifact_mismatch");
     case WorkRequestError::None:
       break;
+  }
+
+  if (is_child_request) {
+    if (work_request.requested_stage != factory_state_label(FactoryState::NeedsPlan) ||
+        work_request.requested_role != "plan")
+      return failure(400, "invalid_child_stage");
+    if (!store_.github_client() || config_.factory_assignee.empty())
+      return failure(503, "factory_child_unavailable");
+    if (config_.allowed_repositories.empty() ||
+        std::find(config_.allowed_repositories.begin(), config_.allowed_repositories.end(),
+                  work_request.repository) == config_.allowed_repositories.end())
+      return failure(409, "repository_not_allowed");
   }
 
   const auto now = now_iso8601();
@@ -1195,14 +1380,23 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
     }
     case WorkRequestType::Child:
     case WorkRequestType::Split: {
-      task["outbox"].push_back({{"id", "req-" + generate_uuid()},
+      task["outbox"].push_back({{"id", "outbox-" + work_request.id},
                                 {"kind", type_value},
                                 {"requestId", work_request.id},
                                 {"requester", work_request.requester_agent},
+                                {"requestedRole", work_request.requested_role},
                                 {"stage", work_request.requested_stage},
                                 {"status", "pending"},
+                                {"attempts", 0},
+                                {"children", child_specs},
                                 {"generation", task.value("generation", 0)},
+                                {"artifact", work_request.artifact},
                                 {"createdAt", now}});
+      task["transitions"].push_back(
+          {{"from", previous_state},
+           {"to", previous_state},
+           {"reason", *type == WorkRequestType::Split ? "split_requested" : "child_requested"},
+           {"at", now}});
       break;
     }
   }
@@ -1224,6 +1418,7 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
                                             {"artifact", work_request.artifact},
                                             {"findingsRef", work_request.findings_ref},
                                             {"clarificationId", work_request.clarification_id},
+                                            {"children", child_specs},
                                             {"causationId", work_request.causation_id},
                                             {"correlationId", work_request.correlation_id},
                                             {"at", now}};
@@ -1235,8 +1430,11 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
   // Project labels when the state or pause flag changed so routing follows GitHub.
   if (task.value("state", std::string{}) != previous_state ||
       task.value("paused", false) != previous_paused)
-    return finalize_label_projection_(id, task, std::move(created));
-  return created;
+    response = finalize_label_projection_(id, task, std::move(created));
+  else
+    response = std::move(created);
+  if (is_child_request) return dispatch_outbox_(id, task, std::move(response));
+  return response;
 }
 
 FactoryResponse FactoryService::ask_clarification(const std::string& id, const json& request) {
@@ -2096,10 +2294,8 @@ FactoryResponse FactoryService::reconcile_labels() {
         else
           ++pending;
       }
-      if (publisher_) {
-        const auto dispatched = dispatch_outbox_(id, task, {200, projection(task)});
-        if (dispatched.status != 200) return dispatched;
-      }
+      const auto dispatched = dispatch_outbox_(id, task, {200, projection(task)});
+      if (dispatched.status != 200) return dispatched;
     }
   } catch (const std::exception&) {
     return failure(503, "factory_unavailable");
@@ -2191,7 +2387,7 @@ FactoryResponse FactoryService::reconcile_outbox() {
           if (entry.is_object() && entry.value("status", "") == "dispatched") ++after;
       }
       if (after > before) dispatched_count += after - before;
-      pending += pending_admission_count(task);
+      pending += pending_outbox_count(task);
     }
   } catch (const std::exception&) {
     return failure(503, "factory_unavailable");
