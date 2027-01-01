@@ -532,7 +532,10 @@ TEST(FactoryPullRequestHead, ParsesCurrentHeadAndFailsClosed) {
    public:
     HeadClient() : CurlGitHubClient("example/control", "test-token") {}
     mutable std::string requested_url;
-    Response get_response{200, R"({"state":"open","head":{"sha":"abcdef1234567890"}})", ""};
+    Response get_response{
+        200,
+        R"({"state":"open","head":{"sha":"abcdef1234567890"},"base":{"ref":"main","sha":"1234567890abcdef"}})",
+        ""};
 
    protected:
     Response do_get(const std::string& url) const override {
@@ -544,6 +547,8 @@ TEST(FactoryPullRequestHead, ParsesCurrentHeadAndFailsClosed) {
   EXPECT_EQ(readback.number, 42);
   EXPECT_EQ(readback.head_sha, "abcdef1234567890");
   EXPECT_EQ(readback.state, "open");
+  EXPECT_EQ(readback.base_ref, "main");
+  EXPECT_EQ(readback.base_sha, "1234567890abcdef");
   EXPECT_NE(client.requested_url.find("/repos/example/control/pulls/42"), std::string::npos);
 
   class FailureClient : public CurlGitHubClient {
@@ -566,6 +571,12 @@ TEST(FactoryPullRequestHead, ParsesCurrentHeadAndFailsClosed) {
    protected:
     Response do_get(const std::string&) const override { return get_response; }
   } malformed;
+  EXPECT_THROW(malformed.factory_pull_request_head("example/control", 42), std::runtime_error);
+  malformed.get_response = {200, R"({"state":"open","head":{"sha":"abcdef1234567890"}})", ""};
+  EXPECT_THROW(malformed.factory_pull_request_head("example/control", 42), std::runtime_error);
+  malformed.get_response = {
+      200, R"({"state":"open","head":{"sha":"abcdef1234567890"},"base":{"ref":"main","sha":""}})",
+      ""};
   EXPECT_THROW(malformed.factory_pull_request_head("example/control", 42), std::runtime_error);
 }
 

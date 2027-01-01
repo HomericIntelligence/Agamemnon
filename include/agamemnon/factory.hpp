@@ -69,14 +69,14 @@ class FactoryService {
   /// repository assigned to the configured factory identity with an eligible
   /// state label admits work; duplicate events are idempotent.
   FactoryResponse handle_github_issue_event(const nlohmann::json& payload);
-  /// Applies a pull_request webhook payload. A new head invalidates the
-  /// recorded implementation approval and re-admits implementation review.
+  /// Applies a pull_request webhook payload. A new head or base invalidates
+  /// the recorded implementation approval and re-admits implementation review.
   FactoryResponse handle_github_pull_request_event(const nlohmann::json& payload);
   /// Scans open issues in allowlisted repositories to recover lost or
   /// out-of-order intake webhooks. Idempotent against durable task state.
   FactoryResponse reconcile_intake();
-  /// Polls pull request heads for tasks bound to a PR so external pushes,
-  /// rebases, or base changes invalidate stale implementation approvals.
+  /// Polls pull request heads and bases for tasks bound to a PR so external
+  /// pushes, rebases, retargets, or base advances invalidate stale approvals.
   FactoryResponse reconcile_pull_requests();
   /// Retries GitHub label projections from durable task state.
   FactoryResponse reconcile_labels();
@@ -98,9 +98,11 @@ class FactoryService {
                                                   FactoryResponse response);
   FactoryResponse dispatch_outbox_(const std::string& id, nlohmann::json& task,
                                    FactoryResponse response);
-  FactoryResponse apply_pr_head_change_locked_(const std::string& id, nlohmann::json& task,
-                                               const std::string& new_head,
-                                               const std::string& source);
+  FactoryResponse apply_pr_change_locked_(const std::string& id, nlohmann::json& task,
+                                          const std::string& new_head,
+                                          const std::string& new_base_ref,
+                                          const std::string& new_base_sha,
+                                          const std::string& source);
 
   Store& store_;
   FactoryConfig config_;

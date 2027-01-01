@@ -56,16 +56,21 @@ or out-of-order webhook events cannot strand eligible work. Scanning is bounded
 to open issues, skips pull requests, ignores ineligible or malformed issues,
 and reports `503 factory_intake_unavailable` on GitHub enumeration failure.
 
-Pull request head changes are detected two ways. Signed `pull_request`
-webhooks (`opened`, `reopened`, `synchronize`, `edited`, or `closed`) trigger
-the same idempotent head-change handler, and
-`/v1/factory/reconcile-pull-requests` polls current PR heads for tasks bound to
-a `prNumber`. A new head updates the task's `headSha` and stage artifact,
-invalidates implementation approval, releases any claim bound to the old head,
-and reopens admission for fresh implementation review; a task previously in
-`state:implementation-go` returns to `state:plan-go` with transition reason
-`pr_head_changed`. Repeated events are no-ops, completed tasks are ignored, and
-readback failure returns `503 factory_pull_request_unavailable`.
+Pull request head and base changes are detected two ways. Signed
+`pull_request` webhooks (`opened`, `reopened`, `synchronize`, `edited`, or
+`closed`) trigger the same idempotent change handler, and
+`/v1/factory/reconcile-pull-requests` polls the current head, base ref, and
+base SHA for tasks bound to a `prNumber`. Tasks bind `prBaseRef` and `prBaseSha`
+from artifact-time PR readback when the PR head is recorded, or on first
+observation when that readback was unavailable; a retargeted base branch or
+advanced base SHA invalidates the same implementation approval as a new head.
+A new head updates the task's `headSha` and stage artifact; either a head or
+base change releases any active claim and reopens admission for fresh
+implementation review, and a task previously in `state:implementation-go`
+returns to `state:plan-go` with transition reason `pr_head_changed` or
+`pr_base_changed`. Repeated events are no-ops, completed tasks are ignored,
+malformed or incomplete head/base readback fails closed, and readback failure
+returns `503 factory_pull_request_unavailable`.
 
 Work routes to roles as follows: research states to the research pool, plan
 states to the plan pool, `state:plan-go` to implementation, and

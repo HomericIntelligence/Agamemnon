@@ -183,30 +183,45 @@ TEST_F(GitHubWebhookTest, NormalizeAllowedActions) {
 }
 
 TEST_F(GitHubWebhookTest, NormalizesFactoryPullRequestEvent) {
-  const nlohmann::json payload = {
-      {"action", "synchronize"},
-      {"repository", {{"full_name", "HomericIntelligence/Odysseus"}}},
-      {"pull_request", {{"number", 42}, {"head", {{"sha", "abcdef1234567"}}}}}};
+  const nlohmann::json payload = {{"action", "synchronize"},
+                                  {"repository", {{"full_name", "HomericIntelligence/Odysseus"}}},
+                                  {"pull_request",
+                                   {{"number", 42},
+                                    {"head", {{"sha", "abcdef1234567"}}},
+                                    {"base", {{"ref", "main"}, {"sha", "1234567890abcdef"}}}}}};
   const auto event = normalize_factory_pull_request_event(payload);
   ASSERT_TRUE(event.has_value());
   EXPECT_EQ(event->action, "synchronize");
   EXPECT_EQ(event->repository, "HomericIntelligence/Odysseus");
   EXPECT_EQ(event->pull_request, 42);
   EXPECT_EQ(event->head_sha, "abcdef1234567");
+  EXPECT_EQ(event->base_ref, "main");
+  EXPECT_EQ(event->base_sha, "1234567890abcdef");
 }
 
 TEST_F(GitHubWebhookTest, RejectsMalformedFactoryPullRequestEvent) {
   EXPECT_FALSE(normalize_factory_pull_request_event(nlohmann::json::object()).has_value());
-  nlohmann::json payload = {
-      {"action", "labeled"},
-      {"repository", {{"full_name", "HomericIntelligence/Odysseus"}}},
-      {"pull_request", {{"number", 42}, {"head", {{"sha", "abcdef1234567"}}}}}};
+  nlohmann::json payload = {{"action", "labeled"},
+                            {"repository", {{"full_name", "HomericIntelligence/Odysseus"}}},
+                            {"pull_request",
+                             {{"number", 42},
+                              {"head", {{"sha", "abcdef1234567"}}},
+                              {"base", {{"ref", "main"}, {"sha", "1234567890abcdef"}}}}}};
   EXPECT_FALSE(normalize_factory_pull_request_event(payload).has_value());
   payload["action"] = "synchronize";
   payload["pull_request"]["number"] = 0;
   EXPECT_FALSE(normalize_factory_pull_request_event(payload).has_value());
   payload["pull_request"]["number"] = 42;
   payload["pull_request"]["head"]["sha"] = "not-a-sha";
+  EXPECT_FALSE(normalize_factory_pull_request_event(payload).has_value());
+  payload["pull_request"]["head"]["sha"] = "abcdef1234567";
+  payload["pull_request"].erase("base");
+  EXPECT_FALSE(normalize_factory_pull_request_event(payload).has_value());
+  payload["pull_request"]["base"] = {{"ref", "main"}, {"sha", "not-a-sha"}};
+  EXPECT_FALSE(normalize_factory_pull_request_event(payload).has_value());
+  payload["pull_request"]["base"] = {{"ref", ""}, {"sha", "1234567890abcdef"}};
+  EXPECT_FALSE(normalize_factory_pull_request_event(payload).has_value());
+  payload["pull_request"]["base"] = {{"ref", "main branch"}, {"sha", "1234567890abcdef"}};
   EXPECT_FALSE(normalize_factory_pull_request_event(payload).has_value());
 }
 

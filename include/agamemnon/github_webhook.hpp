@@ -40,16 +40,18 @@ struct FactoryIssueEvent {
 /// factory eligibility.
 std::optional<FactoryIssueEvent> normalize_factory_issue_event(const nlohmann::json& payload);
 
-/// Normalized pull_request event consumed to detect a changed PR head.
+/// Normalized pull_request event consumed to detect a changed PR head or base.
 struct FactoryPullRequestEvent {
   std::string action;
   std::string repository;
   int pull_request = 0;
   std::string head_sha;
+  std::string base_ref;
+  std::string base_sha;
 };
 
 /// Extract the factory-relevant view of a pull_request webhook payload.
-/// Returns nullopt when the payload lacks identity or head fields.
+/// Returns nullopt when the payload lacks identity, head, or base fields.
 std::optional<FactoryPullRequestEvent> normalize_factory_pull_request_event(
     const nlohmann::json& payload);
 

@@ -129,10 +129,15 @@ json drive_to_pr_head(Env& env, const json& request = task_request()) {
   return {{"id", id}, {"generation", 4}, {"head", "abc123def456"}};
 }
 
-json pull_request_payload(const std::string& action, int number, const std::string& head) {
+json pull_request_payload(const std::string& action, int number, const std::string& head,
+                          const std::string& base_ref = "main",
+                          const std::string& base_sha = "111111111111") {
   return {{"action", action},
           {"repository", {{"full_name", "HomericIntelligence/Odysseus"}}},
-          {"pull_request", {{"number", number}, {"head", {{"sha", head}}}}}};
+          {"pull_request",
+           {{"number", number},
+            {"head", {{"sha", head}}},
+            {"base", {{"ref", base_ref}, {"sha", base_sha}}}}}};
 }
 
 json issue_payload(const std::vector<std::string>& labels,
@@ -3557,7 +3562,7 @@ TEST(FactoryServicePullRequestHead, ReconcilesExternalHeadChangesAndFailsClosed)
   ASSERT_EQ(implementation_go.status, 200) << implementation_go.body.dump();
 
   env.gh->factory_pull_request_heads["HomericIntelligence/Odysseus#42"] =
-      FactoryPullRequestHead{42, "fedcba987654", "open"};
+      FactoryPullRequestHead{42, "fedcba987654", "open", "main", "111111111111"};
   const auto reconciled = env.service->reconcile_pull_requests();
   ASSERT_EQ(reconciled.status, 200) << reconciled.body.dump();
   EXPECT_EQ(reconciled.body["checked"], 1);
@@ -3574,10 +3579,130 @@ TEST(FactoryServicePullRequestHead, ReconcilesExternalHeadChangesAndFailsClosed)
   EXPECT_EQ(current.body["invalidated"], 0);
   EXPECT_EQ(current.body["current"], 1);
 
+  env.gh->factory_pull_request_heads["HomericIntelligence/Odysseus#42"] =
+      FactoryPullRequestHead{42, "fedcba987654", "open", "main", ""};
+  const auto malformed_base = env.service->reconcile_pull_requests();
+  EXPECT_EQ(malformed_base.status, 503);
+  EXPECT_EQ(malformed_base.body["error"], "factory_pull_request_unavailable");
+  env.gh->factory_pull_request_heads["HomericIntelligence/Odysseus#42"] =
+      FactoryPullRequestHead{42, "fedcba987654", "open", "main", "111111111111"};
+
   env.gh->fail_factory_pull_request_read = true;
   const auto failed = env.service->reconcile_pull_requests();
   EXPECT_EQ(failed.status, 503);
   EXPECT_EQ(failed.body["error"], "factory_pull_request_unavailable");
+}
+
+TEST(FactoryServicePullRequestHead, BindsBaseAtArtifactRecordAndInvalidatesOnBaseShaChange) {
+  FactoryOutboxEnv env;
+  env.gh->factory_pull_request_heads["HomericIntelligence/Odysseus#42"] =
+      FactoryPullRequestHead{42, "abc123def456", "open", "main", "111111111111"};
+  const auto head = drive_to_pr_head(env);
+  const auto id = head["id"].get<std::string>();
+  const auto original = head["head"].get<std::string>();
+  auto task = env.service->get_task(id).body;
+  EXPECT_EQ(task["prBaseRef"], "main");
+  EXPECT_EQ(task["prBaseSha"], "111111111111");
+
+  const auto implementation_go =
+      env.service->record_verdict(id, {{"kind", "implementation-go"},
+                                       {"artifact", original},
+                                       {"reviewer", "reviewer-3"},
+                                       {"author", "implementation-worker"}});
+  ASSERT_EQ(implementation_go.status, 200) << implementation_go.body.dump();
+
+  const auto base_sha_advance = env.service->handle_github_pull_request_event(
+      pull_request_payload("edited", 42, original, "main", "222222222222"));
+  ASSERT_EQ(base_sha_advance.status, 200) << base_sha_advance.body.dump();
+  EXPECT_EQ(base_sha_advance.body["invalidated"], 1);
+  task = env.service->get_task(id).body;
+  EXPECT_EQ(task["state"], "state:plan-go");
+  EXPECT_FALSE(task["approvals"]["implementation"].get<bool>());
+  EXPECT_EQ(task["artifact"], original);
+  EXPECT_EQ(task["artifacts"]["headSha"], original);
+  EXPECT_EQ(task["prBaseRef"], "main");
+  EXPECT_EQ(task["prBaseSha"], "222222222222");
+  EXPECT_TRUE(task["claim"].is_null());
+  EXPECT_TRUE(task["pendingAdmission"].get<bool>());
+  EXPECT_EQ(task["transitions"].back()["reason"], "pr_base_changed");
+  EXPECT_EQ(task["transitions"].back()["baseSha"], "222222222222");
+  EXPECT_EQ(task["labelProjection"]["state"], "state:plan-go");
+
+  const auto replay = env.service->handle_github_pull_request_event(
+      pull_request_payload("edited", 42, original, "main", "222222222222"));
+  ASSERT_EQ(replay.status, 200) << replay.body.dump();
+  EXPECT_EQ(replay.body["invalidated"], 0);
+  EXPECT_EQ(replay.body["ignored"], 1);
+}
+
+TEST(FactoryServicePullRequestHead, BindsBaseOnFirstObservationThenInvalidatesOnRetarget) {
+  FactoryOutboxEnv env;
+  const auto head = drive_to_pr_head(env);
+  const auto id = head["id"].get<std::string>();
+  const auto original = head["head"].get<std::string>();
+  const auto implementation_go =
+      env.service->record_verdict(id, {{"kind", "implementation-go"},
+                                       {"artifact", original},
+                                       {"reviewer", "reviewer-3"},
+                                       {"author", "implementation-worker"}});
+  ASSERT_EQ(implementation_go.status, 200) << implementation_go.body.dump();
+
+  const auto bind = env.service->handle_github_pull_request_event(
+      pull_request_payload("edited", 42, original, "main", "111111111111"));
+  ASSERT_EQ(bind.status, 200) << bind.body.dump();
+  EXPECT_EQ(bind.body["invalidated"], 0);
+  EXPECT_EQ(bind.body["ignored"], 1);
+  auto task = env.service->get_task(id).body;
+  EXPECT_EQ(task["prBaseRef"], "main");
+  EXPECT_EQ(task["prBaseSha"], "111111111111");
+  EXPECT_TRUE(task["approvals"]["implementation"].get<bool>());
+
+  const auto retargeted = env.service->handle_github_pull_request_event(
+      pull_request_payload("edited", 42, original, "release", "111111111111"));
+  ASSERT_EQ(retargeted.status, 200) << retargeted.body.dump();
+  EXPECT_EQ(retargeted.body["invalidated"], 1);
+  task = env.service->get_task(id).body;
+  EXPECT_EQ(task["state"], "state:plan-go");
+  EXPECT_FALSE(task["approvals"]["implementation"].get<bool>());
+  EXPECT_EQ(task["prBaseRef"], "release");
+  EXPECT_EQ(task["prBaseSha"], "111111111111");
+  EXPECT_EQ(task["transitions"].back()["reason"], "pr_base_changed");
+  EXPECT_EQ(task["transitions"].back()["baseRef"], "release");
+}
+
+TEST(FactoryServicePullRequestHead, ReconcileDetectsBaseAdvanceWithoutHeadChange) {
+  FactoryOutboxEnv env;
+  const auto head = drive_to_pr_head(env);
+  const auto id = head["id"].get<std::string>();
+  const auto original = head["head"].get<std::string>();
+  const auto implementation_go =
+      env.service->record_verdict(id, {{"kind", "implementation-go"},
+                                       {"artifact", original},
+                                       {"reviewer", "reviewer-3"},
+                                       {"author", "implementation-worker"}});
+  ASSERT_EQ(implementation_go.status, 200) << implementation_go.body.dump();
+
+  env.gh->factory_pull_request_heads["HomericIntelligence/Odysseus#42"] =
+      FactoryPullRequestHead{42, original, "open", "main", "111111111111"};
+  const auto bind = env.service->reconcile_pull_requests();
+  ASSERT_EQ(bind.status, 200) << bind.body.dump();
+  EXPECT_EQ(bind.body["checked"], 1);
+  EXPECT_EQ(bind.body["invalidated"], 0);
+  EXPECT_EQ(bind.body["current"], 1);
+  EXPECT_TRUE(env.service->get_task(id).body["approvals"]["implementation"].get<bool>());
+
+  env.gh->factory_pull_request_heads["HomericIntelligence/Odysseus#42"] =
+      FactoryPullRequestHead{42, original, "open", "main", "222222222222"};
+  const auto invalidated = env.service->reconcile_pull_requests();
+  ASSERT_EQ(invalidated.status, 200) << invalidated.body.dump();
+  EXPECT_EQ(invalidated.body["invalidated"], 1);
+  EXPECT_EQ(invalidated.body["current"], 0);
+  auto task = env.service->get_task(id).body;
+  EXPECT_EQ(task["state"], "state:plan-go");
+  EXPECT_FALSE(task["approvals"]["implementation"].get<bool>());
+  EXPECT_EQ(task["artifacts"]["headSha"], original);
+  EXPECT_EQ(task["prBaseSha"], "222222222222");
+  EXPECT_EQ(task["transitions"].back()["reason"], "pr_base_changed");
 }
 
 TEST(FactoryServicePullRequestHead, InvalidatesPausedTaskAndDefersAdmissionUntilResume) {

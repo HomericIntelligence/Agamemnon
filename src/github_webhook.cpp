@@ -201,19 +201,31 @@ std::optional<FactoryPullRequestEvent> normalize_factory_pull_request_event(
   if (!pull_request.contains("number") || !pull_request["number"].is_number_integer() ||
       pull_request["number"].get<int>() <= 0 || !pull_request.contains("head") ||
       !pull_request["head"].is_object() || !pull_request["head"].contains("sha") ||
-      !pull_request["head"]["sha"].is_string())
+      !pull_request["head"]["sha"].is_string() || !pull_request.contains("base") ||
+      !pull_request["base"].is_object() || !pull_request["base"].contains("ref") ||
+      !pull_request["base"]["ref"].is_string() || !pull_request["base"].contains("sha") ||
+      !pull_request["base"]["sha"].is_string())
     return std::nullopt;
   const std::string head_sha = pull_request["head"]["sha"].get<std::string>();
-  if (head_sha.size() < 7 || head_sha.size() > 64 ||
-      !std::all_of(head_sha.begin(), head_sha.end(), [](unsigned char c) {
-        return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
-      }))
+  const std::string base_ref = pull_request["base"]["ref"].get<std::string>();
+  const std::string base_sha = pull_request["base"]["sha"].get<std::string>();
+  auto valid_sha = [](const std::string& sha) {
+    return sha.size() >= 7 && sha.size() <= 64 &&
+           std::all_of(sha.begin(), sha.end(), [](unsigned char c) {
+             return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f');
+           });
+  };
+  if (!valid_sha(head_sha) || !valid_sha(base_sha) || base_ref.empty() || base_ref.size() > 256 ||
+      !std::all_of(base_ref.begin(), base_ref.end(),
+                   [](unsigned char c) { return !std::isspace(c) && !std::iscntrl(c); }))
     return std::nullopt;
   FactoryPullRequestEvent event;
   event.action = action;
   event.repository = payload["repository"]["full_name"].get<std::string>();
   event.pull_request = pull_request["number"].get<int>();
   event.head_sha = head_sha;
+  event.base_ref = base_ref;
+  event.base_sha = base_sha;
   return event;
 }
 
