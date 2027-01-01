@@ -72,8 +72,10 @@ class FactoryService {
   /// Scans open issues in allowlisted repositories to recover lost or
   /// out-of-order intake webhooks. Idempotent against durable task state.
   FactoryResponse reconcile_intake();
-  /// Retries pending GitHub label projections from durable task state.
+  /// Retries GitHub label projections from durable task state.
   FactoryResponse reconcile_labels();
+  /// Retries publishing pending clarification questions to their source issue.
+  FactoryResponse reconcile_clarifications();
   /// Admits tasks whose verdict/clarification transition is durably pending
   /// and whose label projection is confirmed. Returns counts of examined,
   /// admitted, and still-pending tasks.
@@ -86,6 +88,8 @@ class FactoryService {
   FactoryResponse admit_locked_(const std::string& id, nlohmann::json& task);
   FactoryResponse finalize_label_projection_(const std::string& id, nlohmann::json& task,
                                              FactoryResponse response);
+  FactoryResponse publish_clarification_question_(const std::string& id, nlohmann::json& task,
+                                                  FactoryResponse response);
   FactoryResponse dispatch_outbox_(const std::string& id, nlohmann::json& task,
                                    FactoryResponse response);
 

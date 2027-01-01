@@ -137,6 +137,45 @@ bool valid_control_reason(const std::string& value) {
   return value.size() <= 320 && value.find_first_of("\r\n") == std::string::npos;
 }
 
+std::string hex_encode(const std::string& value) {
+  static constexpr char kHex[] = "0123456789abcdef";
+  std::string out;
+  out.reserve(value.size() * 2);
+  for (const unsigned char c : value) {
+    out.push_back(kHex[c >> 4]);
+    out.push_back(kHex[c & 0x0f]);
+  }
+  return out;
+}
+
+std::string clarification_comment_marker(const std::string& question_id) {
+  return "<!-- agamemnon-factory-question:" + hex_encode(question_id) + " -->";
+}
+
+std::string clarification_comment_body(const json& pending, const std::string& task_id) {
+  const auto question_id = pending.value("questionId", std::string{});
+  const auto scope_revision = pending.value("scopeRevision", std::string{});
+  const auto saved_state = pending.value("savedState", std::string{});
+  std::string body = clarification_comment_marker(question_id);
+  body += "\n\n### Factory clarification needed\n\n";
+  body += pending.value("question", std::string{});
+  body += "\n\n";
+  if (pending.contains("options") && pending["options"].is_array() && !pending["options"].empty()) {
+    body += "Options:\n";
+    for (const auto& option : pending["options"]) {
+      body += "- ";
+      body += option.is_string() ? option.get<std::string>() : option.dump();
+      body += "\n";
+    }
+    body += "\n";
+  }
+  body += "Question ID: `" + question_id + "`\n\n";
+  body += "Scope revision: `" + scope_revision + "`\n\n";
+  body += "Stage: `" + saved_state + "`\n\n";
+  body += "Task: `" + task_id + "`\n";
+  return body;
+}
+
 std::optional<FactoryState> retry_state_for_stage(const std::string& stage) {
   if (stage == "research") return FactoryState::ResearchNoGo;
   if (stage == "plan") return FactoryState::PlanNoGo;
@@ -379,6 +418,45 @@ FactoryResponse FactoryService::finalize_label_projection_(const std::string& id
   }
   response.body["labelProjection"] = projection;
   return response;
+}
+
+FactoryResponse FactoryService::publish_clarification_question_(const std::string& id, json& task,
+                                                                FactoryResponse response) {
+  if (!task.contains("pendingQuestion") || !task["pendingQuestion"].is_object()) return response;
+  auto& pending = task["pendingQuestion"];
+  if (!pending.contains("publication") || !pending["publication"].is_object())
+    pending["publication"] = {{"status", "pending"}, {"attempts", 0}};
+  auto& publication = pending["publication"];
+  if (publication.value("status", "") == "published" &&
+      !publication.value("commentId", "").empty()) {
+    if (response.body.is_object()) response.body["pendingQuestion"] = pending;
+    return response;
+  }
+  const auto now = now_iso8601();
+  publication["attempts"] = publication.value("attempts", 0) + 1;
+  publication["lastAttemptAt"] = now;
+  try {
+    const auto marker = clarification_comment_marker(pending.value("questionId", std::string{}));
+    const auto body = clarification_comment_body(pending, task.value("id", id));
+    const auto comment_id = store_.github_client()->ensure_factory_issue_comment(
+        task.value("repository", std::string{}), task.value("issue", 0), marker, body);
+    publication["status"] = "published";
+    publication["commentId"] = comment_id;
+    publication["publishedAt"] = now;
+    publication.erase("lastError");
+  } catch (const std::exception&) {
+    publication["status"] = "pending";
+    publication["lastError"] = "publish_failed";
+  }
+  task["updatedAt"] = now;
+  auto updated = persist_update(store_, id, task);
+  if (updated.status != 200) return updated;
+  updated.status = response.status;
+  if (response.body.is_object()) {
+    for (const auto& [key, value] : response.body.items())
+      if (key != "pendingQuestion") updated.body[key] = value;
+  }
+  return updated;
 }
 
 FactoryResponse FactoryService::dispatch_outbox_(const std::string& id, json& task,
@@ -1164,7 +1242,7 @@ FactoryResponse FactoryService::ask_clarification(const std::string& id, const j
   if (task.is_null()) return failure(404, "task_not_found");
   if (task["pendingQuestion"].is_object()) {
     if (task["pendingQuestion"].value("scopeRevision", "") == scope_revision)
-      return {200, projection(task)};
+      return publish_clarification_question_(id, task, {200, projection(task)});
     return failure(409, "clarification_pending");
   }
   if (task.value("operatorPaused", false)) return failure(409, "task_paused");
@@ -1181,7 +1259,8 @@ FactoryResponse FactoryService::ask_clarification(const std::string& id, const j
                              {"savedState", task.value("state", "")},
                              {"question", question_text},
                              {"options", options},
-                             {"askedAt", now}};
+                             {"askedAt", now},
+                             {"publication", {{"status", "pending"}, {"attempts", 0}}}};
   task["paused"] = true;
   task["pendingAdmission"] = false;
   task["claim"] = nullptr;
@@ -1194,7 +1273,8 @@ FactoryResponse FactoryService::ask_clarification(const std::string& id, const j
   auto response = persist_update(store_, id, task);
   if (response.status != 200) return response;
   response.status = 201;
-  return finalize_label_projection_(id, task, std::move(response));
+  response = finalize_label_projection_(id, task, std::move(response));
+  return publish_clarification_question_(id, task, std::move(response));
 }
 
 FactoryResponse FactoryService::answer_clarification(const std::string& id,
@@ -1856,6 +1936,35 @@ FactoryResponse FactoryService::reconcile_labels() {
   return {200, {{"checked", checked}, {"applied", applied}, {"pending", pending}}};
 }
 
+FactoryResponse FactoryService::reconcile_clarifications() {
+  std::lock_guard<std::mutex> lk(mutex_);
+  int checked = 0;
+  int published = 0;
+  int pending = 0;
+  try {
+    auto listed = store_.list_factory_tasks();
+    for (auto task : listed["tasks"]) {
+      if (!task.contains("pendingQuestion") || !task["pendingQuestion"].is_object()) continue;
+      ++checked;
+      const auto id = task.value("id", std::string{});
+      const auto result = publish_clarification_question_(id, task, {200, projection(task)});
+      if (result.status != 200) return result;
+      const bool is_published =
+          result.body.contains("pendingQuestion") && result.body["pendingQuestion"].is_object() &&
+          result.body["pendingQuestion"].contains("publication") &&
+          result.body["pendingQuestion"]["publication"].is_object() &&
+          result.body["pendingQuestion"]["publication"].value("status", "") == "published";
+      if (is_published)
+        ++published;
+      else
+        ++pending;
+    }
+  } catch (const std::exception&) {
+    return failure(503, "factory_unavailable");
+  }
+  return {200, {{"checked", checked}, {"published", published}, {"pending", pending}}};
+}
+
 FactoryResponse FactoryService::reconcile_admissions() {
   std::lock_guard<std::mutex> lk(mutex_);
   int checked = 0;
@@ -1974,7 +2083,7 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
                reply(response, result.status, result.body);
              });
 
-  // Reconcile endpoints retry intake, labels, admissions, and outbox independently.
+  // Reconcile endpoints retry intake, labels, clarifications, admissions, and outbox.
   server.Post("/v1/factory/reconcile-intake",
               [service, reply](const httplib::Request&, httplib::Response& response) {
                 if (!service) {
@@ -1992,6 +2101,16 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
                   return;
                 }
                 const auto result = service->reconcile_labels();
+                reply(response, result.status, result.body);
+              });
+
+  server.Post("/v1/factory/reconcile-clarifications",
+              [service, reply](const httplib::Request&, httplib::Response& response) {
+                if (!service) {
+                  reply(response, 503, {{"error", "factory_unavailable"}});
+                  return;
+                }
+                const auto result = service->reconcile_clarifications();
                 reply(response, result.status, result.body);
               });
 
@@ -2015,7 +2134,7 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
                 reply(response, result.status, result.body);
               });
 
-  // Combined reconcile runs the four idempotent repair passes in order.
+  // Combined reconcile runs the five idempotent repair passes in order.
   server.Post("/v1/factory/reconcile",
               [service, reply](const httplib::Request&, httplib::Response& response) {
                 if (!service) {
@@ -2032,6 +2151,11 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
                   reply(response, labels.status, labels.body);
                   return;
                 }
+                const auto clarifications = service->reconcile_clarifications();
+                if (clarifications.status != 200) {
+                  reply(response, clarifications.status, clarifications.body);
+                  return;
+                }
                 const auto admissions = service->reconcile_admissions();
                 if (admissions.status != 200) {
                   reply(response, admissions.status, admissions.body);
@@ -2045,6 +2169,7 @@ void register_factory_routes(httplib::Server& server, std::shared_ptr<FactorySer
                 reply(response, 200,
                       {{"intake", intake.body},
                        {"labels", labels.body},
+                       {"clarifications", clarifications.body},
                        {"admissions", admissions.body},
                        {"outbox", outbox.body}});
               });
