@@ -138,6 +138,14 @@ bool valid_control_reason(const std::string& value) {
   return value.size() <= 320 && value.find_first_of("\r\n") == std::string::npos;
 }
 
+constexpr std::size_t kMaxClarificationAnswerLength = 8000;
+
+bool valid_clarification_answer_text(const std::string& value) {
+  if (value.empty() || value.size() > kMaxClarificationAnswerLength) return false;
+  if (value.find('\0') != std::string::npos) return false;
+  return std::any_of(value.begin(), value.end(), [](unsigned char c) { return !std::isspace(c); });
+}
+
 constexpr std::size_t kMaxChildIssues = 20;
 constexpr std::string_view kChildIssueMarkerPrefix = "<!-- agamemnon-factory-child:";
 
@@ -1497,7 +1505,18 @@ FactoryResponse FactoryService::answer_clarification(const std::string& id,
     return failure(400, "missing_responder");
   const auto responder = request["responder"].get<std::string>();
   if (!valid_identifier(responder)) return failure(400, "invalid_responder");
-  const bool changes = request.value("changesRequirements", false);
+  bool changes = false;
+  if (request.contains("changesRequirements")) {
+    if (!request["changesRequirements"].is_boolean())
+      return failure(400, "invalid_changes_requirements");
+    changes = request["changesRequirements"].get<bool>();
+  }
+  std::string answer_text;
+  if (request.contains("answer")) {
+    if (!request["answer"].is_string()) return failure(400, "invalid_answer");
+    answer_text = request["answer"].get<std::string>();
+    if (!valid_clarification_answer_text(answer_text)) return failure(400, "invalid_answer");
+  }
 
   std::lock_guard<std::mutex> lk(mutex_);
   auto task = store_.get_factory_task(id);
@@ -1513,7 +1532,8 @@ FactoryResponse FactoryService::answer_clarification(const std::string& id,
                                                                                   : json::object();
         if (answer.value("scopeRevision", "") != scope_revision)
           return failure(409, "scope_mismatch");
-        if (answer.value("changesRequirements", false) != changes)
+        if (answer.value("changesRequirements", false) != changes ||
+            answer.value("responder", "") != responder || answer.value("text", "") != answer_text)
           return failure(409, "question_not_pending");
         return {200, projection(task)};
       }
@@ -1563,6 +1583,7 @@ FactoryResponse FactoryService::answer_clarification(const std::string& id,
   history["answer"] = {{"scopeRevision", scope_revision},
                        {"changesRequirements", changes},
                        {"responder", responder},
+                       {"text", answer_text},
                        {"answeredAt", now}};
   history["outcome"] = outcome->resume ? "resumed" : "rerouted_to_research";
   if (outcome->reroute_to_research && task["questions"].is_array()) {

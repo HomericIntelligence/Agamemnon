@@ -2039,6 +2039,75 @@ TEST(FactoryServiceClarification, RequiresActiveClaimAndWellFormedQuestion) {
   EXPECT_EQ(missing_question.body["error"], "missing_question");
 }
 
+TEST(FactoryServiceClarification, AnswerReplayRequiresMatchingResponderAndText) {
+  FactoryEnv env;
+  seed_issue_readback(*env.gh, 27, "state:needs-research");
+  const auto task = admitted_with_artifact(env, "research-digest", "sha256:research-1");
+  const auto id = task["id"].get<std::string>();
+  ASSERT_EQ(env.service
+                ->ask_clarification(id, {{"questionId", "Q-1"},
+                                         {"scopeRevision", "rev-1"},
+                                         {"question", "Which repository?"}})
+                .status,
+            201);
+
+  const auto wrong_changes = env.service->answer_clarification(
+      id, "Q-1",
+      {{"scopeRevision", "rev-1"}, {"responder", "operator-1"}, {"changesRequirements", "yes"}});
+  EXPECT_EQ(wrong_changes.status, 400);
+  EXPECT_EQ(wrong_changes.body["error"], "invalid_changes_requirements");
+
+  for (const auto& invalid_answer :
+       json::array({json(7), json(""), json("  \n\t"), json(std::string(8001, 'x')),
+                    json(std::string("bad\0text", 8))})) {
+    const auto response = env.service->answer_clarification(
+        id, "Q-1",
+        {{"scopeRevision", "rev-1"}, {"responder", "operator-1"}, {"answer", invalid_answer}});
+    EXPECT_EQ(response.status, 400) << invalid_answer.dump();
+    EXPECT_EQ(response.body["error"], "invalid_answer");
+  }
+  const auto still_paused = env.service->get_task(id);
+  ASSERT_EQ(still_paused.status, 200);
+  EXPECT_TRUE(still_paused.body["paused"].get<bool>());
+  EXPECT_EQ(still_paused.body["pendingQuestion"]["questionId"], "Q-1");
+
+  const auto answered = env.service->answer_clarification(
+      id, "Q-1",
+      {{"scopeRevision", "rev-1"}, {"responder", "operator-1"}, {"answer", "Use Odysseus"}});
+  ASSERT_EQ(answered.status, 200) << answered.body.dump();
+  EXPECT_EQ(answered.body["questions"][0]["answer"]["text"], "Use Odysseus");
+  EXPECT_EQ(answered.body["questions"][0]["answer"]["responder"], "operator-1");
+
+  const auto replay = env.service->answer_clarification(
+      id, "Q-1",
+      {{"scopeRevision", "rev-1"}, {"responder", "operator-1"}, {"answer", "Use Odysseus"}});
+  EXPECT_EQ(replay.status, 200);
+  EXPECT_EQ(replay.body["questions"].size(), 1u);
+
+  const auto changed_responder = env.service->answer_clarification(
+      id, "Q-1",
+      {{"scopeRevision", "rev-1"}, {"responder", "operator-2"}, {"answer", "Use Odysseus"}});
+  EXPECT_EQ(changed_responder.status, 409);
+  EXPECT_EQ(changed_responder.body["error"], "question_not_pending");
+
+  const auto changed_text = env.service->answer_clarification(
+      id, "Q-1",
+      {{"scopeRevision", "rev-1"}, {"responder", "operator-1"}, {"answer", "Use Agamemnon"}});
+  EXPECT_EQ(changed_text.status, 409);
+  EXPECT_EQ(changed_text.body["error"], "question_not_pending");
+
+  const auto omitted_text = env.service->answer_clarification(
+      id, "Q-1", {{"scopeRevision", "rev-1"}, {"responder", "operator-1"}});
+  EXPECT_EQ(omitted_text.status, 409);
+  EXPECT_EQ(omitted_text.body["error"], "question_not_pending");
+
+  const auto unchanged = env.service->get_task(id);
+  ASSERT_EQ(unchanged.status, 200);
+  EXPECT_EQ(unchanged.body["questions"].size(), 1u);
+  EXPECT_EQ(unchanged.body["questions"][0]["answer"]["responder"], "operator-1");
+  EXPECT_EQ(unchanged.body["questions"][0]["answer"]["text"], "Use Odysseus");
+}
+
 TEST(FactoryServiceClarification, AnswerRequiresResponderIdentity) {
   FactoryEnv env;
   seed_issue_readback(*env.gh, 27, "state:needs-research");

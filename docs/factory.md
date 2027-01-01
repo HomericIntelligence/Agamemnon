@@ -221,9 +221,15 @@ returns `409 clarification_issue_ineligible` with the failing reasons; a
 readback failure returns `503 factory_issue_unavailable`. The task remains
 paused in both cases. Authorization is enforced by the authenticated API
 boundary, and answers must include a non-empty `responder` identity that is
-validated and persisted with the answer record. Repeated matching answers to
-already-recorded questions are idempotent; a changed answer or ineligible task
-is rejected. A
+validated and persisted with the answer record. `changesRequirements` must be a
+boolean when present (`400 invalid_changes_requirements`). Answers may include
+an optional bounded non-empty `answer` text (at most 8000 bytes, no NUL); an
+empty/whitespace, oversized, NUL-containing, or non-string value returns
+`400 invalid_answer`. The answer text and responder are persisted with the
+answer record. Repeated matching answers to already-recorded questions are
+idempotent; a replay with a different responder, `changesRequirements`, scope,
+or answer text is rejected with `409 question_not_pending`, as is an ineligible
+task. A
 clarification-only answer resumes the saved stage. An answer with
 `changesRequirements: true` reroutes to research, invalidates affected
 approvals, marks earlier question records superseded, and retains the task as
