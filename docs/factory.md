@@ -209,11 +209,18 @@ and PR head is idempotent; a different receipt returns
 
 ## Clarifications
 
-Asking a clarification stores one pending question with a stable `questionId`
-and `scopeRevision`, pauses the task, releases the claim, projects
-`attention:clarification`, and publishes the question as a marker-tagged comment
-on the source GitHub issue. Publication is tracked durably on the pending
-question: failures leave the question paused with publication `pending` and
+Asking a clarification stores one pending question with a stable `questionId`,
+`scopeRevision`, saved stage, and current artifact digest, pauses the task,
+releases the claim, projects `attention:clarification`, and publishes the
+question as a marker-tagged comment on the source GitHub issue. The question
+must be non-empty, non-whitespace, at most 8000 bytes, without NUL, and must
+not contain the reserved clarification marker prefix; invalid questions return
+`400 invalid_question`. Optional `options` must be an array of at most 20
+non-empty bounded strings (at most 1000 bytes) or non-empty bounded objects (at
+most 2000 serialized bytes), without the reserved marker prefix in their text
+or serialized values; invalid options return `400 invalid_options`. Publication
+is tracked durably on the pending question: failures leave the question paused
+with publication `pending` and
 `lastError`, and `/v1/factory/reconcile-clarifications` retries idempotently by
 reusing the existing marker comment instead of posting a duplicate. Replaying
 the same pending question retries an unfinished publication without creating a

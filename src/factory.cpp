@@ -140,11 +140,44 @@ bool valid_control_reason(const std::string& value) {
 }
 
 constexpr std::size_t kMaxClarificationAnswerLength = 8000;
+constexpr std::size_t kMaxClarificationQuestionLength = 8000;
+constexpr std::size_t kMaxClarificationOptions = 20;
+constexpr std::size_t kMaxClarificationOptionLength = 1000;
+constexpr std::size_t kMaxClarificationOptionObjectLength = 2000;
+constexpr std::string_view kClarificationQuestionMarkerPrefix = "<!-- agamemnon-factory-question:";
 
 bool valid_clarification_answer_text(const std::string& value) {
   if (value.empty() || value.size() > kMaxClarificationAnswerLength) return false;
   if (value.find('\0') != std::string::npos) return false;
   return std::any_of(value.begin(), value.end(), [](unsigned char c) { return !std::isspace(c); });
+}
+
+bool contains_clarification_marker(const std::string& value) {
+  return value.find(kClarificationQuestionMarkerPrefix) != std::string::npos;
+}
+
+bool valid_clarification_question(const std::string& value) {
+  if (value.empty() || value.size() > kMaxClarificationQuestionLength) return false;
+  if (value.find('\0') != std::string::npos) return false;
+  if (contains_clarification_marker(value)) return false;
+  return std::any_of(value.begin(), value.end(), [](unsigned char c) { return !std::isspace(c); });
+}
+
+bool valid_clarification_option(const json& option) {
+  if (option.is_string()) {
+    const auto& text = option.get_ref<const std::string&>();
+    if (text.empty() || text.size() > kMaxClarificationOptionLength) return false;
+    if (text.find('\0') != std::string::npos) return false;
+    if (contains_clarification_marker(text)) return false;
+    return std::any_of(text.begin(), text.end(), [](unsigned char c) { return !std::isspace(c); });
+  }
+  if (option.is_object()) {
+    if (option.empty()) return false;
+    const auto dump = option.dump();
+    if (dump.size() > kMaxClarificationOptionObjectLength) return false;
+    return !contains_clarification_marker(dump);
+  }
+  return false;
 }
 
 constexpr std::size_t kMaxChildIssues = 20;
@@ -241,7 +274,7 @@ std::string hex_encode(const std::string& value) {
 }
 
 std::string clarification_comment_marker(const std::string& question_id) {
-  return "<!-- agamemnon-factory-question:" + hex_encode(question_id) + " -->";
+  return std::string(kClarificationQuestionMarkerPrefix) + hex_encode(question_id) + " -->";
 }
 
 std::string child_issue_body(const json& task, const std::string& task_id,
@@ -260,6 +293,7 @@ std::string clarification_comment_body(const json& pending, const std::string& t
   const auto question_id = pending.value("questionId", std::string{});
   const auto scope_revision = pending.value("scopeRevision", std::string{});
   const auto saved_state = pending.value("savedState", std::string{});
+  const auto artifact = pending.value("artifact", std::string{});
   std::string body = clarification_comment_marker(question_id);
   body += "\n\n### Factory clarification needed\n\n";
   body += pending.value("question", std::string{});
@@ -276,6 +310,7 @@ std::string clarification_comment_body(const json& pending, const std::string& t
   body += "Question ID: `" + question_id + "`\n\n";
   body += "Scope revision: `" + scope_revision + "`\n\n";
   body += "Stage: `" + saved_state + "`\n\n";
+  if (!artifact.empty()) body += "Artifact: `" + artifact + "`\n\n";
   body += "Task: `" + task_id + "`\n";
   return body;
 }
@@ -1452,6 +1487,14 @@ FactoryResponse FactoryService::ask_clarification(const std::string& id, const j
   if (!valid_identifier(scope_revision)) return failure(400, "missing_scope_revision");
   const auto question_text = request.value("question", std::string{});
   if (question_text.empty()) return failure(400, "missing_question");
+  if (!valid_clarification_question(question_text)) return failure(400, "invalid_question");
+  if (request.contains("options")) {
+    if (!request["options"].is_array() || request["options"].size() > kMaxClarificationOptions)
+      return failure(400, "invalid_options");
+    for (const auto& option : request["options"]) {
+      if (!valid_clarification_option(option)) return failure(400, "invalid_options");
+    }
+  }
   const auto requested_id = request.value("questionId", std::string{});
   if (!requested_id.empty() && !valid_identifier(requested_id))
     return failure(400, "invalid_question_id");
@@ -1471,11 +1514,11 @@ FactoryResponse FactoryService::ask_clarification(const std::string& id, const j
 
   const auto now = now_iso8601();
   const std::string question_id = requested_id.empty() ? "Q-" + generate_uuid() : requested_id;
-  json options = request.contains("options") && request["options"].is_array() ? request["options"]
-                                                                              : json::array();
+  json options = request.contains("options") ? request["options"] : json::array();
   task["pendingQuestion"] = {{"questionId", question_id},
                              {"scopeRevision", scope_revision},
                              {"savedState", task.value("state", "")},
+                             {"artifact", task.value("artifact", "")},
                              {"question", question_text},
                              {"options", options},
                              {"askedAt", now},
