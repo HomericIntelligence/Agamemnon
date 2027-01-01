@@ -196,7 +196,11 @@ PR already bound to the task; mismatch returns `409 pr_number_mismatch`.
 Before recording, Agamemnon reads back
 the current PR head, required checks, review threads, approvals, signatures,
 merge queue use, and auto-merge ownership; readback failure or denial fails
-closed. It also reads back the source issue and requires it to be closed before
+closed. It also reads back the PR's actual changed files (including prior paths
+for renames) and the head `.gitmodules` submodule paths, combines them with the
+caller-supplied `changedPaths`, and treats submodule paths as repository-protected
+prefixes during low-risk classification. It also reads back the source issue and
+requires it to be closed before
 completion: an open issue returns `409 merge_issue_not_closed` and a readback
 failure returns `503 merge_issue_unavailable`. The receipt persists the PR
 number, issue-closure evidence, and gate evidence. Replaying the same merged SHA

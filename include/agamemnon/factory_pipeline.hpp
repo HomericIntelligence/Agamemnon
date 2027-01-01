@@ -264,6 +264,10 @@ struct MergeGateReadback {
   std::vector<MergeGateCheck> checks;
   bool checks_complete = true;
   std::vector<std::string> required_checks;
+  /// PR file paths read back from GitHub, including prior paths for renames.
+  std::vector<std::string> changed_paths;
+  /// Repository-defined protected prefixes derived from head .gitmodules paths.
+  std::vector<std::string> protected_paths;
 };
 
 struct MergeGateDecision {

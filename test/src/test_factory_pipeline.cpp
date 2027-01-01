@@ -561,6 +561,9 @@ TEST(FactoryPipelineTest, MergePolicyDeniesProtectedSecretAndInvalidPaths) {
   EXPECT_FALSE(classify_merge_risk({"../outside.txt"}).autonomous);
   EXPECT_FALSE(classify_merge_risk({"src/ok.cpp"}, true).autonomous);
   EXPECT_FALSE(classify_merge_risk({"infra/main.tf"}, false, {"infra/"}).autonomous);
+  EXPECT_FALSE(classify_merge_risk({"control/Agamemnon"}, false, {"control/Agamemnon"}).autonomous);
+  EXPECT_FALSE(classify_merge_risk({"control/Agamemnon/src/app.cpp"}, false, {"control/Agamemnon"})
+                   .autonomous);
 }
 
 TEST(FactoryPipelineTest, MergeGateAcceptsVerifiedMergedDelivery) {

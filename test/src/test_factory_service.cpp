@@ -3079,6 +3079,22 @@ TEST(FactoryServiceMergeReceipt, RequiresDriveGreenLeaseBoundHeadAndRecordsRecei
             gate_denied.body["reasons"].end());
   env.gh->merge_gate_readback = valid_merge_gate(pr_head);
 
+  // Read-back files and submodule paths can override a caller-supplied low-risk list.
+  auto hidden_risk = valid_merge_gate(pr_head);
+  hidden_risk.changed_paths = {"docs/adr/027-contract.md"};
+  env.gh->merge_gate_readback = hidden_risk;
+  const auto hidden_risk_response = env.service->record_merge_receipt(id, auto_request);
+  EXPECT_EQ(hidden_risk_response.status, 409);
+  EXPECT_EQ(hidden_risk_response.body["error"], "high_risk_merge_requires_human");
+  auto hidden_submodule = valid_merge_gate(pr_head);
+  hidden_submodule.changed_paths = {"control/Agamemnon"};
+  hidden_submodule.protected_paths = {"control/Agamemnon"};
+  env.gh->merge_gate_readback = hidden_submodule;
+  const auto hidden_submodule_response = env.service->record_merge_receipt(id, auto_request);
+  EXPECT_EQ(hidden_submodule_response.status, 409);
+  EXPECT_EQ(hidden_submodule_response.body["error"], "high_risk_merge_requires_human");
+  env.gh->merge_gate_readback = valid_merge_gate(pr_head);
+
   // Completion requires verified issue closure readback.
   const auto open_issue = env.service->record_merge_receipt(id, auto_request);
   EXPECT_EQ(open_issue.status, 409);
