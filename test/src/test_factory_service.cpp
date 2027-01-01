@@ -166,6 +166,28 @@ std::string requested_role_for_scope(const std::string& scope) {
   return "research";
 }
 
+json escalation_request(const std::string& id, const std::string& request_id,
+                        const std::string& generation, const std::string& artifact,
+                        const std::string& reason = "blocked on missing design decision") {
+  return {{"id", request_id},
+          {"type", "escalation"},
+          {"repository", "HomericIntelligence/Odysseus"},
+          {"issue", 27},
+          {"parentTask", id},
+          {"attemptGeneration", generation},
+          {"requester", "research-worker"},
+          {"requesterRole", "research"},
+          {"requesterSession", "research-session"},
+          {"requesterWorker", "research-worker"},
+          {"requestedStage", "state:needs-research"},
+          {"requestedRole", "research"},
+          {"requestedBudget", 1},
+          {"artifact", artifact},
+          {"reason", reason},
+          {"causationId", "dispatch-" + generation},
+          {"correlationId", id}};
+}
+
 json rework_request(const std::string& id, const std::string& request_id, const std::string& scope,
                     const std::string& generation, const std::string& head,
                     const std::string& requester_role = "implementation") {
@@ -1165,6 +1187,66 @@ TEST(FactoryServiceRework, ScopeDeterminesRouteInvalidationAndAttempt) {
     EXPECT_EQ(admitted.body["state"], "state:needs-research");
     EXPECT_EQ(admitted.body["claim"]["role"], "research");
   }
+}
+
+TEST(FactoryServiceEscalation, WorkRequestRoutesTaskToNeedsHumanAndReleasesClaim) {
+  FactoryOutboxEnv env;
+  const auto task = admitted_with_artifact(env, "research-digest", "sha256:research-1");
+  const auto id = task["id"].get<std::string>();
+  const auto generation = std::to_string(task.value("generation", 2));
+  const auto request = escalation_request(id, "wr-esc-1", generation, "sha256:research-1");
+
+  auto missing_reason = request;
+  missing_reason.erase("reason");
+  const auto missing = env.service->submit_work_request(id, missing_reason);
+  EXPECT_EQ(missing.status, 400);
+  EXPECT_EQ(missing.body["error"], "missing_escalation_reason");
+
+  auto typed_reason = request;
+  typed_reason["reason"] = 5;
+  const auto wrong_type = env.service->submit_work_request(id, typed_reason);
+  EXPECT_EQ(wrong_type.status, 400);
+  EXPECT_EQ(wrong_type.body["error"], "invalid_escalation_reason");
+
+  auto empty_reason = request;
+  empty_reason["reason"] = "";
+  const auto empty = env.service->submit_work_request(id, empty_reason);
+  EXPECT_EQ(empty.status, 400);
+  EXPECT_EQ(empty.body["error"], "missing_escalation_reason");
+
+  auto invalid_reason = request;
+  invalid_reason["reason"] = "first line\nsecond line";
+  const auto invalid = env.service->submit_work_request(id, invalid_reason);
+  EXPECT_EQ(invalid.status, 400);
+  EXPECT_EQ(invalid.body["error"], "invalid_escalation_reason");
+
+  const auto before = env.service->get_task(id);
+  ASSERT_EQ(before.status, 200) << before.body.dump();
+  EXPECT_EQ(before.body["state"], "state:needs-research");
+  EXPECT_FALSE(before.body["claim"].is_null());
+
+  const auto escalated = env.service->submit_work_request(id, request);
+  ASSERT_EQ(escalated.status, 201) << escalated.body.dump();
+  EXPECT_EQ(escalated.body["state"], "state:needs-human");
+  EXPECT_TRUE(escalated.body["claim"].is_null());
+  EXPECT_FALSE(escalated.body["pendingAdmission"].get<bool>());
+  EXPECT_EQ(escalated.body["labelProjection"]["state"], "state:needs-human");
+  EXPECT_EQ(escalated.body["labelProjection"]["status"], "applied");
+  EXPECT_EQ(escalated.body["transitions"].back()["reason"], "escalation_requested");
+  EXPECT_EQ(escalated.body["transitions"].back()["to"], "state:needs-human");
+  ASSERT_EQ(escalated.body["escalations"].size(), 1u);
+  EXPECT_EQ(escalated.body["escalations"][0]["reason"], "blocked on missing design decision");
+  EXPECT_EQ(escalated.body["escalations"][0]["requesterRole"], "research");
+  EXPECT_EQ(escalated.body["escalations"][0]["role"], "research");
+  EXPECT_EQ(escalated.body["workRequestRecords"]["wr-esc-1"]["type"], "escalation");
+
+  const auto blocked = env.service->admit(id, json::object());
+  EXPECT_EQ(blocked.status, 409);
+  EXPECT_EQ(blocked.body["error"], "already_admitted");
+
+  const auto replay = env.service->submit_work_request(id, request);
+  ASSERT_EQ(replay.status, 200) << replay.body.dump();
+  EXPECT_EQ(replay.body["escalations"].size(), 1u);
 }
 
 TEST(FactoryServiceRework, RejectsMissingIdentityFindingsScopeClaimAndArtifactDrift) {
