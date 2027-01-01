@@ -16,6 +16,7 @@
 #include <limits>
 #include <optional>
 #include <regex>
+#include <set>
 #include <stdexcept>
 #include <string>
 #include <utility>
@@ -1922,7 +1923,7 @@ FactoryResponse FactoryService::record_merge_receipt(const std::string& id, cons
   if (request.contains("humanApproved") && !request["humanApproved"].is_boolean())
     return failure(400, "invalid_human_approved");
   const bool model_escalated = request.value("modelEscalated", false);
-  const MergePolicyDecision policy = classify_merge_risk(paths, model_escalated);
+  const MergePolicyDecision request_policy = classify_merge_risk(paths, model_escalated);
 
   std::lock_guard<std::mutex> lk(mutex_);
   auto task = store_.get_factory_task(id);
@@ -1955,7 +1956,8 @@ FactoryResponse FactoryService::record_merge_receipt(const std::string& id, cons
   if (task.contains("mergePolicy") && task["mergePolicy"].is_object() &&
       task["mergePolicy"].value("autonomous", true) == false && !human_approved)
     return failure(409, "high_risk_merge_requires_human");
-  if (!policy.autonomous && !human_approved) return failure(409, "high_risk_merge_requires_human");
+  if (!request_policy.autonomous && !human_approved)
+    return failure(409, "high_risk_merge_requires_human");
 
   MergeGateReadback readback;
   try {
@@ -1966,6 +1968,21 @@ FactoryResponse FactoryService::record_merge_receipt(const std::string& id, cons
   }
   const auto gate = evaluate_merge_gate(readback, pr_head, merged_sha, config_.merge_identity);
   if (!gate.approved) return {409, {{"error", "merge_gate_denied"}, {"reasons", gate.reasons}}};
+
+  // Classify the union of caller-supplied and GitHub-read-back paths, treating
+  // submodule paths derived from head .gitmodules as repository-protected.
+  std::vector<std::string> effective_paths = paths;
+  effective_paths.insert(effective_paths.end(), readback.changed_paths.begin(),
+                         readback.changed_paths.end());
+  const MergePolicyDecision readback_policy =
+      classify_merge_risk(effective_paths, model_escalated, readback.protected_paths);
+  MergePolicyDecision policy = request_policy;
+  policy.autonomous = request_policy.autonomous && readback_policy.autonomous;
+  std::set<std::string> merged_reasons(request_policy.reasons.begin(),
+                                       request_policy.reasons.end());
+  merged_reasons.insert(readback_policy.reasons.begin(), readback_policy.reasons.end());
+  policy.reasons.assign(merged_reasons.begin(), merged_reasons.end());
+  if (!policy.autonomous && !human_approved) return failure(409, "high_risk_merge_requires_human");
 
   FactoryIssueReadback issue_readback;
   try {

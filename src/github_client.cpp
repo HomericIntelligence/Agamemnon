@@ -18,6 +18,8 @@ namespace agamemnon {
 
 namespace {
 
+std::string base64_decode(const std::string& body);
+
 size_t write_callback(char* ptr, size_t size, size_t nmemb, void* userdata) {
   auto* buf = static_cast<std::string*>(userdata);
   buf->append(ptr, size * nmemb);
@@ -1036,6 +1038,113 @@ query($owner: String!, $name: String!, $number: Int!) {
   result.merge_queue_used = added_to_queue && removed_from_queue;
   result.auto_merge_enabled = auto_merge_enabled;
   result.auto_merge_actor = auto_merge_actor;
+
+  // Read back actual PR files so deterministic merge-risk classification does
+  // not depend on caller-supplied paths. Reject malformed or truncated data.
+  const bool valid_head =
+      result.head_sha.size() >= 7 && result.head_sha.size() <= 64 &&
+      std::all_of(result.head_sha.begin(), result.head_sha.end(),
+                  [](unsigned char c) { return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f'); });
+  if (!valid_head) throw std::runtime_error("GitHub merge gate readback invalid head SHA");
+  for (int page = 1;; ++page) {
+    if (page > 42) throw std::runtime_error("GitHub merge gate changed files truncated");
+    const auto response = do_get(repo_base + "/pulls/" + std::to_string(pull_request) +
+                                 "/files?per_page=100&page=" + std::to_string(page));
+    if (response.status != 200)
+      throw std::runtime_error("GitHub merge gate changed files HTTP " +
+                               std::to_string(response.status));
+    const auto files = parse_json(response, "merge gate changed files");
+    if (!files.is_array())
+      throw std::runtime_error("GitHub merge gate readback malformed changed files");
+    for (const auto& file : files) {
+      if (!file.is_object() || !file.contains("filename") || !file["filename"].is_string())
+        throw std::runtime_error("GitHub merge gate readback malformed changed file");
+      const auto filename = file["filename"].get<std::string>();
+      if (filename.empty() || filename.size() > 4096)
+        throw std::runtime_error("GitHub merge gate readback malformed changed file");
+      result.changed_paths.push_back(filename);
+      if (file.contains("previous_filename") && !file["previous_filename"].is_null()) {
+        if (!file["previous_filename"].is_string())
+          throw std::runtime_error("GitHub merge gate readback malformed previous filename");
+        const auto previous = file["previous_filename"].get<std::string>();
+        if (previous.empty() || previous.size() > 4096)
+          throw std::runtime_error("GitHub merge gate readback malformed previous filename");
+        result.changed_paths.push_back(previous);
+      }
+    }
+    if (files.size() < 100) break;
+  }
+
+  // Derive submodule paths from the head .gitmodules so gitlink-only changes
+  // are always classified as protected.
+  auto trim = [](const std::string& value) {
+    const auto first = value.find_first_not_of(" \t");
+    if (first == std::string::npos) return std::string{};
+    const auto last = value.find_last_not_of(" \t");
+    return value.substr(first, last - first + 1);
+  };
+  const auto gitmodules =
+      do_get(repo_base + "/contents/.gitmodules?ref=" + encode_segment(result.head_sha));
+  if (gitmodules.status == 200) {
+    const auto content = parse_json(gitmodules, "merge gate gitmodules");
+    if (!content.is_object() || !content.contains("encoding") || content["encoding"] != "base64" ||
+        !content.contains("content") || !content["content"].is_string())
+      throw std::runtime_error("GitHub merge gate readback malformed gitmodules");
+    std::string text;
+    try {
+      text = base64_decode(content["content"].get<std::string>());
+    } catch (const std::exception&) {
+      throw std::runtime_error("GitHub merge gate readback malformed gitmodules content");
+    }
+    std::size_t offset = 0;
+    while (offset < text.size()) {
+      const auto newline = text.find('\n', offset);
+      auto line =
+          text.substr(offset, newline == std::string::npos ? std::string::npos : newline - offset);
+      if (!line.empty() && line.back() == '\r') line.pop_back();
+      line = trim(line);
+      if (!line.empty() && line.front() != '#' && line.front() != ';' && line.front() != '[') {
+        const auto eq = line.find('=');
+        if (eq == std::string::npos) {
+          const auto key = trim(line);
+          if (key == "path")
+            throw std::runtime_error("GitHub merge gate readback malformed gitmodules path");
+        } else {
+          const auto key = trim(line.substr(0, eq));
+          if (key == "path") {
+            auto value = trim(line.substr(eq + 1));
+            if (value.size() >= 2 && value.front() == '"' && value.back() == '"') {
+              value = value.substr(1, value.size() - 2);
+              if (value.find('"') != std::string::npos || value.find('\\') != std::string::npos)
+                throw std::runtime_error("GitHub merge gate readback malformed gitmodules path");
+            } else if (value.find('"') != std::string::npos ||
+                       value.find('\\') != std::string::npos) {
+              throw std::runtime_error("GitHub merge gate readback malformed gitmodules path");
+            }
+            bool valid = !value.empty() && value.size() <= 4096 && value.front() != '/' &&
+                         value.find('\0') == std::string::npos;
+            std::size_t start = 0;
+            while (valid) {
+              const auto next = value.find('/', start);
+              const auto segment =
+                  value.substr(start, next == std::string::npos ? std::string::npos : next - start);
+              if (segment.empty() || segment == "." || segment == "..") valid = false;
+              if (next == std::string::npos) break;
+              start = next + 1;
+            }
+            if (!valid)
+              throw std::runtime_error("GitHub merge gate readback malformed gitmodules path");
+            result.protected_paths.push_back(value);
+          }
+        }
+      }
+      if (newline == std::string::npos) break;
+      offset = newline + 1;
+    }
+  } else if (gitmodules.status != 404) {
+    throw std::runtime_error("GitHub merge gate gitmodules HTTP " +
+                             std::to_string(gitmodules.status));
+  }
   return result;
 }
 

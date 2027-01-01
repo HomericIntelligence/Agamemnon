@@ -264,6 +264,14 @@ TEST(FactoryMergeGateReadback, ReadsCurrentHeadChecksRulesSignaturesQueueAndAuto
     Response rules_response{200, "[]", ""};
     Response protection_response{404, "{}", ""};
     Response events_response{200, "[]", ""};
+    Response files_response{
+        200,
+        R"([{"filename":"src/app.cpp"},{"filename":"src/new.cpp","previous_filename":"src/old.cpp"}])",
+        ""};
+    Response gitmodules_response{
+        200,
+        R"({"encoding":"base64","content":"W3N1Ym1vZHVsZSAiYWdhbWVtbm9uIl0KCXBhdGggPSBjb250cm9sL0FnYW1lbW5vbgoJdXJsID0gaHR0cHM6Ly9leGFtcGxlLmNvbS9BZ2FtZW1ub24uZ2l0Cg=="})",
+        ""};
 
    protected:
     Response do_post(const std::string&, const std::string&) const override {
@@ -273,6 +281,8 @@ TEST(FactoryMergeGateReadback, ReadsCurrentHeadChecksRulesSignaturesQueueAndAuto
       if (url.find("/rules/branches/") != std::string::npos) return rules_response;
       if (url.find("/protection") != std::string::npos) return protection_response;
       if (url.find("/events?") != std::string::npos) return events_response;
+      if (url.find("/pulls/7/files?") != std::string::npos) return files_response;
+      if (url.find("/contents/.gitmodules?ref=") != std::string::npos) return gitmodules_response;
       return {404, "{}", ""};
     }
   } client;
@@ -351,8 +361,22 @@ TEST(FactoryMergeGateReadback, ReadsCurrentHeadChecksRulesSignaturesQueueAndAuto
   EXPECT_EQ(readback.auto_merge_actor, "factory-bot");
   EXPECT_EQ(readback.required_approving_reviews, 1);
   EXPECT_EQ(readback.approving_reviews, 1);
+  EXPECT_EQ(readback.changed_paths,
+            (std::vector<std::string>{"src/app.cpp", "src/new.cpp", "src/old.cpp"}));
+  EXPECT_EQ(readback.protected_paths, (std::vector<std::string>{"control/Agamemnon"}));
   const auto decision = evaluate_merge_gate(readback, head, merged, "factory-bot");
   EXPECT_TRUE(decision.approved) << decision.reasons.front();
+
+  client.files_response = {200, "{}", ""};
+  EXPECT_THROW(client.factory_merge_gate_readback("example/control", 7, head), std::runtime_error);
+  client.files_response = {200, R"([{"filename":"src/app.cpp"}])", ""};
+  client.gitmodules_response = {200, R"({"encoding":"base64","content":"!!!"})", ""};
+  EXPECT_THROW(client.factory_merge_gate_readback("example/control", 7, head), std::runtime_error);
+  client.gitmodules_response = {
+      200, R"({"encoding":"base64","content":"cGF0aCA9IC4uL2VzY2FwZQo="})", ""};
+  EXPECT_THROW(client.factory_merge_gate_readback("example/control", 7, head), std::runtime_error);
+  client.gitmodules_response = {404, "{}", ""};
+  EXPECT_NO_THROW(client.factory_merge_gate_readback("example/control", 7, head));
 }
 
 TEST(FactoryMergeGateReadback, FailsClosedOnTransportAndHeadMismatch) {
