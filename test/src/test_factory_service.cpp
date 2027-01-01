@@ -1531,17 +1531,38 @@ TEST(FactoryServiceChildIssues, FailedChildCreationStaysPendingAndRetriesIdempot
 }
 
 TEST(FactoryServiceRework, RejectsMissingIdentityFindingsScopeClaimAndArtifactDrift) {
-  FactoryEnv env;
-  const auto id = create_id(env);
-  const auto inactive = env.service->submit_work_request(
-      id, rework_request(id, "wr-inactive", "implementation", "1", ""));
-  EXPECT_EQ(inactive.status, 409);
-  EXPECT_EQ(inactive.body["error"], "claim_inactive");
+  {
+    FactoryOutboxEnv inactive_env;
+    const auto id = create_id(inactive_env);
+    const auto inactive = inactive_env.service->submit_work_request(
+        id, rework_request(id, "wr-inactive", "implementation", "1", ""));
+    EXPECT_EQ(inactive.status, 409);
+    EXPECT_EQ(inactive.body["error"], "claim_inactive");
+  }
 
-  const auto head = drive_to_pr_head(env, task_request("homeric/repo", 31));
+  FactoryEnv env;
+  const auto head = drive_to_pr_head(env);
   const auto active_id = head["id"].get<std::string>();
   const auto missing_id = rework_request(active_id, "", "implementation", "4", head["head"]);
   EXPECT_EQ(env.service->submit_work_request(active_id, missing_id).status, 400);
+
+  auto wrong_repository = rework_request(active_id, "wr-repo", "implementation", "4", head["head"]);
+  wrong_repository["repository"] = "homeric/repo";
+  const auto repository_mismatch = env.service->submit_work_request(active_id, wrong_repository);
+  EXPECT_EQ(repository_mismatch.status, 409);
+  EXPECT_EQ(repository_mismatch.body["error"], "request_identity_mismatch");
+
+  auto wrong_issue = rework_request(active_id, "wr-issue", "implementation", "4", head["head"]);
+  wrong_issue["issue"] = 28;
+  const auto issue_mismatch = env.service->submit_work_request(active_id, wrong_issue);
+  EXPECT_EQ(issue_mismatch.status, 409);
+  EXPECT_EQ(issue_mismatch.body["error"], "request_identity_mismatch");
+
+  auto wrong_parent = rework_request(active_id, "wr-parent", "implementation", "4", head["head"]);
+  wrong_parent["parentTask"] = "factory-other";
+  const auto parent_mismatch = env.service->submit_work_request(active_id, wrong_parent);
+  EXPECT_EQ(parent_mismatch.status, 409);
+  EXPECT_EQ(parent_mismatch.body["error"], "request_identity_mismatch");
 
   auto no_findings = rework_request(active_id, "wr-nf", "implementation", "4", head["head"]);
   no_findings.erase("findingsRef");

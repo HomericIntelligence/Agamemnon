@@ -1331,9 +1331,8 @@ FactoryResponse FactoryService::submit_work_request(const std::string& id, const
   work_request.causation_id = causation_id;
   work_request.correlation_id = correlation_id;
 
-  if (is_child_request &&
-      (work_request.repository != task.value("repository", std::string{}) ||
-       work_request.issue != task.value("issue", 0) || work_request.parent_task != id))
+  if (work_request.repository != task.value("repository", std::string{}) ||
+      work_request.issue != task.value("issue", 0) || work_request.parent_task != id)
     return failure(409, "request_identity_mismatch");
 
   ClaimContext claim;

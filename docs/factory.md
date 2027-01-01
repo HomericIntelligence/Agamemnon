@@ -147,6 +147,9 @@ repeated request `id` returns the stored result; a conflicting equivalent
 request returns `409 equivalent_request_active`. Successful requests persist the
 request, transition, and outbox record before dispatch.
 
+Every WorkRequest must name the task's own `repository`, `issue`, and
+`parentTask`; mismatch returns `409 request_identity_mismatch`.
+
 An `escalation` request requires a bounded non-empty `reason` and routes the
 task to `state:needs-human`, releases the claim, cancels pending admission
 dispatch, and records the requester, role, reason, artifact, and generation.
@@ -167,8 +170,7 @@ failures leave the outbox entry `pending` with `lastError`, retried by
 duplicating issues. `split` records a `split_requested` transition and `child`
 records `child_requested`. Malformed or missing children return
 `400 missing_children` or `400 invalid_child_spec`; another child stage returns
-`400 invalid_child_stage`; repository, issue, or parent task mismatches return
-`409 request_identity_mismatch`; an unconfigured assignee returns
+`400 invalid_child_stage`; an unconfigured assignee returns
 `503 factory_child_unavailable`; and a non-allowlisted repository returns
 `409 repository_not_allowed`.
 
