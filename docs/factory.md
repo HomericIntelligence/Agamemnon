@@ -236,7 +236,11 @@ with publication `pending` and
 `lastError`, and `/v1/factory/reconcile-clarifications` retries idempotently by
 reusing the existing marker comment instead of posting a duplicate. Replaying
 the same pending question retries an unfinished publication without creating a
-second question. Before applying a pending answer, Agamemnon reads
+second question. A pending-question replay must match the stored
+`scopeRevision`, question text, `options`, and, when supplied, `questionId`;
+conflicting replays return `409 clarification_conflict`. A `questionId` from
+an earlier question record cannot be reused and also returns
+`409 clarification_conflict`. Before applying a pending answer, Agamemnon reads
 the issue back from GitHub and requires the repository to be allowlisted, the
 issue to be open, assigned to the configured factory identity, and carrying
 exactly one known `state:*` label matching the saved stage. An ineligible issue
@@ -250,9 +254,9 @@ an optional bounded non-empty `answer` text (at most 8000 bytes, no NUL); an
 empty/whitespace, oversized, NUL-containing, or non-string value returns
 `400 invalid_answer`. The answer text and responder are persisted with the
 answer record. Repeated matching answers to already-recorded questions are
-idempotent; a replay with a different responder, `changesRequirements`, scope,
-or answer text is rejected with `409 question_not_pending`, as is an ineligible
-task. A
+idempotent, including while a newer question is pending; a replay with a
+different responder, `changesRequirements`, scope, or answer text is rejected
+with `409 question_not_pending`, as is an ineligible task. A
 clarification-only answer resumes the saved stage. An answer with
 `changesRequirements: true` reroutes to research, invalidates affected
 approvals, marks earlier question records superseded, and retains the task as

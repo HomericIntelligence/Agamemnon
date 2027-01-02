@@ -1850,8 +1850,10 @@ TEST(FactoryServiceClarification, PausesClaimAndResumesOnlyScopedAnswer) {
   EXPECT_EQ(asked.body["pendingQuestion"]["questionId"], "Q-1");
   EXPECT_EQ(asked.body["pendingQuestion"]["savedState"], "state:needs-research");
 
-  const auto replay = env.service->ask_clarification(
-      id, {{"questionId", "Q-1"}, {"scopeRevision", "rev-1"}, {"question", "Which repository?"}});
+  const auto replay = env.service->ask_clarification(id, {{"questionId", "Q-1"},
+                                                          {"scopeRevision", "rev-1"},
+                                                          {"question", "Which repository?"},
+                                                          {"options", {"Odysseus", "Agamemnon"}}});
   ASSERT_EQ(replay.status, 200) << replay.body.dump();
   EXPECT_EQ(replay.body["pendingQuestion"]["questionId"], "Q-1");
 
@@ -2143,6 +2145,146 @@ TEST(FactoryServiceClarification, AnswerReplayRequiresMatchingResponderAndText) 
   EXPECT_EQ(unchanged.body["questions"].size(), 1u);
   EXPECT_EQ(unchanged.body["questions"][0]["answer"]["responder"], "operator-1");
   EXPECT_EQ(unchanged.body["questions"][0]["answer"]["text"], "Use Odysseus");
+}
+
+TEST(FactoryServiceClarification, AskReplayRejectsConflictingQuestionPayload) {
+  FactoryEnv env;
+  seed_issue_readback(*env.gh, 27, "state:needs-research");
+  const auto task = admitted_with_artifact(env, "research-digest", "sha256:research-1");
+  const auto id = task["id"].get<std::string>();
+  const auto request = json{{"questionId", "Q-1"},
+                            {"scopeRevision", "rev-1"},
+                            {"question", "Which repository?"},
+                            {"options", {"Odysseus", "Agamemnon"}}};
+  const auto asked = env.service->ask_clarification(id, request);
+  ASSERT_EQ(asked.status, 201) << asked.body.dump();
+  const std::string key = "HomericIntelligence/Odysseus#27";
+  ASSERT_EQ(env.gh->issue_comments[key].size(), 1u);
+
+  const auto replay = env.service->ask_clarification(id, request);
+  ASSERT_EQ(replay.status, 200) << replay.body.dump();
+  EXPECT_EQ(replay.body["pendingQuestion"]["questionId"], "Q-1");
+  EXPECT_EQ(env.gh->issue_comments[key].size(), 1u);
+
+  auto wrong_id = request;
+  wrong_id["questionId"] = "Q-2";
+  const auto conflicted_id = env.service->ask_clarification(id, wrong_id);
+  EXPECT_EQ(conflicted_id.status, 409);
+  EXPECT_EQ(conflicted_id.body["error"], "clarification_conflict");
+
+  auto wrong_question = request;
+  wrong_question["question"] = "Which service?";
+  const auto conflicted_question = env.service->ask_clarification(id, wrong_question);
+  EXPECT_EQ(conflicted_question.status, 409);
+  EXPECT_EQ(conflicted_question.body["error"], "clarification_conflict");
+
+  auto wrong_options = request;
+  wrong_options["options"] = json::array({"Agamemnon"});
+  const auto conflicted_options = env.service->ask_clarification(id, wrong_options);
+  EXPECT_EQ(conflicted_options.status, 409);
+  EXPECT_EQ(conflicted_options.body["error"], "clarification_conflict");
+
+  auto wrong_scope = request;
+  wrong_scope["scopeRevision"] = "rev-2";
+  const auto conflicted_scope = env.service->ask_clarification(id, wrong_scope);
+  EXPECT_EQ(conflicted_scope.status, 409);
+  EXPECT_EQ(conflicted_scope.body["error"], "clarification_pending");
+
+  const auto current = env.service->get_task(id);
+  ASSERT_EQ(current.status, 200);
+  EXPECT_TRUE(current.body["paused"].get<bool>());
+  EXPECT_EQ(current.body["pendingQuestion"]["questionId"], "Q-1");
+  EXPECT_EQ(current.body["pendingQuestion"]["question"], "Which repository?");
+  EXPECT_EQ(env.gh->issue_comments[key].size(), 1u);
+}
+
+TEST(FactoryServiceClarification, RejectsReusedQuestionIdAfterAnswer) {
+  FactoryEnv env;
+  seed_issue_readback(*env.gh, 27, "state:needs-research");
+  const auto task = admitted_with_artifact(env, "research-digest", "sha256:research-1");
+  const auto id = task["id"].get<std::string>();
+  ASSERT_EQ(env.service
+                ->ask_clarification(id, {{"questionId", "Q-1"},
+                                         {"scopeRevision", "rev-1"},
+                                         {"question", "Which repository?"}})
+                .status,
+            201);
+  ASSERT_EQ(env.service
+                ->answer_clarification(id, "Q-1",
+                                       {{"scopeRevision", "rev-1"}, {"responder", "operator-1"}})
+                .status,
+            200);
+  const auto readmitted = env.service->admit(id, json::object());
+  ASSERT_EQ(readmitted.status, 200) << readmitted.body.dump();
+
+  const auto reused = env.service->ask_clarification(
+      id, {{"questionId", "Q-1"}, {"scopeRevision", "rev-2"}, {"question", "Again?"}});
+  EXPECT_EQ(reused.status, 409);
+  EXPECT_EQ(reused.body["error"], "clarification_conflict");
+  const auto current = env.service->get_task(id);
+  ASSERT_EQ(current.status, 200);
+  EXPECT_FALSE(current.body["paused"].get<bool>());
+  EXPECT_TRUE(current.body["pendingQuestion"].is_null());
+}
+
+TEST(FactoryServiceClarification, ReplaysRecordedAnswerWhileNewerQuestionPending) {
+  FactoryEnv env;
+  seed_issue_readback(*env.gh, 27, "state:needs-research");
+  const auto task = admitted_with_artifact(env, "research-digest", "sha256:research-1");
+  const auto id = task["id"].get<std::string>();
+  ASSERT_EQ(env.service
+                ->ask_clarification(id, {{"questionId", "Q-1"},
+                                         {"scopeRevision", "rev-1"},
+                                         {"question", "Which repository?"}})
+                .status,
+            201);
+  ASSERT_EQ(
+      env.service
+          ->answer_clarification(
+              id, "Q-1",
+              {{"scopeRevision", "rev-1"}, {"responder", "operator-1"}, {"answer", "Use Odysseus"}})
+          .status,
+      200);
+  const auto readmitted = env.service->admit(id, json::object());
+  ASSERT_EQ(readmitted.status, 200) << readmitted.body.dump();
+  ASSERT_EQ(env.service
+                ->ask_clarification(id, {{"questionId", "Q-2"},
+                                         {"scopeRevision", "rev-2"},
+                                         {"question", "Confirm scope?"}})
+                .status,
+            201);
+
+  const auto replay = env.service->answer_clarification(
+      id, "Q-1",
+      {{"scopeRevision", "rev-1"}, {"responder", "operator-1"}, {"answer", "Use Odysseus"}});
+  ASSERT_EQ(replay.status, 200) << replay.body.dump();
+  EXPECT_TRUE(replay.body["paused"].get<bool>());
+  EXPECT_EQ(replay.body["pendingQuestion"]["questionId"], "Q-2");
+  EXPECT_EQ(replay.body["questions"].size(), 1u);
+
+  const auto changed_responder = env.service->answer_clarification(
+      id, "Q-1",
+      {{"scopeRevision", "rev-1"}, {"responder", "operator-2"}, {"answer", "Use Odysseus"}});
+  EXPECT_EQ(changed_responder.status, 409);
+  EXPECT_EQ(changed_responder.body["error"], "question_not_pending");
+
+  const auto changed_scope = env.service->answer_clarification(
+      id, "Q-1",
+      {{"scopeRevision", "rev-2"}, {"responder", "operator-1"}, {"answer", "Use Odysseus"}});
+  EXPECT_EQ(changed_scope.status, 409);
+  EXPECT_EQ(changed_scope.body["error"], "question_not_pending");
+
+  const auto still_pending = env.service->get_task(id);
+  ASSERT_EQ(still_pending.status, 200);
+  EXPECT_TRUE(still_pending.body["paused"].get<bool>());
+  EXPECT_EQ(still_pending.body["pendingQuestion"]["questionId"], "Q-2");
+  EXPECT_EQ(still_pending.body["questions"].size(), 1u);
+
+  const auto answered = env.service->answer_clarification(
+      id, "Q-2", {{"scopeRevision", "rev-2"}, {"responder", "operator-1"}});
+  ASSERT_EQ(answered.status, 200) << answered.body.dump();
+  EXPECT_FALSE(answered.body["paused"].get<bool>());
+  EXPECT_EQ(answered.body["questions"].size(), 2u);
 }
 
 TEST(FactoryServiceClarification, ValidatesQuestionOptionsAndRecordsArtifact) {
