@@ -215,8 +215,10 @@ prefixes during low-risk classification. It also reads back the source issue and
 requires it to be closed before
 completion: an open issue returns `409 merge_issue_not_closed` and a readback
 failure returns `503 merge_issue_unavailable`. The receipt persists the PR
-number, issue-closure evidence, and gate evidence. Replaying the same merged SHA
-and PR head is idempotent; a different receipt returns
+number, canonicalized changed paths, model-escalation and human-approval
+decisions, issue-closure evidence, and gate evidence. Replaying is idempotent
+only when the merged SHA, PR head, generation, PR number, changed paths,
+`modelEscalated`, and `humanApproved` all match; a different receipt returns
 `409 merge_receipt_conflict`.
 
 ## Clarifications
