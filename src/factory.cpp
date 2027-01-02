@@ -1591,10 +1591,24 @@ FactoryResponse FactoryService::ask_clarification(const std::string& id, const j
   std::lock_guard<std::mutex> lk(mutex_);
   auto task = store_.get_factory_task(id);
   if (task.is_null()) return failure(404, "task_not_found");
+  json options = request.contains("options") ? request["options"] : json::array();
   if (task["pendingQuestion"].is_object()) {
-    if (task["pendingQuestion"].value("scopeRevision", "") == scope_revision)
-      return publish_clarification_question_(id, task, {200, projection(task)});
-    return failure(409, "clarification_pending");
+    const auto& pending = task["pendingQuestion"];
+    if (pending.value("scopeRevision", "") != scope_revision)
+      return failure(409, "clarification_pending");
+    const auto pending_options = pending.contains("options") && pending["options"].is_array()
+                                     ? pending["options"]
+                                     : json::array();
+    if ((!requested_id.empty() && pending.value("questionId", "") != requested_id) ||
+        pending.value("question", "") != question_text || pending_options != options)
+      return failure(409, "clarification_conflict");
+    return publish_clarification_question_(id, task, {200, projection(task)});
+  }
+  if (!requested_id.empty() && task.contains("questions") && task["questions"].is_array()) {
+    for (const auto& prior : task["questions"]) {
+      if (prior.is_object() && prior.value("questionId", "") == requested_id)
+        return failure(409, "clarification_conflict");
+    }
   }
   if (task.value("operatorPaused", false)) return failure(409, "task_paused");
   if (task["claim"].is_null() || task.value("paused", false)) return failure(409, "claim_inactive");
@@ -1603,7 +1617,6 @@ FactoryResponse FactoryService::ask_clarification(const std::string& id, const j
 
   const auto now = now_iso8601();
   const std::string question_id = requested_id.empty() ? "Q-" + generate_uuid() : requested_id;
-  json options = request.contains("options") ? request["options"] : json::array();
   task["pendingQuestion"] = {{"questionId", question_id},
                              {"scopeRevision", scope_revision},
                              {"savedState", task.value("state", "")},
@@ -1658,21 +1671,27 @@ FactoryResponse FactoryService::answer_clarification(const std::string& id,
   if (task.is_null()) return failure(404, "task_not_found");
   if (task.value("completed", false) || task.value("canceled", false))
     return failure(409, "task_ineligible");
-  if (!task["pendingQuestion"].is_object()) {
-    if (task.contains("questions") && task["questions"].is_array()) {
-      for (auto it = task["questions"].rbegin(); it != task["questions"].rend(); ++it) {
-        if (!it->is_object() || it->value("questionId", "") != question_id) continue;
-        if (it->value("superseded", false)) return failure(409, "question_not_pending");
-        const auto answer = it->contains("answer") && (*it)["answer"].is_object() ? (*it)["answer"]
-                                                                                  : json::object();
-        if (answer.value("scopeRevision", "") != scope_revision)
-          return failure(409, "scope_mismatch");
-        if (answer.value("changesRequirements", false) != changes ||
-            answer.value("responder", "") != responder || answer.value("text", "") != answer_text)
-          return failure(409, "question_not_pending");
-        return {200, projection(task)};
-      }
+  auto replay_recorded_answer = [&]() -> std::optional<FactoryResponse> {
+    if (!task.contains("questions") || !task["questions"].is_array()) return std::nullopt;
+    for (auto it = task["questions"].rbegin(); it != task["questions"].rend(); ++it) {
+      if (!it->is_object() || it->value("questionId", "") != question_id) continue;
+      if (it->value("superseded", false)) return failure(409, "question_not_pending");
+      const auto answer =
+          it->contains("answer") && (*it)["answer"].is_object() ? (*it)["answer"] : json::object();
+      if (answer.value("scopeRevision", "") != scope_revision ||
+          answer.value("changesRequirements", false) != changes ||
+          answer.value("responder", "") != responder || answer.value("text", "") != answer_text)
+        return failure(409, "question_not_pending");
+      return FactoryResponse{200, projection(task)};
     }
+    return std::nullopt;
+  };
+  if (task["pendingQuestion"].is_object() &&
+      task["pendingQuestion"].value("questionId", "") != question_id) {
+    if (auto replay = replay_recorded_answer()) return *replay;
+  }
+  if (!task["pendingQuestion"].is_object()) {
+    if (auto replay = replay_recorded_answer()) return *replay;
     return failure(409, "question_not_pending");
   }
   const auto& pending = task["pendingQuestion"];
