@@ -2097,11 +2097,14 @@ FactoryResponse FactoryService::record_merge_receipt(const std::string& id, cons
       return failure(400, "invalid_changed_paths");
     paths.push_back(item.get<std::string>());
   }
+  std::sort(paths.begin(), paths.end());
+  paths.erase(std::unique(paths.begin(), paths.end()), paths.end());
   if (request.contains("modelEscalated") && !request["modelEscalated"].is_boolean())
     return failure(400, "invalid_model_escalated");
   if (request.contains("humanApproved") && !request["humanApproved"].is_boolean())
     return failure(400, "invalid_human_approved");
   const bool model_escalated = request.value("modelEscalated", false);
+  const bool human_approved = request.value("humanApproved", false);
   const MergePolicyDecision request_policy = classify_merge_risk(paths, model_escalated);
 
   std::lock_guard<std::mutex> lk(mutex_);
@@ -2109,7 +2112,18 @@ FactoryResponse FactoryService::record_merge_receipt(const std::string& id, cons
   if (task.is_null()) return failure(404, "task_not_found");
   if (task.contains("mergeReceipt") && task["mergeReceipt"].is_object()) {
     const auto& existing = task["mergeReceipt"];
-    if (existing.value("mergedSha", "") == merged_sha && existing.value("prHead", "") == pr_head)
+    const bool same_paths =
+        !existing.contains("changedPaths") ||
+        (existing["changedPaths"].is_array() && existing["changedPaths"] == json(paths));
+    const bool same_model = !existing.contains("modelEscalated") ||
+                            (existing["modelEscalated"].is_boolean() &&
+                             existing["modelEscalated"].get<bool>() == model_escalated);
+    const bool same_approval = !existing.contains("humanApproved") ||
+                               (existing["humanApproved"].is_boolean() &&
+                                existing["humanApproved"].get<bool>() == human_approved);
+    if (existing.value("mergedSha", "") == merged_sha && existing.value("prHead", "") == pr_head &&
+        existing.value("generation", 0) == generation &&
+        existing.value("prNumber", 0) == pr_number && same_paths && same_model && same_approval)
       return {200, projection(task)};
     return failure(409, "merge_receipt_conflict");
   }
@@ -2131,7 +2145,6 @@ FactoryResponse FactoryService::record_merge_receipt(const std::string& id, cons
   if (task.contains("prNumber") && task["prNumber"].is_number_integer() &&
       task["prNumber"].get<int>() != pr_number)
     return failure(409, "pr_number_mismatch");
-  const bool human_approved = request.value("humanApproved", false);
   if (task.contains("mergePolicy") && task["mergePolicy"].is_object() &&
       task["mergePolicy"].value("autonomous", true) == false && !human_approved)
     return failure(409, "high_risk_merge_requires_human");
@@ -2185,6 +2198,9 @@ FactoryResponse FactoryService::record_merge_receipt(const std::string& id, cons
                           {"prBaseSha", readback.base_sha},
                           {"prNumber", pr_number},
                           {"generation", generation},
+                          {"changedPaths", paths},
+                          {"modelEscalated", model_escalated},
+                          {"humanApproved", human_approved},
                           {"issueClosed", true},
                           {"workerId", claim.value("workerId", std::string{})},
                           {"gate",

@@ -3543,6 +3543,7 @@ TEST(FactoryServiceMergeReceipt, RequiresDriveGreenLeaseBoundHeadAndRecordsRecei
 
   // Human approval permits a high-risk receipt; replay is idempotent.
   high_risk["humanApproved"] = true;
+  high_risk["changedPaths"] = json::array({"docs/adr/027-contract.md", "src/app.cpp"});
   const auto recorded = env.service->record_merge_receipt(id, high_risk);
   ASSERT_EQ(recorded.status, 200) << recorded.body.dump();
   EXPECT_TRUE(recorded.body["completed"].get<bool>());
@@ -3557,15 +3558,59 @@ TEST(FactoryServiceMergeReceipt, RequiresDriveGreenLeaseBoundHeadAndRecordsRecei
   EXPECT_FALSE(recorded.body["pendingAdmission"].get<bool>());
   EXPECT_EQ(recorded.body["mergePolicy"]["autonomous"], false);
 
+  EXPECT_EQ(recorded.body["mergeReceipt"]["changedPaths"],
+            json::array({"docs/adr/027-contract.md", "src/app.cpp"}));
+  EXPECT_FALSE(recorded.body["mergeReceipt"]["modelEscalated"].get<bool>());
+  EXPECT_TRUE(recorded.body["mergeReceipt"]["humanApproved"].get<bool>());
+
   const auto replay = env.service->record_merge_receipt(id, high_risk);
   ASSERT_EQ(replay.status, 200) << replay.body.dump();
   EXPECT_EQ(replay.body["mergeReceipt"]["mergedSha"], "abcdef123456");
+
+  auto reordered = high_risk;
+  reordered["changedPaths"] =
+      json::array({"src/app.cpp", "docs/adr/027-contract.md", "src/app.cpp"});
+  const auto reordered_replay = env.service->record_merge_receipt(id, reordered);
+  ASSERT_EQ(reordered_replay.status, 200) << reordered_replay.body.dump();
+  EXPECT_EQ(env.service->get_task(id).body["mergeReceipt"]["changedPaths"],
+            json::array({"docs/adr/027-contract.md", "src/app.cpp"}));
 
   auto conflict = high_risk;
   conflict["mergedSha"] = "123456abcdef";
   const auto conflict_response = env.service->record_merge_receipt(id, conflict);
   EXPECT_EQ(conflict_response.status, 409);
   EXPECT_EQ(conflict_response.body["error"], "merge_receipt_conflict");
+
+  auto changed_paths = high_risk;
+  changed_paths["changedPaths"] = json::array({"docs/adr/027-contract.md"});
+  const auto changed_paths_response = env.service->record_merge_receipt(id, changed_paths);
+  EXPECT_EQ(changed_paths_response.status, 409);
+  EXPECT_EQ(changed_paths_response.body["error"], "merge_receipt_conflict");
+
+  auto changed_generation = high_risk;
+  changed_generation["generation"] = generation + 1;
+  const auto changed_generation_response =
+      env.service->record_merge_receipt(id, changed_generation);
+  EXPECT_EQ(changed_generation_response.status, 409);
+  EXPECT_EQ(changed_generation_response.body["error"], "merge_receipt_conflict");
+
+  auto changed_pr = high_risk;
+  changed_pr["prNumber"] = 43;
+  const auto changed_pr_response = env.service->record_merge_receipt(id, changed_pr);
+  EXPECT_EQ(changed_pr_response.status, 409);
+  EXPECT_EQ(changed_pr_response.body["error"], "merge_receipt_conflict");
+
+  auto changed_policy = high_risk;
+  changed_policy["modelEscalated"] = true;
+  const auto changed_policy_response = env.service->record_merge_receipt(id, changed_policy);
+  EXPECT_EQ(changed_policy_response.status, 409);
+  EXPECT_EQ(changed_policy_response.body["error"], "merge_receipt_conflict");
+
+  auto changed_approval = high_risk;
+  changed_approval["humanApproved"] = false;
+  const auto changed_approval_response = env.service->record_merge_receipt(id, changed_approval);
+  EXPECT_EQ(changed_approval_response.status, 409);
+  EXPECT_EQ(changed_approval_response.body["error"], "merge_receipt_conflict");
 }
 
 TEST(FactoryServiceMergeReceipt, DeniesMergeWhenBoundBaseRefOrShaDiffersFromReadback) {
